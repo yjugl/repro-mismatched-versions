@@ -83,20 +83,21 @@ building blocks.
   (off in the hot sweep, on when a summary is written so its "verified on disk"
   claim is real).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
-  pending update, starts `updater.exe` non-staged/in-place/no-callback
-  (`updater.exe 3 <patch> <install> <install> first 0`, wait-pid `0`), launches
-  `firefox.exe --headless --new-instance --profile <ffprofile>` mid-update to
-  race the file locks, then classifies the
-  resulting tree **by content** (`manifest::classify`, *not* `update.status`)
-  into `Updated` / `RollbackOk` / `UpdatedDirty` / `Damaged`. `verify_startup()`
-  re-launches Firefox from a damaged tree to observe the failure. Firefox
-  teardown is two-phase, both using native Win32 APIs (`windows-sys`): first
-  `kill_tree` terminates the Firefox process tree by PID (enumerates the
-  process tree via `CreateToolhelp32Snapshot` and terminates each descendant),
-  then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped to the
-  attempt's own install dir by querying each `firefox.exe` process's full image
-  path via `QueryFullProcessImageNameW` — so it only kills browsers launched
-  from this attempt's tree, never an unrelated one.
+  pending update, starts `updater.exe` non-staged/in-place with a callback to
+  `firefox.exe` (matching the real update flow:
+  `updater.exe 3 <patch> <install> <install> first 0 <install> <firefox.exe>`),
+  launches `firefox.exe --headless` mid-update to race the file locks, then
+  classifies the resulting tree **by content** (`manifest::classify`, *not*
+  `update.status`) into `Updated` / `RollbackOk` / `UpdatedDirty` / `Damaged`.
+  `verify_startup()` re-launches Firefox from a damaged tree to observe the
+  failure. Firefox teardown is two-phase, both using native Win32 APIs
+  (`windows-sys`): first `kill_tree` terminates the Firefox process tree by PID
+  (enumerates the process tree via `CreateToolhelp32Snapshot` and terminates each
+  descendant), then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped
+  to the attempt's own install dir by querying each `firefox.exe` process's full
+  image path via `QueryFullProcessImageNameW` — so it only kills browsers
+  launched from this attempt's tree (including the callback-launched instance),
+  never an unrelated one.
 
 ### Three non-obvious design decisions (read these before "fixing" them)
 
@@ -108,8 +109,9 @@ building blocks.
    Do not switch the harness to `target.zip`.
 
 2. **The damage is a real filesystem race, driven by timing.** The updater is
-   invoked deliberately without a callback/wait-pid so it does nothing to block a
-   running Firefox. The `DAMAGED` outcome is the rarest of the four states and
+   invoked with a callback to `firefox.exe` (matching real updates) but with
+   wait-pid `0`, so it proceeds immediately without waiting for an existing
+   browser to exit. The `DAMAGED` outcome is the rarest of the four states and
    only occurs when Firefox holds a non-image file open during the updater's
    backup-rename phase (~6–10 s in). Hence the delay sweep (the ~6–10 s band is
    the sweet spot; observed reproducing at ~9 s on win64) and multiple

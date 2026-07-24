@@ -1,7 +1,7 @@
 //! Stage a partial MAR and drive `updater.exe` while launching `firefox.exe`
-//! mid-update. The updater is invoked non-staged, in-place, with no callback
-//! (`updater.exe 3 <patch> <install> <install> first 0`), so it races the
-//! filesystem against the running browser.
+//! mid-update. The updater is invoked non-staged, in-place, with a callback
+//! to `firefox.exe` (matching real-world update flow), so it races the
+//! filesystem against the browser launched mid-update.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ pub fn launch_during_update(
     }
 
     // --- Start the updater ------------------------------------------------
-    // updater arg-version patch-dir install-dir apply-to-dir which-invocation wait-pid
+    // argv: version patch-dir install-dir apply-to-dir caller wait-pid callback-workdir callback-path
     let mut updater_proc = Command::new(&updater)
         .current_dir(&install_dir)
         .args([
@@ -77,6 +77,8 @@ pub fn launch_during_update(
             &install_dir.to_string_lossy(),
             "first",
             "0",
+            &install_dir.to_string_lossy(),
+            &firefox.to_string_lossy(),
         ])
         .spawn()
         .map_err(|e| format!("start updater.exe: {e}"))?;
