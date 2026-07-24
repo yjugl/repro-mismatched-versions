@@ -1,0 +1,364 @@
+//! Stage a partial MAR and drive `updater.exe` while launching `firefox.exe`
+//! mid-update. The updater is invoked non-staged, in-place, with no callback
+//! (`updater.exe 3 <patch> <install> <install> first 0`), so it races the
+//! filesystem against the running browser.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::manifest::{Manifest, TreeReport};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum TreeState {
+    /// Every file at the TO version, backups gone.
+    Updated,
+    /// Every file at the FROM version.
+    RollbackOk,
+    /// Uniformly TO, but `.moz-backup`/`tobedeleted\` residue remains.
+    UpdatedDirty,
+    /// Mixed versions and/or truncated files.
+    Damaged,
+}
+
+pub struct Outcome {
+    pub tree_state: TreeState,
+    pub status: String,
+    pub exit: i32,
+    pub report: TreeReport,
+    pub backups: Vec<String>,
+    pub tobedeleted: bool,
+    pub install_dir: PathBuf,
+}
+
+pub fn launch_during_update(
+    install_base: &Path,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    mar_file: &Path,
+    run_dir: &Path,
+    launch_delay_ms: u64,
+) -> Result<Outcome, String> {
+    let install_dir = run_dir.join("install");
+    let patch_dir = run_dir.join("patch");
+    let profile_dir = run_dir.join("ffprofile");
+
+    if run_dir.exists() {
+        fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
+    }
+    copy_tree(install_base, &install_dir)?;
+
+    fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
+    fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
+    fs::write(patch_dir.join("update.status"), b"pending")
+        .map_err(|e| format!("write update.status: {e}"))?;
+    fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
+    fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
+
+    let updater = install_dir.join("updater.exe");
+    let firefox = install_dir.join("firefox.exe");
+    if !updater.exists() {
+        return Err(format!("updater.exe not found: {}", updater.display()));
+    }
+    if !firefox.exists() {
+        return Err(format!("firefox.exe not found: {}", firefox.display()));
+    }
+
+    // --- Start the updater ------------------------------------------------
+    // updater arg-version patch-dir install-dir apply-to-dir which-invocation wait-pid
+    let mut updater_proc = Command::new(&updater)
+        .current_dir(&install_dir)
+        .args([
+            "3",
+            &patch_dir.to_string_lossy(),
+            &install_dir.to_string_lossy(),
+            &install_dir.to_string_lossy(),
+            "first",
+            "0",
+        ])
+        .spawn()
+        .map_err(|e| format!("start updater.exe: {e}"))?;
+
+    // --- Wait the launch delay (or until the updater finishes early) ------
+    let start = Instant::now();
+    loop {
+        if start.elapsed() >= Duration::from_millis(launch_delay_ms) {
+            break;
+        }
+        match updater_proc.try_wait() {
+            Ok(Some(_)) => break, // updater already finished
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(format!("poll updater: {e}")),
+        }
+    }
+
+    // --headless still locks install-dir binaries in the bootstrap, reproducing the same file-lock race.
+    let firefox_proc = Command::new(&firefox)
+        .current_dir(&install_dir)
+        .args([
+            "--headless",
+            "--new-instance",
+            "--profile",
+            &profile_dir.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    // --- Wait for the updater to finish -----------------------------------
+    let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
+        .unwrap_or_else(|| {
+            let _ = updater_proc.kill();
+            -1
+        });
+
+    thread::sleep(Duration::from_millis(1500));
+    if let Ok(mut ff) = firefox_proc {
+        kill_tree(ff.id());
+        let _ = ff.wait();
+    }
+    // Belt-and-suspenders: kill any surviving firefox.exe from this install dir.
+    kill_firefox_in(&install_dir);
+    thread::sleep(Duration::from_millis(800));
+
+    // --- Classify ---------------------------------------------------------
+    let status = fs::read_to_string(patch_dir.join("update.status"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<missing>".to_string());
+
+    if let Ok(log) = fs::read(patch_dir.join("update.log")) {
+        let _ = fs::write(run_dir.join("update.log"), log);
+    }
+
+    // Size-only for unchanged files in the hot sweep; damaged trees get a full re-hash in make_snapshot.
+    let report = from_manifest.classify(to_manifest, &install_dir, false)?;
+    let backups = find_backups(&install_dir)?;
+    let tobedeleted = install_dir.join("tobedeleted").exists();
+
+    let tree_state = if report.is_damaged() {
+        TreeState::Damaged
+    } else if report.is_clean_rolledback() {
+        TreeState::RollbackOk
+    } else if backups.is_empty() && !tobedeleted {
+        TreeState::Updated
+    } else {
+        TreeState::UpdatedDirty
+    };
+
+    Ok(Outcome {
+        tree_state,
+        status,
+        exit,
+        report,
+        backups,
+        tobedeleted,
+        install_dir,
+    })
+}
+
+pub enum StartupCheck {
+    /// Firefox exited with this code.
+    Exited(i32),
+    /// Firefox was still running at timeout and had to be killed.
+    StillRunning,
+}
+
+pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupCheck, String> {
+    let firefox = install_dir.join("firefox.exe");
+    fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
+    let mut proc = Command::new(&firefox)
+        .current_dir(install_dir)
+        .args([
+            "--headless",
+            "--new-instance",
+            "--profile",
+            &profile_dir.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start firefox.exe: {e}"))?;
+
+    match wait_with_timeout(&mut proc, Duration::from_secs(30)) {
+        Some(code) => Ok(StartupCheck::Exited(code)),
+        None => {
+            kill_tree(proc.id());
+            let _ = proc.wait();
+            Ok(StartupCheck::StillRunning)
+        }
+    }
+}
+
+// --- helpers --------------------------------------------------------------
+
+fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+    let start = Instant::now();
+    loop {
+        match proc.try_wait() {
+            Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn kill_tree(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+
+        let mut entries = Vec::new();
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+
+        let mut to_kill = vec![pid];
+        let mut i = 0;
+        while i < to_kill.len() {
+            let parent = to_kill[i];
+            for &(child, ppid) in &entries {
+                if ppid == parent && !to_kill.contains(&child) {
+                    to_kill.push(child);
+                }
+            }
+            i += 1;
+        }
+
+        for &p in &to_kill {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, p);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// Kill only `firefox.exe` processes whose image path is under `install_dir`, not unrelated browsers.
+fn kill_firefox_in(install_dir: &Path) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    let dir_lower = install_dir.to_string_lossy().to_lowercase();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let nul = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = OsString::from_wide(&entry.szExeFile[..nul]);
+                if name.to_string_lossy().eq_ignore_ascii_case("firefox.exe") {
+                    let handle = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                        0,
+                        entry.th32ProcessID,
+                    );
+                    if !handle.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                            let path = OsString::from_wide(&buf[..len as usize]);
+                            if path.to_string_lossy().to_lowercase().starts_with(&dir_lower) {
+                                let _ = TerminateProcess(handle, 1);
+                            }
+                        }
+                        CloseHandle(handle);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read entry: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type().map_err(|e| format!("file_type: {e}"))?;
+        if ty.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn find_backups(install_dir: &Path) -> Result<Vec<String>, String> {
+    Ok(list_files(install_dir)?
+        .into_iter()
+        .filter(|rel| rel.ends_with(".moz-backup"))
+        .collect())
+}
+
+fn list_files(dir: &Path) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("read entry: {e}"))?;
+        let path = entry.path();
+        let ty = entry.file_type().map_err(|e| format!("file_type: {e}"))?;
+        if ty.is_dir() {
+            walk(root, &path, out)?;
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| format!("strip prefix: {e}"))?
+                .to_string_lossy()
+                .replace('/', "\\");
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+

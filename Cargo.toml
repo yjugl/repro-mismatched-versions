@@ -1,0 +1,20 @@
+[package]
+name = "bug1681745-repro"
+version = "0.1.0"
+edition = "2021"
+description = "Leave a Firefox install mixed-version via a partial-update race, reproducing mismatched-version bugs like bug 1681745, on Windows"
+
+[dependencies]
+ureq = { version = "2.10", features = ["tls"] }
+xz2 = "0.1"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 2

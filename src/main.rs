@@ -1,0 +1,408 @@
+//! Leave a Firefox install in a mixed-version state via a partial-update race.
+//! Sweeps launch delays x iterations, classifies each resulting tree by content,
+//! and snapshots every DAMAGED (mixed-version) tree it produces.
+
+mod manifest;
+mod mar;
+mod mozilla;
+mod updater;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use updater::TreeState;
+
+struct Config {
+    from: String,
+    to: String,
+    platform: String,
+    delays_ms: Vec<u64>,
+    iterations: u32,
+    verify: bool,
+    prepare_only: bool,
+    classify: Option<PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            from: "152.0.6".to_string(),
+            to: "153.0".to_string(),
+            platform: "win64".to_string(),
+            // Span the whole apply. Denser through the ~6-10 s backup-rename
+            // window where the race fires.
+            delays_ms: vec![0, 500, 1000, 2000, 4000, 6000, 8000, 9000, 10000, 12000],
+            iterations: 2,
+            verify: false,
+            prepare_only: false,
+            classify: None,
+        }
+    }
+}
+
+const USAGE: &str = "\
+bug1681745-repro -- leave a Firefox install mixed-version via a partial-update race (built for bug 1681745)
+
+USAGE:
+    bug1681745-repro [OPTIONS]
+
+OPTIONS:
+    --from <VERSION>      Source release version      [default: 152.0.6]
+    --to <VERSION>        Target release version      [default: 153.0]
+    --platform <PLAT>     win64 | win32 | win64-aarch64 [default: win64]
+    --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,500,1000,2000,4000,6000,8000,9000,10000,12000]
+    --iterations <N>      Iterations per delay         [default: 2]
+    --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
+    --prepare-only        Only download & extract assets, then stop
+    --classify <DIR>      Content-classify an existing install tree against the
+                          from/to references and print the report, then stop
+    -h, --help            Print this help
+";
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return ExitCode::SUCCESS, // --help
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run(&cfg) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cfg: &Config) -> Result<ExitCode, String> {
+    if !mozilla::VALID_PLATFORMS.contains(&cfg.platform.as_str()) {
+        return Err(format!(
+            "this harness is Windows-only (it spawns .exe files); platform must be one of {:?}",
+            mozilla::VALID_PLATFORMS
+        ));
+    }
+
+    let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    let downloads = root.join("downloads");
+    let install_base_root = root.join("install-base");
+    let work = root.join("work");
+
+    let agent = mozilla::build_agent();
+
+    println!("== Preparing assets: {} -> {} ({}) ==", cfg.from, cfg.to, cfg.platform);
+    let complete_url = mozilla::complete_mar_url(&cfg.from, &cfg.platform);
+    println!("Complete MAR (signed {} base):", cfg.from);
+    println!("  {complete_url}");
+    let complete_mar = downloads.join(format!("firefox-{}.complete.mar", cfg.from));
+    mozilla::download(&agent, &complete_url, &complete_mar)?;
+
+    let install_base = install_base_root.join("firefox");
+    println!("Extracting signed install base from complete MAR ...");
+    mar::build_signed_base(&complete_mar, &install_base)?;
+    println!("  signed base ready: {}", install_base.display());
+
+    // --- 2. Download the partial MAR -------------------------------------
+    let mar_url = mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform);
+    println!("Partial MAR ({} -> {}):", cfg.from, cfg.to);
+    println!("  {mar_url}");
+    let mar_file = downloads.join(format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to));
+    mozilla::download(&agent, &mar_url, &mar_file)?;
+
+    // Reference tree for content classification: a correct update produces this exact tree.
+    let to_complete_url = mozilla::complete_mar_url(&cfg.to, &cfg.platform);
+    println!("Complete MAR (signed {} target, for content classification):", cfg.to);
+    println!("  {to_complete_url}");
+    let to_complete_mar = downloads.join(format!("firefox-{}.complete.mar", cfg.to));
+    mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
+    let to_base = install_base_root.join(format!("firefox-{}", cfg.to));
+    println!("Extracting signed {} target from complete MAR ...", cfg.to);
+    mar::build_signed_base(&to_complete_mar, &to_base)?;
+    println!("  signed target ready: {}", to_base.display());
+
+    // --- 2c. Fingerprint both reference trees (cached beside install-base) ----
+    println!("Fingerprinting reference trees for content-based classification ...");
+    let from_manifest = manifest::Manifest::load_or_build(
+        &install_base,
+        &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.from)),
+    )?;
+    let to_manifest = manifest::Manifest::load_or_build(
+        &to_base,
+        &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to)),
+    )?;
+
+    // --- Diagnostic: classify an existing tree and stop ------------------
+    if let Some(dir) = &cfg.classify {
+        println!("\n== Classifying {} ==", dir.display());
+        let report = from_manifest.classify(&to_manifest, dir, true)?;
+        let verdict = if report.is_damaged() {
+            "DAMAGED (mixed-version and/or corrupt)"
+        } else if report.is_clean_rolledback() {
+            "clean rollback (uniformly the from version)"
+        } else {
+            "clean (uniformly the to version)"
+        };
+        println!(
+            "  verdict: {verdict}\n  {} files at target, {} stale, {} corrupt, {} unchanged, {} destroyed",
+            report.updated.len(),
+            report.stale.len(),
+            report.corrupt.len(),
+            report.unchanged.len(),
+            report.destroyed.len()
+        );
+        for f in &report.stale {
+            println!("    STALE(from) : {f}");
+        }
+        for f in &report.corrupt {
+            println!("    CORRUPT     : {f}");
+        }
+        for f in &report.destroyed {
+            println!("    DESTROYED   : {f}");
+        }
+        let summary = dir.join("file-status.txt");
+        match report.write_summary(&summary, &cfg.from, &cfg.to) {
+            Ok(()) => println!("  wrote file-status summary: {}", summary.display()),
+            Err(e) => eprintln!("  warning: could not write file-status summary: {e}"),
+        }
+        return Ok(if report.is_damaged() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    if cfg.prepare_only {
+        println!("\nAssets ready. Signed install base: {}", install_base.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // --- 3. Sweep launch-during-update -----------------------------------
+    // Deliberately serial: overlapping attempts contend for CPU/disk, shift the
+    // updater's backup phase off the race window, and suppress the reproduction.
+    let total = cfg.delays_ms.len() as u32 * cfg.iterations;
+    println!(
+        "\n== Launch-during-update sweep ({} delays x {} iterations) ==",
+        cfg.delays_ms.len(),
+        cfg.iterations
+    );
+
+    let mut damaged_dirs: Vec<PathBuf> = Vec::new();
+    let mut n = 0u32;
+    for &delay in &cfg.delays_ms {
+        for iter in 1..=cfg.iterations {
+            n += 1;
+            let run_name = format!("t{delay}-iter{iter}");
+            let run_dir = work.join(&run_name);
+            println!("\n[{n}/{total}] delay={delay}ms iter={iter}");
+
+            let outcome = updater::launch_during_update(
+                &install_base,
+                &from_manifest,
+                &to_manifest,
+                &mar_file,
+                &run_dir,
+                delay,
+            )?;
+            let mut buf = report(&run_name, &outcome);
+
+            if outcome.tree_state == TreeState::Damaged {
+                let snapshot = make_snapshot(
+                    &work,
+                    &run_name,
+                    &outcome,
+                    &run_dir,
+                    &from_manifest,
+                    &to_manifest,
+                    &cfg.from,
+                    &cfg.to,
+                    &mut buf,
+                );
+                damaged_dirs.push(snapshot);
+            }
+
+            // Only damaged trees are worth keeping; the snapshot above already
+            // preserved it, so drop the working copy either way.
+            let _ = std::fs::remove_dir_all(&run_dir);
+
+            print!("{buf}");
+        }
+    }
+
+    let damaged: Option<&PathBuf> = damaged_dirs.first();
+
+    // --- 4. Report / verify ----------------------------------------------
+    match damaged {
+        Some(dir) => {
+            println!("\n================ DAMAGED INSTALL REPRODUCED ================");
+            if damaged_dirs.len() > 1 {
+                println!("{} mismatched-version trees reproduced this sweep:", damaged_dirs.len());
+                for d in &damaged_dirs {
+                    println!("  {}", d.display());
+                }
+                println!("\nVerifying / launching the first below.");
+            }
+            println!("Mismatched-version install tree at:\n  {}", dir.display());
+            println!(
+                "\nLaunch it to exercise the mismatched-version failure. This was built for\n\
+                 bug 1681745 (mozilla::ErrorLoadingSheet), but the specific failure a given\n\
+                 mixed-version tree hits depends on which files are mismatched:\n  \"{}\" --new-instance --profile <tmp-dir>",
+                dir.join("firefox.exe").display()
+            );
+
+            if cfg.verify {
+                println!("\n== Verifying startup ==");
+                let profile = work.join("verify-profile");
+                let _ = std::fs::remove_dir_all(&profile);
+                match updater::verify_startup(dir, &profile)? {
+                    updater::StartupCheck::Exited(code) if code != 0 => {
+                        println!(
+                            "firefox.exe from the mixed-version tree exited early with code {code} (0x{:08X})\n  -> did NOT start normally (a mismatched-version failure)",
+                            code as u32
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    updater::StartupCheck::Exited(code) => {
+                        println!("firefox.exe exited with code {code}; inconclusive from exit code alone -- launch it yourself to observe");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    updater::StartupCheck::StillRunning => {
+                        println!("firefox.exe stayed running (started normally) -> no failure from this sample");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            println!("\nNo DAMAGED tree in this sweep -- the race is timing-dependent.");
+            println!("Re-run, raise --iterations, or adjust --delays to hit it.");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn report(run_name: &str, o: &updater::Outcome) -> String {
+    use std::fmt::Write;
+    let state = match o.tree_state {
+        TreeState::Updated => "UPDATED (clean)",
+        TreeState::RollbackOk => "ROLLBACK-OK",
+        TreeState::UpdatedDirty => "UPDATED-DIRTY",
+        TreeState::Damaged => "DAMAGED",
+    };
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "  {run_name}: status={} exit={} tree={state} ({} files at target)",
+        o.status,
+        o.exit,
+        o.report.updated.len()
+    );
+    if o.tree_state == TreeState::Damaged {
+        for f in &o.report.stale {
+            let _ = writeln!(s, "    STALE(from) : {f}");
+        }
+        for f in &o.report.corrupt {
+            let _ = writeln!(s, "    CORRUPT     : {f}");
+        }
+        for f in &o.report.destroyed {
+            let _ = writeln!(s, "    DESTROYED   : {f}");
+        }
+    }
+    for f in &o.backups {
+        let _ = writeln!(s, "    BACKUP      : {f}");
+    }
+    if o.tobedeleted {
+        let _ = writeln!(s, "    tobedeleted\\ present (in-use backups queued for reboot removal)");
+    }
+    s
+}
+
+/// Snapshot a DAMAGED tree to `work/<run_name>-DAMAGED/`.
+#[allow(clippy::too_many_arguments)]
+fn make_snapshot(
+    work: &Path,
+    run_name: &str,
+    outcome: &updater::Outcome,
+    run_dir: &Path,
+    from_manifest: &manifest::Manifest,
+    to_manifest: &manifest::Manifest,
+    from: &str,
+    to: &str,
+    out: &mut String,
+) -> PathBuf {
+    let snapshot = work.join(format!("{run_name}-DAMAGED"));
+    let _ = std::fs::remove_dir_all(&snapshot);
+    copy_snapshot(&outcome.install_dir, &snapshot);
+    copy_snapshot(&run_dir.join("patch"), &snapshot.join("patch"));
+
+    // Re-classify with full sha256 verification for the written summary.
+    let summary_report = from_manifest
+        .classify(to_manifest, &outcome.install_dir, true)
+        .unwrap_or_else(|e| {
+            out.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
+            outcome.report.clone()
+        });
+    if let Err(e) = summary_report.write_summary(&snapshot.join("file-status.txt"), from, to) {
+        out.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
+    }
+    snapshot
+}
+
+fn copy_snapshot(src: &Path, dst: &Path) {
+    fn go(src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                go(&from, &to)?;
+            } else {
+                std::fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
+    }
+    if let Err(e) = go(src, dst) {
+        eprintln!("  warning: could not snapshot damaged tree: {e}");
+    }
+}
+
+fn parse_args() -> Result<Option<Config>, String> {
+    let mut cfg = Config::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(None);
+            }
+            "--from" => cfg.from = next_val(&mut args, "--from")?,
+            "--to" => cfg.to = next_val(&mut args, "--to")?,
+            "--platform" => cfg.platform = next_val(&mut args, "--platform")?,
+            "--delays" => {
+                cfg.delays_ms = next_val(&mut args, "--delays")?
+                    .split(',')
+                    .map(|s| s.trim().parse::<u64>().map_err(|_| format!("bad delay: {s}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            "--iterations" => {
+                cfg.iterations = next_val(&mut args, "--iterations")?
+                    .parse()
+                    .map_err(|_| "bad --iterations".to_string())?;
+            }
+            "--verify" => cfg.verify = true,
+            "--prepare-only" => cfg.prepare_only = true,
+            "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Some(cfg))
+}
+
+fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("{flag} requires a value"))
+}
