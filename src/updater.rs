@@ -88,6 +88,102 @@ pub fn launch_during_update(
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
+
+    // Adaptive mode: wait for EXECUTE, start disk I/O contention to slow
+    // the updater (extending the window where Firefox has dependentlibs.list
+    // open), then launch Firefox once key DLLs have been patched so it
+    // loads the NEW versions via LoadLibrary.
+    if launch_delay_ms == 0 {
+        loop {
+            match updater_proc.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) => return Err(format!("poll updater: {e}")),
+            }
+            if let Some(line) = last_nonempty_line(&update_log) {
+                if line.contains("EXECUTE ") {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let thrash_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thrash_dir = run_dir.to_path_buf();
+        let thrash_handles: Vec<_> = (0..4)
+            .map(|i| {
+                let stop = thrash_stop.clone();
+                let dir = thrash_dir.clone();
+                thread::spawn(move || disk_thrash(i, &dir, &stop))
+            })
+            .collect();
+
+        let dll_targets = ["xul.dll", "nss3.dll", "mozglue.dll"];
+        loop {
+            match updater_proc.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {}
+                Err(e) => {
+                    thrash_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    for h in thrash_handles { let _ = h.join(); }
+                    return Err(format!("poll updater: {e}"));
+                }
+            }
+            let all_patched = dll_targets.iter().all(|t| {
+                install_dir.join(format!("{t}.moz-backup")).exists()
+                    && install_dir.join(t).exists()
+            });
+            if all_patched {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let phase_at_launch = last_nonempty_line(&update_log)
+            .unwrap_or_else(|| "<no log yet>".to_string());
+
+        let firefox_proc = Command::new(&firefox)
+            .current_dir(&install_dir)
+            .args([
+                "--headless",
+                "--new-instance",
+                "--profile",
+                &profile_dir.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(120))
+            .unwrap_or_else(|| {
+                let _ = updater_proc.kill();
+                -1
+            });
+
+        thrash_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in thrash_handles {
+            let _ = h.join();
+        }
+
+        thread::sleep(Duration::from_millis(1500));
+        if let Ok(mut ff) = firefox_proc {
+            kill_tree(ff.id());
+            let _ = ff.wait();
+        }
+        kill_firefox_in(&install_dir);
+        thread::sleep(Duration::from_millis(800));
+
+        return finish_classify(
+            from_manifest,
+            to_manifest,
+            &install_dir,
+            &patch_dir,
+            run_dir,
+            exit,
+            phase_at_launch,
+        );
+    }
+
     loop {
         if start.elapsed() >= Duration::from_millis(launch_delay_ms) {
             break;
@@ -179,6 +275,34 @@ fn finish_classify(
         tobedeleted,
         phase_at_launch,
     })
+}
+
+fn disk_thrash(id: u32, dir: &Path, stop: &std::sync::atomic::AtomicBool) {
+    use std::io::Write;
+
+    let path = dir.join(format!("thrash-{id}.tmp"));
+    let buf = vec![0xABu8; 1024 * 1024]; // 1 MB
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
+            for _ in 0..8 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = f.write_all(&buf);
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _ = fs::remove_file(&path);
 }
 
 pub enum StartupCheck {

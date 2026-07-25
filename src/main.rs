@@ -30,9 +30,10 @@ impl Default for Config {
             from: "152.0.6".to_string(),
             to: "153.0".to_string(),
             platform: "win64".to_string(),
-            // Span the whole apply. Denser through the ~6-10 s backup-rename
-            // window where the race fires.
-            delays_ms: vec![0, 500, 1000, 2000, 4000, 6000, 8000, 9000, 10000, 12000],
+            // 0 = adaptive mode: poll update.log and launch Firefox the instant
+            // the EXECUTE phase begins (the pristine-tree window).  Static
+            // delays are also included to cover different timing scenarios.
+            delays_ms: vec![0, 5000, 6000, 7000, 8000, 9000, 10000, 12000],
             iterations: 2,
             verify: false,
             prepare_only: false,
@@ -52,7 +53,8 @@ OPTIONS:
     --from <VERSION>      Source release version      [default: 152.0.6]
     --to <VERSION>        Target release version      [default: 153.0]
     --platform <PLAT>     win64 | win32 | win64-aarch64 [default: win64]
-    --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,500,1000,2000,4000,6000,8000,9000,10000,12000]
+    --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,5000,6000,7000,8000,9000,10000,12000]
+                          0 = adaptive: poll update.log and launch at the EXECUTE boundary
     --iterations <N>      Iterations per delay         [default: 2]
     --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
     --prepare-only        Only download & extract assets, then stop
@@ -198,9 +200,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     for &delay in &cfg.delays_ms {
         for iter in 1..=cfg.iterations {
             n += 1;
-            let run_name = format!("t{delay}-iter{iter}");
+            let delay_label = if delay == 0 { "adaptive".to_string() } else { format!("{delay}ms") };
+            let run_name = if delay == 0 { format!("adaptive-iter{iter}") } else { format!("t{delay}-iter{iter}") };
             let run_dir = work.join(&run_name);
-            println!("\n[{n}/{total}] delay={delay}ms iter={iter}");
+            println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
             let outcome = updater::launch_during_update(
                 &install_base,
