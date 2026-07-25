@@ -7,7 +7,7 @@ mod mar;
 mod mozilla;
 mod updater;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use updater::TreeState;
@@ -213,26 +213,31 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             )?;
             let mut buf = report(&run_name, &outcome);
 
-            if outcome.tree_state == TreeState::Damaged {
-                let install_dir = run_dir.join("install");
-                let snapshot = make_snapshot(
-                    &work,
-                    &run_name,
-                    &outcome,
-                    &install_dir,
-                    &run_dir,
-                    &from_manifest,
-                    &to_manifest,
-                    &cfg.from,
-                    &cfg.to,
-                    &mut buf,
-                );
-                damaged_dirs.push(snapshot);
+            let state_suffix = match outcome.tree_state {
+                TreeState::Damaged => "DAMAGED",
+                TreeState::RollbackOk => "ROLLBACK",
+                TreeState::Updated => "UPDATED",
+                TreeState::UpdatedDirty => "UPDATED-DIRTY",
+            };
+            let snapshot = work.join(format!("{run_name}-{state_suffix}"));
+            let _ = std::fs::remove_dir_all(&snapshot);
+            if let Err(e) = std::fs::rename(&run_dir, &snapshot) {
+                buf.push_str(&format!("  warning: could not rename to snapshot: {e}\n"));
             }
 
-            // Only damaged trees are worth keeping; the snapshot above already
-            // preserved it, so drop the working copy either way.
-            let _ = std::fs::remove_dir_all(&run_dir);
+            if outcome.tree_state == TreeState::Damaged {
+                let install_in_snapshot = snapshot.join("install");
+                let summary_report = from_manifest
+                    .classify(&to_manifest, &install_in_snapshot, true)
+                    .unwrap_or_else(|e| {
+                        buf.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
+                        outcome.report.clone()
+                    });
+                if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &cfg.from, &cfg.to) {
+                    buf.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
+                }
+                damaged_dirs.push(snapshot);
+            }
 
             print!("{buf}");
         }
@@ -326,57 +331,6 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         let _ = writeln!(s, "    tobedeleted\\ present (in-use backups queued for reboot removal)");
     }
     s
-}
-
-/// Snapshot a DAMAGED tree to `work/<run_name>-DAMAGED/`.
-#[allow(clippy::too_many_arguments)]
-fn make_snapshot(
-    work: &Path,
-    run_name: &str,
-    outcome: &updater::Outcome,
-    install_dir: &Path,
-    run_dir: &Path,
-    from_manifest: &manifest::Manifest,
-    to_manifest: &manifest::Manifest,
-    from: &str,
-    to: &str,
-    out: &mut String,
-) -> PathBuf {
-    let snapshot = work.join(format!("{run_name}-DAMAGED"));
-    let _ = std::fs::remove_dir_all(&snapshot);
-    copy_snapshot(install_dir, &snapshot);
-    copy_snapshot(&run_dir.join("patch"), &snapshot.join("patch"));
-
-    let summary_report = from_manifest
-        .classify(to_manifest, install_dir, true)
-        .unwrap_or_else(|e| {
-            out.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
-            outcome.report.clone()
-        });
-    if let Err(e) = summary_report.write_summary(&snapshot.join("file-status.txt"), from, to) {
-        out.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
-    }
-    snapshot
-}
-
-fn copy_snapshot(src: &Path, dst: &Path) {
-    fn go(src: &Path, dst: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dst)?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                go(&from, &to)?;
-            } else {
-                std::fs::copy(&from, &to)?;
-            }
-        }
-        Ok(())
-    }
-    if let Err(e) = go(src, dst) {
-        eprintln!("  warning: could not snapshot damaged tree: {e}");
-    }
 }
 
 fn parse_args() -> Result<Option<Config>, String> {
