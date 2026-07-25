@@ -4,7 +4,7 @@
 //! against the browser launched mid-update.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ pub struct Outcome {
     pub report: TreeReport,
     pub backups: Vec<String>,
     pub tobedeleted: bool,
-    pub install_dir: PathBuf,
+    pub phase_at_launch: String,
 }
 
 pub fn launch_during_update(
@@ -86,20 +86,22 @@ pub fn launch_during_update(
         .spawn()
         .map_err(|e| format!("start updater.exe: {e}"))?;
 
-    // --- Wait the launch delay (or until the updater finishes early) ------
+    let update_log = patch_dir.join("update.log");
     let start = Instant::now();
     loop {
         if start.elapsed() >= Duration::from_millis(launch_delay_ms) {
             break;
         }
         match updater_proc.try_wait() {
-            Ok(Some(_)) => break, // updater already finished
+            Ok(Some(_)) => break,
             Ok(None) => thread::sleep(Duration::from_millis(25)),
             Err(e) => return Err(format!("poll updater: {e}")),
         }
     }
 
-    // --headless still locks install-dir binaries in the bootstrap, reproducing the same file-lock race.
+    let phase_at_launch = last_nonempty_line(&update_log)
+        .unwrap_or_else(|| "<no log yet>".to_string());
+
     let firefox_proc = Command::new(&firefox)
         .current_dir(&install_dir)
         .args([
@@ -112,7 +114,6 @@ pub fn launch_during_update(
         .stderr(Stdio::null())
         .spawn();
 
-    // --- Wait for the updater to finish -----------------------------------
     let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
         .unwrap_or_else(|| {
             let _ = updater_proc.kill();
@@ -124,11 +125,29 @@ pub fn launch_during_update(
         kill_tree(ff.id());
         let _ = ff.wait();
     }
-    // Belt-and-suspenders: kill any surviving firefox.exe from this install dir.
     kill_firefox_in(&install_dir);
     thread::sleep(Duration::from_millis(800));
 
-    // --- Classify ---------------------------------------------------------
+    finish_classify(
+        from_manifest,
+        to_manifest,
+        &install_dir,
+        &patch_dir,
+        run_dir,
+        exit,
+        phase_at_launch,
+    )
+}
+
+fn finish_classify(
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    install_dir: &Path,
+    patch_dir: &Path,
+    run_dir: &Path,
+    exit: i32,
+    phase_at_launch: String,
+) -> Result<Outcome, String> {
     let status = fs::read_to_string(patch_dir.join("update.status"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "<missing>".to_string());
@@ -137,9 +156,8 @@ pub fn launch_during_update(
         let _ = fs::write(run_dir.join("update.log"), log);
     }
 
-    // Size-only for unchanged files in the hot sweep; damaged trees get a full re-hash in make_snapshot.
-    let report = from_manifest.classify(to_manifest, &install_dir, false)?;
-    let backups = find_backups(&install_dir)?;
+    let report = from_manifest.classify(to_manifest, install_dir, false)?;
+    let backups = find_backups(install_dir)?;
     let tobedeleted = install_dir.join("tobedeleted").exists();
 
     let tree_state = if report.is_damaged() {
@@ -159,7 +177,7 @@ pub fn launch_during_update(
         report,
         backups,
         tobedeleted,
-        install_dir,
+        phase_at_launch,
     })
 }
 
@@ -333,6 +351,11 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn last_nonempty_line(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    content.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())
 }
 
 fn find_backups(install_dir: &Path) -> Result<Vec<String>, String> {

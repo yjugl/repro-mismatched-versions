@@ -214,10 +214,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let mut buf = report(&run_name, &outcome);
 
             if outcome.tree_state == TreeState::Damaged {
+                let install_dir = run_dir.join("install");
                 let snapshot = make_snapshot(
                     &work,
                     &run_name,
                     &outcome,
+                    &install_dir,
                     &run_dir,
                     &from_manifest,
                     &to_manifest,
@@ -300,10 +302,11 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "  {run_name}: status={} exit={} tree={state} ({} files at target)",
+        "  {run_name}: status={} exit={} tree={state} ({} files at target)\n    phase at launch: {}",
         o.status,
         o.exit,
-        o.report.updated.len()
+        o.report.updated.len(),
+        o.phase_at_launch,
     );
     if o.tree_state == TreeState::Damaged {
         for f in &o.report.stale {
@@ -331,6 +334,7 @@ fn make_snapshot(
     work: &Path,
     run_name: &str,
     outcome: &updater::Outcome,
+    install_dir: &Path,
     run_dir: &Path,
     from_manifest: &manifest::Manifest,
     to_manifest: &manifest::Manifest,
@@ -340,12 +344,11 @@ fn make_snapshot(
 ) -> PathBuf {
     let snapshot = work.join(format!("{run_name}-DAMAGED"));
     let _ = std::fs::remove_dir_all(&snapshot);
-    copy_snapshot(&outcome.install_dir, &snapshot);
+    copy_snapshot(install_dir, &snapshot);
     copy_snapshot(&run_dir.join("patch"), &snapshot.join("patch"));
 
-    // Re-classify with full sha256 verification for the written summary.
     let summary_report = from_manifest
-        .classify(to_manifest, &outcome.install_dir, true)
+        .classify(to_manifest, install_dir, true)
         .unwrap_or_else(|e| {
             out.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
             outcome.report.clone()
