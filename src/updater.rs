@@ -305,6 +305,155 @@ fn disk_thrash(id: u32, dir: &Path, stop: &std::sync::atomic::AtomicBool) {
     let _ = fs::remove_file(&path);
 }
 
+const LOCK_TARGETS: &[&str] = &[
+    "xul.dll",
+    "nss3.dll",
+    "mozglue.dll",
+    "lgpllibs.dll",
+    "gkcodecs.dll",
+    "firefox.exe",
+];
+
+/// Hold files open directly (no Firefox) to isolate the file-lock mechanism
+/// from Firefox startup timing.
+pub fn lock_during_update(
+    install_base: &Path,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    mar_file: &Path,
+    run_dir: &Path,
+) -> Result<Outcome, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    let install_dir = run_dir.join("install");
+    let patch_dir = run_dir.join("patch");
+
+    if run_dir.exists() {
+        fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
+    }
+    copy_tree(install_base, &install_dir)?;
+
+    fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
+    fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
+    fs::write(patch_dir.join("update.status"), b"pending")
+        .map_err(|e| format!("write update.status: {e}"))?;
+    fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
+
+    let updater = install_dir.join("updater.exe");
+    if !updater.exists() {
+        return Err(format!("updater.exe not found: {}", updater.display()));
+    }
+
+    // FILE_SHARE_READ | FILE_SHARE_WRITE only (no FILE_SHARE_DELETE) —
+    // matches fopen("r") on Windows, blocks rename and delete.
+    let open_no_share_delete = |path: &Path| -> Result<HANDLE, String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut() as _,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(format!("CreateFileW failed for {}", path.display()))
+        } else {
+            Ok(h)
+        }
+    };
+
+    let deplibs_path = install_dir.join("dependentlibs.list");
+    let deplibs_handle = open_no_share_delete(&deplibs_path)?;
+    println!("    locked: dependentlibs.list (handle held, blocking rename)");
+
+    let mut updater_proc = Command::new(&updater)
+        .current_dir(&install_dir)
+        .args([
+            "3",
+            &patch_dir.to_string_lossy(),
+            &install_dir.to_string_lossy(),
+            &install_dir.to_string_lossy(),
+            "first",
+            "0",
+        ])
+        .spawn()
+        .map_err(|e| format!("start updater.exe: {e}"))?;
+
+    let update_log = patch_dir.join("update.log");
+    let mut dll_handles: Vec<(String, HANDLE)> = Vec::new();
+    let mut locked_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(120) {
+            break;
+        }
+        match updater_proc.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => {
+                close_handles(deplibs_handle, &dll_handles);
+                return Err(format!("poll updater: {e}"));
+            }
+        }
+
+        for &target in LOCK_TARGETS {
+            if locked_targets.contains(target) {
+                continue;
+            }
+            let backup = install_dir.join(format!("{target}.moz-backup"));
+            let target_path = install_dir.join(target);
+            if backup.exists() && target_path.exists() {
+                match open_no_share_delete(&target_path) {
+                    Ok(h) => {
+                        println!("    locked: {target} (new version, blocking rollback delete)");
+                        dll_handles.push((target.to_string(), h));
+                        locked_targets.insert(target.to_string());
+                    }
+                    Err(e) => {
+                        println!("    warning: could not lock {target}: {e}");
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let phase_at_launch = last_nonempty_line(&update_log)
+        .unwrap_or_else(|| "<no log yet>".to_string());
+
+    let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
+        .unwrap_or_else(|| {
+            let _ = updater_proc.kill();
+            -1
+        });
+
+    println!("    releasing {} file locks", 1 + dll_handles.len());
+    close_handles(deplibs_handle, &dll_handles);
+    thread::sleep(Duration::from_millis(500));
+
+    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch)
+}
+
+fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    unsafe {
+        CloseHandle(deplibs);
+        for (_, h) in dlls {
+            CloseHandle(*h);
+        }
+    }
+}
+
 pub enum StartupCheck {
     /// Firefox exited with this code.
     Exited(i32),

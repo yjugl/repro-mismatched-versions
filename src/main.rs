@@ -22,6 +22,7 @@ struct Config {
     prepare_only: bool,
     classify: Option<PathBuf>,
     callback: bool,
+    lock_test: bool,
 }
 
 impl Default for Config {
@@ -39,6 +40,7 @@ impl Default for Config {
             prepare_only: false,
             classify: None,
             callback: false,
+            lock_test: false,
         }
     }
 }
@@ -62,6 +64,8 @@ OPTIONS:
                           (matches real update flow but prevents the race)
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
+    --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
+                          to confirm the file-lock mechanism produces DAMAGED
     -h, --help            Print this help
 ";
 
@@ -183,6 +187,44 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if cfg.prepare_only {
         println!("\nAssets ready. Signed install base: {}", install_base.display());
         return Ok(ExitCode::SUCCESS);
+    }
+
+    // --- Lock test: hold files open directly, no Firefox -----------------
+    if cfg.lock_test {
+        println!("\n== Lock test: holding dependentlibs.list + DLLs open during update ==");
+        let run_dir = work.join("lock-test");
+        let outcome = updater::lock_during_update(
+            &install_base,
+            &from_manifest,
+            &to_manifest,
+            &mar_file,
+            &run_dir,
+        )?;
+        let buf = report("lock-test", &outcome);
+        let state_suffix = match outcome.tree_state {
+            TreeState::Damaged => "DAMAGED",
+            TreeState::RollbackOk => "ROLLBACK",
+            TreeState::Updated => "UPDATED",
+            TreeState::UpdatedDirty => "UPDATED-DIRTY",
+        };
+        let snapshot = work.join(format!("lock-test-{state_suffix}"));
+        let _ = std::fs::remove_dir_all(&snapshot);
+        if let Err(e) = std::fs::rename(&run_dir, &snapshot) {
+            println!("  warning: could not rename to snapshot: {e}");
+        }
+        if outcome.tree_state == TreeState::Damaged {
+            let install_in_snapshot = snapshot.join("install");
+            let summary_report = from_manifest
+                .classify(&to_manifest, &install_in_snapshot, true)
+                .unwrap_or(outcome.report.clone());
+            let _ = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &cfg.from, &cfg.to);
+        }
+        print!("{buf}");
+        return Ok(if outcome.tree_state == TreeState::Damaged {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
 
     // --- 3. Sweep launch-during-update -----------------------------------
@@ -363,6 +405,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
+            "--lock-test" => cfg.lock_test = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
