@@ -15,11 +15,11 @@ background narrative; this file is the fast orientation.
 ## Commands
 
 ```powershell
-cargo run --release                              # full default sweep, 152.0.6 -> 153.0
+cargo run --release                              # full default sweep, 152.0.6 -> 153.0 (callback on by default)
 cargo run --release -- --prepare-only            # just download + extract assets, then stop
 cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-launch to confirm the failure
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
-cargo run --release -- --callback                # pass callback args to updater (matches real flow, prevents the race)
+cargo run --release -- --no-callback             # omit updater callback args (not the real flow, but can expose different timing)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
 cargo build --release
@@ -85,8 +85,9 @@ building blocks.
   claim is real).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
-  (`updater.exe 3 <patch> <install> <install> first 0`; with `--callback` it
-  additionally passes `<install> <firefox.exe>` matching the real update flow),
+  (`updater.exe 3 <patch> <install> <install> first 0`; by default it
+  additionally passes `<install> <firefox.exe>` as callback args, matching the
+  real update flow — `--no-callback` omits them),
   launches `firefox.exe --headless` mid-update to race the file locks, then
   classifies the resulting tree **by content** (`manifest::classify`, *not*
   `update.status`) into `Updated` / `RollbackOk` / `UpdatedDirty` / `Damaged`.
@@ -97,8 +98,8 @@ building blocks.
   descendant), then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped
   to the attempt's own install dir by querying each `firefox.exe` process's full
   image path via `QueryFullProcessImageNameW` — so it only kills browsers
-  launched from this attempt's tree (including the callback-launched instance
-  when `--callback` is used), never an unrelated one.
+  launched from this attempt's tree (including the callback-launched instance),
+  never an unrelated one.
 
 ### Three non-obvious design decisions (read these before "fixing" them)
 
@@ -110,14 +111,17 @@ building blocks.
    Do not switch the harness to `target.zip`.
 
 2. **The damage is a real filesystem race, driven by timing.** By default the
-   updater is invoked without callback args so it does nothing to block a running
-   Firefox; `--callback` adds them (matching real updates, wait-pid `0`) but
-   prevents the race. The `DAMAGED` outcome is the rarest of the four states and
-   only occurs when Firefox holds a non-image file open during the updater's
-   backup-rename phase (~6–10 s in). Hence the delay sweep (the ~6–10 s band is
-   the sweet spot; observed reproducing at ~9 s on win64) and multiple
-   iterations. Timing constants in `updater.rs`
-   (post-launch 1500 ms hold, 800 ms settle, 60 s updater timeout) are tuned to
+   updater is invoked with callback args (matching the real update flow,
+   wait-pid `0`). The callback only prevents the *old* Firefox from interfering;
+   the *new* Firefox launched mid-update by the harness races freely, and the
+   race reproduces reliably in adaptive mode. `--no-callback` omits the callback
+   args, which can expose different timing but is not the real update flow.
+   The `DAMAGED` outcome only occurs when Firefox holds a non-image file open
+   during the updater's backup-rename phase. In adaptive mode the harness
+   launches Firefox when `dxcompiler.dll` has been patched — early enough in the
+   EXECUTE sequence that critical files (`omni.ja`, `dependentlibs.list`) have
+   not yet been renamed. Timing constants in `updater.rs`
+   (post-launch 1500 ms hold, 800 ms settle, 120 s updater timeout) are tuned to
    this window.
 
 3. **Classification is by content, never by `update.status`.** The updater's own

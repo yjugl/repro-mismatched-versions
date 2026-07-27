@@ -41,7 +41,7 @@ impl Default for Config {
             verify: false,
             prepare_only: false,
             classify: None,
-            callback: false,
+            callback: true,
             lock_test: false,
             complete_update: false,
             simulate_removefile: false,
@@ -64,8 +64,8 @@ OPTIONS:
     --iterations <N>      Iterations per delay         [default: 2]
     --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
     --prepare-only        Only download & extract assets, then stop
-    --callback            Pass install dir and firefox.exe as updater callback args
-                          (matches real update flow but prevents the race)
+    --no-callback         Omit the updater callback args (install dir + firefox.exe).
+                          By default they are passed, matching the real update flow.
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
@@ -422,7 +422,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .parse()
                     .map_err(|_| "bad --iterations".to_string())?;
             }
-            "--callback" => cfg.callback = true,
+            "--no-callback" => cfg.callback = false,
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
