@@ -23,6 +23,7 @@ struct Config {
     classify: Option<PathBuf>,
     callback: bool,
     lock_test: bool,
+    complete_update: bool,
 }
 
 impl Default for Config {
@@ -41,6 +42,7 @@ impl Default for Config {
             classify: None,
             callback: false,
             lock_test: false,
+            complete_update: false,
         }
     }
 }
@@ -66,6 +68,7 @@ OPTIONS:
                           from/to references and print the report, then stop
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
+    --complete-update     Use the complete MAR instead of the partial MAR for the update
     -h, --help            Print this help
 ";
 
@@ -103,7 +106,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     let agent = mozilla::build_agent();
 
-    println!("== Preparing assets: {} -> {} ({}) ==", cfg.from, cfg.to, cfg.platform);
+    let update_kind = if cfg.complete_update { "complete" } else { "partial" };
+    println!("== Preparing assets: {} -> {} ({}, {} update) ==", cfg.from, cfg.to, cfg.platform, update_kind);
     let complete_url = mozilla::complete_mar_url(&cfg.from, &cfg.platform);
     println!("Complete MAR (signed {} base):", cfg.from);
     println!("  {complete_url}");
@@ -115,19 +119,27 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     mar::build_signed_base(&complete_mar, &install_base)?;
     println!("  signed base ready: {}", install_base.display());
 
-    // --- 2. Download the partial MAR -------------------------------------
-    let mar_url = mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform);
-    println!("Partial MAR ({} -> {}):", cfg.from, cfg.to);
-    println!("  {mar_url}");
-    let mar_file = downloads.join(format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to));
-    mozilla::download(&agent, &mar_url, &mar_file)?;
-
-    // Reference tree for content classification: a correct update produces this exact tree.
+    // --- 2. Download the update MAR + to reference MAR --------------------
     let to_complete_url = mozilla::complete_mar_url(&cfg.to, &cfg.platform);
-    println!("Complete MAR (signed {} target, for content classification):", cfg.to);
-    println!("  {to_complete_url}");
     let to_complete_mar = downloads.join(format!("firefox-{}.complete.mar", cfg.to));
-    mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
+
+    let mar_file;
+    if cfg.complete_update {
+        println!("Complete MAR (signed {} target, used as update + reference):", cfg.to);
+        println!("  {to_complete_url}");
+        mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
+        mar_file = to_complete_mar.clone();
+    } else {
+        let mar_url = mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform);
+        println!("Partial MAR ({} -> {}):", cfg.from, cfg.to);
+        println!("  {mar_url}");
+        mar_file = downloads.join(format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to));
+        mozilla::download(&agent, &mar_url, &mar_file)?;
+
+        println!("Complete MAR (signed {} target, for content classification):", cfg.to);
+        println!("  {to_complete_url}");
+        mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
+    }
     let to_base = install_base_root.join(format!("firefox-{}", cfg.to));
     println!("Extracting signed {} target from complete MAR ...", cfg.to);
     mar::build_signed_base(&to_complete_mar, &to_base)?;
@@ -406,6 +418,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
             "--lock-test" => cfg.lock_test = true,
+            "--complete-update" => cfg.complete_update = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
