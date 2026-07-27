@@ -25,6 +25,7 @@ struct Config {
     lock_test: bool,
     complete_update: bool,
     simulate_removefile: bool,
+    tc_partial: bool,
 }
 
 impl Default for Config {
@@ -45,6 +46,7 @@ impl Default for Config {
             lock_test: false,
             complete_update: false,
             simulate_removefile: false,
+            tc_partial: false,
         }
     }
 }
@@ -76,6 +78,8 @@ OPTIONS:
                           complete-update manifests run early). If the rename is blocked
                           (e.g. --lock-test holds the file open), simulate an update
                           failure. After a failed update, rename it back (rollback).
+    --tc-partial          Use the partial MAR from a hardcoded Taskcluster artifact URL
+                          instead of the FTP partial
     -h, --help            Print this help
 ";
 
@@ -136,6 +140,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         println!("  {to_complete_url}");
         mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
         mar_file = to_complete_mar.clone();
+    } else if cfg.tc_partial {
+        let mar_url = "https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/NmZtQ7EAQ_qhCy4NUSDz2A/runs/0/artifacts/public%2Fbuild%2F152.0.6-153.0-win64-en-US.partial-firefox-exe-last-v2.mar";
+        println!("Partial MAR ({} -> {}, Taskcluster artifact):", cfg.from, cfg.to);
+        println!("  {mar_url}");
+        mar_file = downloads.join(format!("firefox-{}-{}.partial-tc.mar", cfg.from, cfg.to));
+        mozilla::download(&agent, mar_url, &mar_file)?;
     } else {
         let mar_url = mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform);
         println!("Partial MAR ({} -> {}):", cfg.from, cfg.to);
@@ -430,6 +440,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--lock-test" => cfg.lock_test = true,
             "--complete-update" => cfg.complete_update = true,
             "--simulate-removefile" => cfg.simulate_removefile = true,
+            "--tc-partial" => cfg.tc_partial = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
