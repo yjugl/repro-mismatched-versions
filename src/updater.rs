@@ -1,7 +1,7 @@
 //! Stage a partial MAR and drive `updater.exe` while launching `firefox.exe`
-//! mid-update. The updater is invoked non-staged, in-place, with a callback
-//! to `firefox.exe` (matching real-world update flow), so it races the
-//! filesystem against the browser launched mid-update.
+//! mid-update. The updater is invoked non-staged, in-place, optionally with
+//! a callback to `firefox.exe` (`--callback`), so it races the filesystem
+//! against the browser launched mid-update.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,7 @@ pub fn launch_during_update(
     mar_file: &Path,
     run_dir: &Path,
     launch_delay_ms: u64,
+    callback: bool,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -67,19 +68,21 @@ pub fn launch_during_update(
     }
 
     // --- Start the updater ------------------------------------------------
-    // argv: version patch-dir install-dir apply-to-dir caller wait-pid callback-workdir callback-path
+    let mut updater_args: Vec<String> = vec![
+        "3".to_string(),
+        patch_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        "first".to_string(),
+        "0".to_string(),
+    ];
+    if callback {
+        updater_args.push(install_dir.to_string_lossy().into_owned());
+        updater_args.push(firefox.to_string_lossy().into_owned());
+    }
     let mut updater_proc = Command::new(&updater)
         .current_dir(&install_dir)
-        .args([
-            "3",
-            &patch_dir.to_string_lossy(),
-            &install_dir.to_string_lossy(),
-            &install_dir.to_string_lossy(),
-            "first",
-            "0",
-            &install_dir.to_string_lossy(),
-            &firefox.to_string_lossy(),
-        ])
+        .args(&updater_args)
         .spawn()
         .map_err(|e| format!("start updater.exe: {e}"))?;
 

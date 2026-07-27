@@ -19,6 +19,7 @@ cargo run --release                              # full default sweep, 152.0.6 -
 cargo run --release -- --prepare-only            # just download + extract assets, then stop
 cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-launch to confirm the failure
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
+cargo run --release -- --callback                # pass callback args to updater (matches real flow, prevents the race)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
 cargo build --release
@@ -83,9 +84,9 @@ building blocks.
   (off in the hot sweep, on when a summary is written so its "verified on disk"
   claim is real).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
-  pending update, starts `updater.exe` non-staged/in-place with a callback to
-  `firefox.exe` (matching the real update flow:
-  `updater.exe 3 <patch> <install> <install> first 0 <install> <firefox.exe>`),
+  pending update, starts `updater.exe` non-staged/in-place
+  (`updater.exe 3 <patch> <install> <install> first 0`; with `--callback` it
+  additionally passes `<install> <firefox.exe>` matching the real update flow),
   launches `firefox.exe --headless` mid-update to race the file locks, then
   classifies the resulting tree **by content** (`manifest::classify`, *not*
   `update.status`) into `Updated` / `RollbackOk` / `UpdatedDirty` / `Damaged`.
@@ -96,8 +97,8 @@ building blocks.
   descendant), then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped
   to the attempt's own install dir by querying each `firefox.exe` process's full
   image path via `QueryFullProcessImageNameW` — so it only kills browsers
-  launched from this attempt's tree (including the callback-launched instance),
-  never an unrelated one.
+  launched from this attempt's tree (including the callback-launched instance
+  when `--callback` is used), never an unrelated one.
 
 ### Three non-obvious design decisions (read these before "fixing" them)
 
@@ -108,10 +109,10 @@ building blocks.
    signed tree from the complete MAR instead (verified by `xul.dll.sig` presence).
    Do not switch the harness to `target.zip`.
 
-2. **The damage is a real filesystem race, driven by timing.** The updater is
-   invoked with a callback to `firefox.exe` (matching real updates) but with
-   wait-pid `0`, so it proceeds immediately without waiting for an existing
-   browser to exit. The `DAMAGED` outcome is the rarest of the four states and
+2. **The damage is a real filesystem race, driven by timing.** By default the
+   updater is invoked without callback args so it does nothing to block a running
+   Firefox; `--callback` adds them (matching real updates, wait-pid `0`) but
+   prevents the race. The `DAMAGED` outcome is the rarest of the four states and
    only occurs when Firefox holds a non-image file open during the updater's
    backup-rename phase (~6–10 s in). Hence the delay sweep (the ~6–10 s band is
    the sweet spot; observed reproducing at ~9 s on win64) and multiple

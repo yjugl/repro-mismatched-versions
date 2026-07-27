@@ -21,6 +21,7 @@ struct Config {
     verify: bool,
     prepare_only: bool,
     classify: Option<PathBuf>,
+    callback: bool,
 }
 
 impl Default for Config {
@@ -36,6 +37,7 @@ impl Default for Config {
             verify: false,
             prepare_only: false,
             classify: None,
+            callback: false,
         }
     }
 }
@@ -54,6 +56,8 @@ OPTIONS:
     --iterations <N>      Iterations per delay         [default: 2]
     --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
     --prepare-only        Only download & extract assets, then stop
+    --callback            Pass install dir and firefox.exe as updater callback args
+                          (matches real update flow but prevents the race)
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
     -h, --help            Print this help
@@ -205,6 +209,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 &mar_file,
                 &run_dir,
                 delay,
+                cfg.callback,
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -394,6 +399,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .parse()
                     .map_err(|_| "bad --iterations".to_string())?;
             }
+            "--callback" => cfg.callback = true,
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
