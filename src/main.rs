@@ -371,9 +371,10 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         TreeState::Damaged => "DAMAGED",
     };
     let mut s = String::new();
+    let crash_tag = if o.crashreporter_found { " [crashreporter.exe detected — Firefox crashed on startup]" } else { "" };
     let _ = writeln!(
         s,
-        "  {run_name}: status={} exit={} tree={state} ({} files at target)\n    phase at launch: {}",
+        "  {run_name}: status={} exit={} tree={state} ({} files at target){crash_tag}\n    phase at launch: {}",
         o.status,
         o.exit,
         o.report.updated.len(),

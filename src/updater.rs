@@ -31,6 +31,7 @@ pub struct Outcome {
     pub backups: Vec<String>,
     pub tobedeleted: bool,
     pub phase_at_launch: String,
+    pub crashreporter_found: bool,
 }
 
 pub fn launch_during_update(
@@ -81,7 +82,7 @@ pub fn launch_during_update(
                 println!("    simulated update failure");
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
-                    1, "simulated REMOVEFILE failure".to_string(),
+                    1, "simulated REMOVEFILE failure".to_string(), false,
                 );
             }
         }
@@ -180,7 +181,7 @@ pub fn launch_during_update(
             kill_tree(ff.id());
             let _ = ff.wait();
         }
-        kill_firefox_in(&install_dir);
+        let crashreporter_found = kill_firefox_in(&install_dir);
         thread::sleep(Duration::from_millis(800));
 
         if simulate_removefile {
@@ -195,6 +196,7 @@ pub fn launch_during_update(
             run_dir,
             exit,
             phase_at_launch,
+            crashreporter_found,
         );
     }
 
@@ -225,7 +227,7 @@ pub fn launch_during_update(
         kill_tree(ff.id());
         let _ = ff.wait();
     }
-    kill_firefox_in(&install_dir);
+    let crashreporter_found = kill_firefox_in(&install_dir);
     thread::sleep(Duration::from_millis(800));
 
     if simulate_removefile {
@@ -240,6 +242,7 @@ pub fn launch_during_update(
         run_dir,
         exit,
         phase_at_launch,
+        crashreporter_found,
     )
 }
 
@@ -251,6 +254,7 @@ fn finish_classify(
     run_dir: &Path,
     exit: i32,
     phase_at_launch: String,
+    crashreporter_found: bool,
 ) -> Result<Outcome, String> {
     let status = fs::read_to_string(patch_dir.join("update.status"))
         .map(|s| s.trim().to_string())
@@ -282,6 +286,7 @@ fn finish_classify(
         backups,
         tobedeleted,
         phase_at_launch,
+        crashreporter_found,
     })
 }
 
@@ -397,7 +402,7 @@ pub fn lock_during_update(
                 thread::sleep(Duration::from_millis(500));
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
-                    1, "simulated REMOVEFILE failure".to_string(),
+                    1, "simulated REMOVEFILE failure".to_string(), false,
                 );
             }
         }
@@ -473,7 +478,7 @@ pub fn lock_during_update(
         removefile_rollback(&install_dir);
     }
 
-    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch)
+    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false)
 }
 
 fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {
@@ -618,8 +623,9 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// Kill only `firefox.exe` processes whose image path is under `install_dir`, not unrelated browsers.
-fn kill_firefox_in(install_dir: &Path) {
+/// Kill `firefox.exe` and `crashreporter.exe` processes whose image path is under `install_dir`.
+/// Returns `true` if a `crashreporter.exe` was found (indicates Firefox had a startup crash).
+fn kill_firefox_in(install_dir: &Path) -> bool {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -633,11 +639,12 @@ fn kill_firefox_in(install_dir: &Path) {
     };
 
     let dir_lower = install_dir.to_string_lossy().to_lowercase();
+    let mut crashreporter_found = false;
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return;
+            return false;
         }
 
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -646,7 +653,9 @@ fn kill_firefox_in(install_dir: &Path) {
             loop {
                 let nul = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = OsString::from_wide(&entry.szExeFile[..nul]);
-                if name.to_string_lossy().eq_ignore_ascii_case("firefox.exe") {
+                let name_str = name.to_string_lossy();
+                let is_crashreporter = name_str.eq_ignore_ascii_case("crashreporter.exe");
+                if name_str.eq_ignore_ascii_case("firefox.exe") || is_crashreporter {
                     let handle = OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
                         0,
@@ -658,6 +667,9 @@ fn kill_firefox_in(install_dir: &Path) {
                         if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
                             let path = OsString::from_wide(&buf[..len as usize]);
                             if path.to_string_lossy().to_lowercase().starts_with(&dir_lower) {
+                                if is_crashreporter {
+                                    crashreporter_found = true;
+                                }
                                 let _ = TerminateProcess(handle, 1);
                             }
                         }
@@ -671,6 +683,7 @@ fn kill_firefox_in(install_dir: &Path) {
         }
         CloseHandle(snap);
     }
+    crashreporter_found
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
