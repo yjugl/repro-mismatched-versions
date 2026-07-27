@@ -24,6 +24,7 @@ struct Config {
     callback: bool,
     lock_test: bool,
     complete_update: bool,
+    simulate_removefile: bool,
 }
 
 impl Default for Config {
@@ -43,6 +44,7 @@ impl Default for Config {
             callback: false,
             lock_test: false,
             complete_update: false,
+            simulate_removefile: false,
         }
     }
 }
@@ -69,6 +71,11 @@ OPTIONS:
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
     --complete-update     Use the complete MAR instead of the partial MAR for the update
+    --simulate-removefile Before starting the updater, rename dependentlibs.list to
+                          dependentlibs.list.moz-backup (simulating the REMOVEFILE that
+                          complete-update manifests run early). If the rename is blocked
+                          (e.g. --lock-test holds the file open), simulate an update
+                          failure. After a failed update, rename it back (rollback).
     -h, --help            Print this help
 ";
 
@@ -211,6 +218,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             &to_manifest,
             &mar_file,
             &run_dir,
+            cfg.simulate_removefile,
         )?;
         let buf = report("lock-test", &outcome);
         let state_suffix = match outcome.tree_state {
@@ -267,6 +275,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 &run_dir,
                 delay,
                 cfg.callback,
+                cfg.simulate_removefile,
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -419,6 +428,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
             "--lock-test" => cfg.lock_test = true,
             "--complete-update" => cfg.complete_update = true,
+            "--simulate-removefile" => cfg.simulate_removefile = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }

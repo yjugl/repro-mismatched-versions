@@ -41,6 +41,7 @@ pub fn launch_during_update(
     run_dir: &Path,
     launch_delay_ms: u64,
     callback: bool,
+    simulate_removefile: bool,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -66,6 +67,24 @@ pub fn launch_during_update(
     }
     if !firefox.exists() {
         return Err(format!("firefox.exe not found: {}", firefox.display()));
+    }
+
+    if simulate_removefile {
+        let deplibs = install_dir.join("dependentlibs.list");
+        let deplibs_backup = install_dir.join("dependentlibs.list.moz-backup");
+        match fs::rename(&deplibs, &deplibs_backup) {
+            Ok(()) => {
+                println!("    REMOVEFILE dependentlibs.list: renamed to .moz-backup");
+            }
+            Err(e) => {
+                println!("    REMOVEFILE dependentlibs.list: rename blocked ({e})");
+                println!("    simulated update failure");
+                return finish_classify(
+                    from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
+                    1, "simulated REMOVEFILE failure".to_string(),
+                );
+            }
+        }
     }
 
     // --- Start the updater ------------------------------------------------
@@ -164,6 +183,10 @@ pub fn launch_during_update(
         kill_firefox_in(&install_dir);
         thread::sleep(Duration::from_millis(800));
 
+        if simulate_removefile {
+            removefile_rollback(&install_dir);
+        }
+
         return finish_classify(
             from_manifest,
             to_manifest,
@@ -204,6 +227,10 @@ pub fn launch_during_update(
     }
     kill_firefox_in(&install_dir);
     thread::sleep(Duration::from_millis(800));
+
+    if simulate_removefile {
+        removefile_rollback(&install_dir);
+    }
 
     finish_classify(
         from_manifest,
@@ -303,6 +330,7 @@ pub fn lock_during_update(
     to_manifest: &Manifest,
     mar_file: &Path,
     run_dir: &Path,
+    simulate_removefile: bool,
 ) -> Result<Outcome, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -355,6 +383,25 @@ pub fn lock_during_update(
     let deplibs_path = install_dir.join("dependentlibs.list");
     let deplibs_handle = open_no_share_delete(&deplibs_path)?;
     println!("    locked: dependentlibs.list (handle held, blocking rename)");
+
+    if simulate_removefile {
+        let deplibs_backup = install_dir.join("dependentlibs.list.moz-backup");
+        match fs::rename(&deplibs_path, &deplibs_backup) {
+            Ok(()) => {
+                println!("    REMOVEFILE dependentlibs.list: renamed to .moz-backup");
+            }
+            Err(e) => {
+                println!("    REMOVEFILE dependentlibs.list: rename blocked ({e})");
+                println!("    simulated update failure");
+                close_handles(deplibs_handle, &[]);
+                thread::sleep(Duration::from_millis(500));
+                return finish_classify(
+                    from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
+                    1, "simulated REMOVEFILE failure".to_string(),
+                );
+            }
+        }
+    }
 
     let mut updater_proc = Command::new(&updater)
         .current_dir(&install_dir)
@@ -422,6 +469,10 @@ pub fn lock_during_update(
     close_handles(deplibs_handle, &dll_handles);
     thread::sleep(Duration::from_millis(500));
 
+    if simulate_removefile {
+        removefile_rollback(&install_dir);
+    }
+
     finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch)
 }
 
@@ -431,6 +482,17 @@ fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(Strin
         CloseHandle(deplibs);
         for (_, h) in dlls {
             CloseHandle(*h);
+        }
+    }
+}
+
+fn removefile_rollback(install_dir: &Path) {
+    let deplibs = install_dir.join("dependentlibs.list");
+    let deplibs_backup = install_dir.join("dependentlibs.list.moz-backup");
+    if deplibs_backup.exists() && !deplibs.exists() {
+        match fs::rename(&deplibs_backup, &deplibs) {
+            Ok(()) => println!("    REMOVEFILE rollback: restored dependentlibs.list"),
+            Err(e) => println!("    warning: could not restore dependentlibs.list: {e}"),
         }
     }
 }
