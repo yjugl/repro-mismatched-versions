@@ -57,6 +57,7 @@ pub fn launch_during_update(
         .map_err(|e| format!("write update.status: {e}"))?;
     fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
     fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
+    write_harness_user_js(&profile_dir)?;
 
     let updater = install_dir.join("updater.exe");
     let firefox = install_dir.join("firefox.exe");
@@ -142,17 +143,7 @@ pub fn launch_during_update(
         let phase_at_launch = last_nonempty_line(&update_log)
             .unwrap_or_else(|| "<no log yet>".to_string());
 
-        let firefox_proc = Command::new(&firefox)
-            .current_dir(&install_dir)
-            .args([
-                "--headless",
-                "--new-instance",
-                "--profile",
-                &profile_dir.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
 
         let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(120))
             .unwrap_or_else(|| {
@@ -198,17 +189,7 @@ pub fn launch_during_update(
     let phase_at_launch = last_nonempty_line(&update_log)
         .unwrap_or_else(|| "<no log yet>".to_string());
 
-    let firefox_proc = Command::new(&firefox)
-        .current_dir(&install_dir)
-        .args([
-            "--headless",
-            "--new-instance",
-            "--profile",
-            &profile_dir.to_string_lossy(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
 
     let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
         .unwrap_or_else(|| {
@@ -464,16 +445,8 @@ pub enum StartupCheck {
 pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupCheck, String> {
     let firefox = install_dir.join("firefox.exe");
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
-    let mut proc = Command::new(&firefox)
-        .current_dir(install_dir)
-        .args([
-            "--headless",
-            "--new-instance",
-            "--profile",
-            &profile_dir.to_string_lossy(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    write_harness_user_js(profile_dir)?;
+    let mut proc = firefox_command(&firefox, install_dir, profile_dir)
         .spawn()
         .map_err(|e| format!("start firefox.exe: {e}"))?;
 
@@ -488,6 +461,35 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
 }
 
 // --- helpers --------------------------------------------------------------
+
+const HARNESS_USER_JS: &str = r#"// Written by the bug1681745-repro harness to prevent side effects.
+user_pref("app.update.background.enabled", false);
+user_pref("app.update.auto", false);
+user_pref("toolkit.winRegisterApplicationRestart", false);
+user_pref("default-browser-agent.enabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+"#;
+
+fn write_harness_user_js(profile_dir: &Path) -> Result<(), String> {
+    fs::write(profile_dir.join("user.js"), HARNESS_USER_JS)
+        .map_err(|e| format!("write user.js: {e}"))
+}
+
+fn firefox_command(firefox: &Path, install_dir: &Path, profile_dir: &Path) -> Command {
+    let mut cmd = Command::new(firefox);
+    cmd.current_dir(install_dir)
+        .args([
+            "--headless",
+            "--new-instance",
+            "--profile",
+            &profile_dir.to_string_lossy(),
+        ])
+        .env("MOZ_NO_REMOTE", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
 
 fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let start = Instant::now();
