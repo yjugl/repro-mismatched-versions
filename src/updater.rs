@@ -138,7 +138,7 @@ pub fn launch_during_update(
             })
             .collect();
 
-        let dll_targets = ["xul.dll", "nss3.dll", "mozglue.dll"];
+        let dll_targets = ["dxcompiler.dll"];
         loop {
             match updater_proc.try_wait() {
                 Ok(Some(_)) => break,
