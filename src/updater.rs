@@ -43,6 +43,7 @@ pub fn launch_during_update(
     launch_delay_ms: u64,
     callback: bool,
     simulate_removefile: bool,
+    windbgx: bool,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -101,11 +102,20 @@ pub fn launch_during_update(
         updater_args.push(install_dir.to_string_lossy().into_owned());
         updater_args.push(firefox.to_string_lossy().into_owned());
     }
-    let mut updater_proc = Command::new(&updater)
-        .current_dir(&install_dir)
-        .args(&updater_args)
-        .spawn()
-        .map_err(|e| format!("start updater.exe: {e}"))?;
+    let mut updater_proc = if windbgx {
+        let mut cmd = Command::new("WinDbgX.exe");
+        cmd.current_dir(&install_dir)
+            .arg(&updater)
+            .args(&updater_args);
+        println!("    launching updater.exe under WinDbgX (timeout extended to 1h)");
+        cmd.spawn().map_err(|e| format!("start WinDbgX.exe: {e}"))?
+    } else {
+        Command::new(&updater)
+            .current_dir(&install_dir)
+            .args(&updater_args)
+            .spawn()
+            .map_err(|e| format!("start updater.exe: {e}"))?
+    };
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
@@ -165,7 +175,8 @@ pub fn launch_during_update(
 
         let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
 
-        let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(120))
+        let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
+        let exit = wait_with_timeout(&mut updater_proc, updater_timeout)
             .unwrap_or_else(|| {
                 let _ = updater_proc.kill();
                 -1
@@ -216,7 +227,8 @@ pub fn launch_during_update(
 
     let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
 
-    let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
+    let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(60) };
+    let exit = wait_with_timeout(&mut updater_proc, updater_timeout)
         .unwrap_or_else(|| {
             let _ = updater_proc.kill();
             -1
@@ -336,6 +348,7 @@ pub fn lock_during_update(
     mar_file: &Path,
     run_dir: &Path,
     simulate_removefile: bool,
+    windbgx: bool,
 ) -> Result<Outcome, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -408,26 +421,37 @@ pub fn lock_during_update(
         }
     }
 
-    let mut updater_proc = Command::new(&updater)
-        .current_dir(&install_dir)
-        .args([
-            "3",
-            &patch_dir.to_string_lossy(),
-            &install_dir.to_string_lossy(),
-            &install_dir.to_string_lossy(),
-            "first",
-            "0",
-        ])
-        .spawn()
-        .map_err(|e| format!("start updater.exe: {e}"))?;
+    let updater_args = [
+        "3",
+        &patch_dir.to_string_lossy(),
+        &install_dir.to_string_lossy(),
+        &install_dir.to_string_lossy(),
+        "first",
+        "0",
+    ];
+    let mut updater_proc = if windbgx {
+        let mut cmd = Command::new("WinDbgX.exe");
+        cmd.current_dir(&install_dir)
+            .arg(&updater)
+            .args(updater_args);
+        println!("    launching updater.exe under WinDbgX (timeout extended to 1h)");
+        cmd.spawn().map_err(|e| format!("start WinDbgX.exe: {e}"))?
+    } else {
+        Command::new(&updater)
+            .current_dir(&install_dir)
+            .args(updater_args)
+            .spawn()
+            .map_err(|e| format!("start updater.exe: {e}"))?
+    };
 
     let update_log = patch_dir.join("update.log");
     let mut dll_handles: Vec<(String, HANDLE)> = Vec::new();
     let mut locked_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let lock_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
     let start = Instant::now();
     loop {
-        if start.elapsed() > Duration::from_secs(120) {
+        if start.elapsed() > lock_timeout {
             break;
         }
         match updater_proc.try_wait() {
@@ -464,7 +488,8 @@ pub fn lock_during_update(
     let phase_at_launch = last_nonempty_line(&update_log)
         .unwrap_or_else(|| "<no log yet>".to_string());
 
-    let exit = wait_with_timeout(&mut updater_proc, Duration::from_secs(60))
+    let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(60) };
+    let exit = wait_with_timeout(&mut updater_proc, updater_timeout)
         .unwrap_or_else(|| {
             let _ = updater_proc.kill();
             -1

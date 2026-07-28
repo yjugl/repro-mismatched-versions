@@ -26,6 +26,7 @@ struct Config {
     complete_update: bool,
     simulate_removefile: bool,
     tc_partial: bool,
+    windbgx: bool,
 }
 
 impl Default for Config {
@@ -47,6 +48,7 @@ impl Default for Config {
             complete_update: false,
             simulate_removefile: false,
             tc_partial: false,
+            windbgx: false,
         }
     }
 }
@@ -80,6 +82,8 @@ OPTIONS:
                           failure. After a failed update, rename it back (rollback).
     --tc-partial          Use the partial MAR from a hardcoded Taskcluster artifact URL
                           instead of the FTP partial
+    --windbgx             Launch updater.exe under WinDbgX.exe for debugging.
+                          Timeouts are extended to 1 hour so you can step through.
     -h, --help            Print this help
 ";
 
@@ -229,6 +233,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             &mar_file,
             &run_dir,
             cfg.simulate_removefile,
+            cfg.windbgx,
         )?;
         let buf = report("lock-test", &outcome);
         let state_suffix = match outcome.tree_state {
@@ -286,6 +291,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 delay,
                 cfg.callback,
                 cfg.simulate_removefile,
+                cfg.windbgx,
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -441,6 +447,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--complete-update" => cfg.complete_update = true,
             "--simulate-removefile" => cfg.simulate_removefile = true,
             "--tc-partial" => cfg.tc_partial = true,
+            "--windbgx" => cfg.windbgx = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
