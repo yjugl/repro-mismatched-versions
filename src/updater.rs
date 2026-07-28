@@ -193,6 +193,7 @@ pub fn launch_during_update(
             let _ = ff.wait();
         }
         let crashreporter_found = kill_firefox_in(&install_dir);
+        cleanup_firefox_registrations(&install_dir);
         thread::sleep(Duration::from_millis(800));
 
         if simulate_removefile {
@@ -240,6 +241,7 @@ pub fn launch_during_update(
         let _ = ff.wait();
     }
     let crashreporter_found = kill_firefox_in(&install_dir);
+    cleanup_firefox_registrations(&install_dir);
     thread::sleep(Duration::from_millis(800));
 
     if simulate_removefile {
@@ -542,14 +544,17 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
         .spawn()
         .map_err(|e| format!("start firefox.exe: {e}"))?;
 
-    match wait_with_timeout(&mut proc, Duration::from_secs(30)) {
-        Some(code) => Ok(StartupCheck::Exited(code)),
+    let result = match wait_with_timeout(&mut proc, Duration::from_secs(30)) {
+        Some(code) => StartupCheck::Exited(code),
         None => {
             kill_tree(proc.id());
             let _ = proc.wait();
-            Ok(StartupCheck::StillRunning)
+            StartupCheck::StillRunning
         }
-    }
+    };
+    kill_firefox_in(install_dir);
+    cleanup_firefox_registrations(install_dir);
+    Ok(result)
 }
 
 // --- helpers --------------------------------------------------------------
@@ -558,6 +563,7 @@ const HARNESS_USER_JS: &str = r#"// Written by the bug1681745-repro harness to p
 user_pref("app.update.background.enabled", false);
 user_pref("app.update.auto", false);
 user_pref("toolkit.winRegisterApplicationRestart", false);
+user_pref("browser.startup.windowsLaunchOnLogin.enabled", false);
 user_pref("default-browser-agent.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
@@ -709,6 +715,71 @@ fn kill_firefox_in(install_dir: &Path) -> bool {
         CloseHandle(snap);
     }
     crashreporter_found
+}
+
+/// Remove Windows startup registrations (Run keys + scheduled tasks) that
+/// the callback-launched Firefox created from this install directory.
+fn cleanup_firefox_registrations(install_dir: &Path) {
+    let dir_lower = install_dir.to_string_lossy().to_lowercase();
+
+    // 1. HKCU\...\Run — Firefox registers "Mozilla-Firefox-<hash>" entries
+    //    with "<install>\firefox.exe -os-autostart".
+    if let Ok(output) = Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(idx) = trimmed.find("REG_SZ") {
+                let name = trimmed[..idx].trim();
+                let value = trimmed[idx + "REG_SZ".len()..].trim();
+                if name.starts_with("Mozilla-Firefox-")
+                    && value.to_lowercase().contains(&dir_lower)
+                {
+                    let _ = Command::new("reg")
+                        .args([
+                            "delete",
+                            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                            "/v", name, "/f",
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    // 2. Scheduled tasks — Firefox registers "Firefox Background Update ...
+    //    <hash>" and "Firefox Default Browser Agent <hash>" under \Mozilla\.
+    if let Ok(output) = Command::new("schtasks")
+        .args(["/Query", "/TN", r"\Mozilla\", "/V", "/FO", "LIST"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut current_task = String::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(name) = trimmed.strip_prefix("TaskName:") {
+                current_task = name.trim().to_string();
+            } else if let Some(cmd) = trimmed.strip_prefix("Task To Run:") {
+                if cmd.trim().to_lowercase().contains(&dir_lower)
+                    && !current_task.is_empty()
+                {
+                    let _ = Command::new("schtasks")
+                        .args(["/Delete", "/TN", &current_task, "/F"])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
