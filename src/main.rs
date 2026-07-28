@@ -27,6 +27,7 @@ struct Config {
     simulate_removefile: bool,
     tc_partial: bool,
     windbgx: bool,
+    custom_updater: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -49,6 +50,7 @@ impl Default for Config {
             simulate_removefile: false,
             tc_partial: false,
             windbgx: false,
+            custom_updater: None,
         }
     }
 }
@@ -84,6 +86,11 @@ OPTIONS:
                           instead of the FTP partial
     --windbgx             Launch updater.exe under WinDbgX.exe for debugging.
                           Timeouts are extended to 1 hour so you can step through.
+    --custom-updater <PATH>  Copy the given binary into the install tree as
+                          updater-custom.exe and launch it instead of the
+                          stock updater.exe. The original updater.exe is kept
+                          so the MAR can patch it normally. Useful for applying
+                          unsigned MARs with a locally-built updater.
     -h, --help            Print this help
 ";
 
@@ -114,6 +121,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         ));
     }
 
+    if let Some(ref p) = cfg.custom_updater {
+        if !p.exists() {
+            return Err(format!("--custom-updater path does not exist: {}", p.display()));
+        }
+    }
+
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let downloads = root.join("downloads");
     let install_base_root = root.join("install-base");
@@ -123,6 +136,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     let update_kind = if cfg.complete_update { "complete" } else { "partial" };
     println!("== Preparing assets: {} -> {} ({}, {} update) ==", cfg.from, cfg.to, cfg.platform, update_kind);
+    if let Some(ref p) = cfg.custom_updater {
+        println!("Custom updater (will run as updater-custom.exe): {}", p.display());
+    }
     let complete_url = mozilla::complete_mar_url(&cfg.from, &cfg.platform);
     println!("Complete MAR (signed {} base):", cfg.from);
     println!("  {complete_url}");
@@ -176,11 +192,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         &to_base,
         &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to)),
     )?;
+    let classify_ignore: &[&str] = if cfg.custom_updater.is_some() { &["updater-custom.exe"] } else { &[] };
 
     // --- Diagnostic: classify an existing tree and stop ------------------
     if let Some(dir) = &cfg.classify {
         println!("\n== Classifying {} ==", dir.display());
-        let report = from_manifest.classify(&to_manifest, dir, true)?;
+        let report = from_manifest.classify(&to_manifest, dir, true, classify_ignore)?;
         let verdict = if report.is_damaged() {
             "DAMAGED (mixed-version and/or corrupt)"
         } else if report.is_clean_rolledback() {
@@ -234,6 +251,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             &run_dir,
             cfg.simulate_removefile,
             cfg.windbgx,
+            cfg.custom_updater.as_deref(),
         )?;
         let buf = report("lock-test", &outcome);
         let state_suffix = match outcome.tree_state {
@@ -250,7 +268,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if outcome.tree_state == TreeState::Damaged {
             let install_in_snapshot = snapshot.join("install");
             let summary_report = from_manifest
-                .classify(&to_manifest, &install_in_snapshot, true)
+                .classify(&to_manifest, &install_in_snapshot, true, classify_ignore)
                 .unwrap_or(outcome.report.clone());
             let _ = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &cfg.from, &cfg.to);
         }
@@ -292,6 +310,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.callback,
                 cfg.simulate_removefile,
                 cfg.windbgx,
+                cfg.custom_updater.as_deref(),
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -310,7 +329,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             if outcome.tree_state == TreeState::Damaged {
                 let install_in_snapshot = snapshot.join("install");
                 let summary_report = from_manifest
-                    .classify(&to_manifest, &install_in_snapshot, true)
+                    .classify(&to_manifest, &install_in_snapshot, true, classify_ignore)
                     .unwrap_or_else(|e| {
                         buf.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
                         outcome.report.clone()
@@ -448,6 +467,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--simulate-removefile" => cfg.simulate_removefile = true,
             "--tc-partial" => cfg.tc_partial = true,
             "--windbgx" => cfg.windbgx = true,
+            "--custom-updater" => cfg.custom_updater = Some(PathBuf::from(next_val(&mut args, "--custom-updater")?)),
             other => return Err(format!("unknown argument: {other}")),
         }
     }

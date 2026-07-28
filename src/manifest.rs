@@ -106,6 +106,7 @@ impl Manifest {
         to: &Manifest,
         tree: &Path,
         verify_unchanged: bool,
+        ignore: &[&str],
     ) -> Result<TreeReport, String> {
         let mut r = TreeReport::default();
 
@@ -114,6 +115,9 @@ impl Manifest {
         keys.extend(to.files.keys());
 
         for rel in keys {
+            if ignore.iter().any(|i| rel.eq_ignore_ascii_case(i)) {
+                continue;
+            }
             let f = self.files.get(rel);
             let t = to.files.get(rel);
             let path = tree.join(rel.replace('\\', "/"));

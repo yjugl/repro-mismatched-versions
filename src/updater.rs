@@ -44,6 +44,7 @@ pub fn launch_during_update(
     callback: bool,
     simulate_removefile: bool,
     windbgx: bool,
+    custom_updater: Option<&Path>,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -54,6 +55,12 @@ pub fn launch_during_update(
     }
     copy_tree(install_base, &install_dir)?;
 
+    if let Some(src) = custom_updater {
+        let dst = install_dir.join("updater-custom.exe");
+        fs::copy(src, &dst).map_err(|e| format!("copy custom updater to {}: {e}", dst.display()))?;
+        println!("    installed custom updater as updater-custom.exe");
+    }
+
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
     fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
     fs::write(patch_dir.join("update.status"), b"pending")
@@ -62,7 +69,11 @@ pub fn launch_during_update(
     fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(&profile_dir)?;
 
-    let updater = install_dir.join("updater.exe");
+    let updater = if custom_updater.is_some() {
+        install_dir.join("updater-custom.exe")
+    } else {
+        install_dir.join("updater.exe")
+    };
     let firefox = install_dir.join("firefox.exe");
     if !updater.exists() {
         return Err(format!("updater.exe not found: {}", updater.display()));
@@ -84,6 +95,7 @@ pub fn launch_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
+                    custom_updater.is_some(),
                 );
             }
         }
@@ -209,6 +221,7 @@ pub fn launch_during_update(
             exit,
             phase_at_launch,
             crashreporter_found,
+            custom_updater.is_some(),
         );
     }
 
@@ -257,6 +270,7 @@ pub fn launch_during_update(
         exit,
         phase_at_launch,
         crashreporter_found,
+        custom_updater.is_some(),
     )
 }
 
@@ -269,7 +283,9 @@ fn finish_classify(
     exit: i32,
     phase_at_launch: String,
     crashreporter_found: bool,
+    custom_updater: bool,
 ) -> Result<Outcome, String> {
+    let ignore: &[&str] = if custom_updater { &["updater-custom.exe"] } else { &[] };
     let status = fs::read_to_string(patch_dir.join("update.status"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "<missing>".to_string());
@@ -278,7 +294,7 @@ fn finish_classify(
         let _ = fs::write(run_dir.join("update.log"), log);
     }
 
-    let report = from_manifest.classify(to_manifest, install_dir, false)?;
+    let report = from_manifest.classify(to_manifest, install_dir, false, ignore)?;
     let backups = find_backups(install_dir)?;
     let tobedeleted = install_dir.join("tobedeleted").exists();
 
@@ -351,6 +367,7 @@ pub fn lock_during_update(
     run_dir: &Path,
     simulate_removefile: bool,
     windbgx: bool,
+    custom_updater: Option<&Path>,
 ) -> Result<Outcome, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -367,13 +384,23 @@ pub fn lock_during_update(
     }
     copy_tree(install_base, &install_dir)?;
 
+    if let Some(src) = custom_updater {
+        let dst = install_dir.join("updater-custom.exe");
+        fs::copy(src, &dst).map_err(|e| format!("copy custom updater to {}: {e}", dst.display()))?;
+        println!("    installed custom updater as updater-custom.exe");
+    }
+
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
     fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
     fs::write(patch_dir.join("update.status"), b"pending")
         .map_err(|e| format!("write update.status: {e}"))?;
     fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
 
-    let updater = install_dir.join("updater.exe");
+    let updater = if custom_updater.is_some() {
+        install_dir.join("updater-custom.exe")
+    } else {
+        install_dir.join("updater.exe")
+    };
     if !updater.exists() {
         return Err(format!("updater.exe not found: {}", updater.display()));
     }
@@ -418,6 +445,7 @@ pub fn lock_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
+                    custom_updater.is_some(),
                 );
             }
         }
@@ -505,7 +533,7 @@ pub fn lock_during_update(
         removefile_rollback(&install_dir);
     }
 
-    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false)
+    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some())
 }
 
 fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {
