@@ -33,6 +33,8 @@ struct Config {
     force_fail_before: Option<String>,
     force_fail_after: Option<String>,
     launch_during: Option<String>,
+    nightly: bool,
+    version: Option<String>,
 }
 
 impl Default for Config {
@@ -61,6 +63,8 @@ impl Default for Config {
             force_fail_before: None,
             force_fail_after: None,
             launch_during: None,
+            nightly: false,
+            version: None,
         }
     }
 }
@@ -72,9 +76,15 @@ USAGE:
     bug1681745-repro [OPTIONS]
 
 OPTIONS:
-    --from <VERSION>      Source release version      [default: 152.0.6]
-    --to <VERSION>        Target release version      [default: 153.0]
+    --from <VERSION|ID>   Source version (release) or build ID (nightly)
+                                                       [default: 152.0.6]
+    --to <VERSION|ID>     Target version (release) or build ID (nightly)
+                                                       [default: 153.0]
     --platform <PLAT>     win64 | win32 | win64-aarch64 [default: win64]
+    --nightly             Nightly mode: --from and --to are 14-digit build IDs
+                          (e.g. 20260728214328). Requires --version.
+    --version <VER>       Nightly version string (e.g. 155.0a1).
+                          Required with --nightly; ignored without.
     --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,5000,6000,7000,8000,9000,10000,12000]
                           0 = adaptive: poll update.log and launch at the EXECUTE boundary
     --iterations <N>      Iterations per delay         [default: 2]
@@ -164,65 +174,131 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let install_base_root = root.join("install-base");
     let work = root.join("work");
 
+    let channel_id = if cfg.nightly { "firefox-mozilla-central" } else { "firefox-mozilla-release" };
+
+    if cfg.nightly {
+        cfg.version.as_ref().ok_or("--nightly requires --version <VER> (e.g. 155.0a1)")?;
+        mozilla::validate_build_id(&cfg.from).map_err(|e| format!("--from: {e}"))?;
+        mozilla::validate_build_id(&cfg.to).map_err(|e| format!("--to: {e}"))?;
+        if cfg.tc_partial {
+            return Err("--tc-partial is not supported in nightly mode".to_string());
+        }
+    }
+
+    let nv = cfg.version.as_deref();
+
+    let (from_label, to_label) = if cfg.nightly {
+        let v = nv.unwrap();
+        (format!("nightly {v} ({})", cfg.from), format!("nightly {v} ({})", cfg.to))
+    } else {
+        (cfg.from.clone(), cfg.to.clone())
+    };
+
+    let from_complete_url = if cfg.nightly {
+        mozilla::nightly_complete_mar_url(&cfg.from, nv.unwrap(), &cfg.platform)
+    } else {
+        mozilla::complete_mar_url(&cfg.from, &cfg.platform)
+    };
+    let from_complete_mar = downloads.join(if cfg.nightly {
+        format!("firefox-nightly-{}.complete.mar", cfg.from)
+    } else {
+        format!("firefox-{}.complete.mar", cfg.from)
+    });
+
+    let to_complete_url = if cfg.nightly {
+        mozilla::nightly_complete_mar_url(&cfg.to, nv.unwrap(), &cfg.platform)
+    } else {
+        mozilla::complete_mar_url(&cfg.to, &cfg.platform)
+    };
+    let to_complete_mar = downloads.join(if cfg.nightly {
+        format!("firefox-nightly-{}.complete.mar", cfg.to)
+    } else {
+        format!("firefox-{}.complete.mar", cfg.to)
+    });
+
+    let install_base_path = if cfg.nightly {
+        install_base_root.join(format!("firefox-nightly-{}", cfg.from))
+    } else {
+        install_base_root.join("firefox")
+    };
+    let to_base = if cfg.nightly {
+        install_base_root.join(format!("firefox-nightly-{}", cfg.to))
+    } else {
+        install_base_root.join(format!("firefox-{}", cfg.to))
+    };
+    let from_manifest_path = if cfg.nightly {
+        install_base_root.join(format!("firefox-nightly-{}.manifest.tsv", cfg.from))
+    } else {
+        install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.from))
+    };
+    let to_manifest_path = if cfg.nightly {
+        install_base_root.join(format!("firefox-nightly-{}.manifest.tsv", cfg.to))
+    } else {
+        install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to))
+    };
+
     let agent = mozilla::build_agent();
 
     let update_kind = if cfg.complete_update { "complete" } else { "partial" };
-    println!("== Preparing assets: {} -> {} ({}, {} update) ==", cfg.from, cfg.to, cfg.platform, update_kind);
+    println!("== Preparing assets: {} -> {} ({}, {} update) ==", from_label, to_label, cfg.platform, update_kind);
     if let Some(ref p) = cfg.custom_updater {
         println!("Custom updater (will run as updater-custom.exe): {}", p.display());
     }
-    let complete_url = mozilla::complete_mar_url(&cfg.from, &cfg.platform);
-    println!("Complete MAR (signed {} base):", cfg.from);
-    println!("  {complete_url}");
-    let complete_mar = downloads.join(format!("firefox-{}.complete.mar", cfg.from));
-    mozilla::download(&agent, &complete_url, &complete_mar)?;
+    println!("Complete MAR (signed {} base):", from_label);
+    println!("  {from_complete_url}");
+    mozilla::download(&agent, &from_complete_url, &from_complete_mar)?;
 
-    let install_base = install_base_root.join("firefox");
     println!("Extracting signed install base from complete MAR ...");
-    mar::build_signed_base(&complete_mar, &install_base)?;
-    println!("  signed base ready: {}", install_base.display());
+    mar::build_signed_base(&from_complete_mar, &install_base_path, channel_id)?;
+    println!("  signed base ready: {}", install_base_path.display());
 
     // --- 2. Download the update MAR + to reference MAR --------------------
-    let to_complete_url = mozilla::complete_mar_url(&cfg.to, &cfg.platform);
-    let to_complete_mar = downloads.join(format!("firefox-{}.complete.mar", cfg.to));
-
     let mar_file;
     if cfg.complete_update {
-        println!("Complete MAR (signed {} target, used as update + reference):", cfg.to);
+        println!("Complete MAR (signed {} target, used as update + reference):", to_label);
         println!("  {to_complete_url}");
         mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
         mar_file = to_complete_mar.clone();
     } else if cfg.tc_partial {
         let mar_url = "https://firefox-ci-tc.services.mozilla.com/api/queue/v1/task/NmZtQ7EAQ_qhCy4NUSDz2A/runs/0/artifacts/public%2Fbuild%2F152.0.6-153.0-win64-en-US.partial-firefox-exe-last-v2.mar";
-        println!("Partial MAR ({} -> {}, Taskcluster artifact):", cfg.from, cfg.to);
+        println!("Partial MAR ({} -> {}, Taskcluster artifact):", from_label, to_label);
         println!("  {mar_url}");
         mar_file = downloads.join(format!("firefox-{}-{}.partial-tc.mar", cfg.from, cfg.to));
         mozilla::download(&agent, mar_url, &mar_file)?;
     } else {
-        let mar_url = mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform);
-        println!("Partial MAR ({} -> {}):", cfg.from, cfg.to);
+        let (mar_url, mar_filename) = if cfg.nightly {
+            (
+                mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, nv.unwrap(), &cfg.platform),
+                format!("firefox-nightly-{}-{}.partial.mar", cfg.from, cfg.to),
+            )
+        } else {
+            (
+                mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform),
+                format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to),
+            )
+        };
+        println!("Partial MAR ({} -> {}):", from_label, to_label);
         println!("  {mar_url}");
-        mar_file = downloads.join(format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to));
+        mar_file = downloads.join(mar_filename);
         mozilla::download(&agent, &mar_url, &mar_file)?;
 
-        println!("Complete MAR (signed {} target, for content classification):", cfg.to);
+        println!("Complete MAR (signed {} target, for content classification):", to_label);
         println!("  {to_complete_url}");
         mozilla::download(&agent, &to_complete_url, &to_complete_mar)?;
     }
-    let to_base = install_base_root.join(format!("firefox-{}", cfg.to));
-    println!("Extracting signed {} target from complete MAR ...", cfg.to);
-    mar::build_signed_base(&to_complete_mar, &to_base)?;
+    println!("Extracting signed {} target from complete MAR ...", to_label);
+    mar::build_signed_base(&to_complete_mar, &to_base, channel_id)?;
     println!("  signed target ready: {}", to_base.display());
 
     // --- 2c. Fingerprint both reference trees (cached beside install-base) ----
     println!("Fingerprinting reference trees for content-based classification ...");
     let from_manifest = manifest::Manifest::load_or_build(
-        &install_base,
-        &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.from)),
+        &install_base_path,
+        &from_manifest_path,
     )?;
     let to_manifest = manifest::Manifest::load_or_build(
         &to_base,
-        &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to)),
+        &to_manifest_path,
     )?;
     let mut classify_ignore_vec: Vec<&str> = Vec::new();
     if cfg.custom_updater.is_some() {
@@ -262,7 +338,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             println!("    DESTROYED   : {f}");
         }
         let summary = dir.join("file-status.txt");
-        match report.write_summary(&summary, &cfg.from, &cfg.to) {
+        match report.write_summary(&summary, &from_label, &to_label) {
             Ok(()) => println!("  wrote file-status summary: {}", summary.display()),
             Err(e) => eprintln!("  warning: could not write file-status summary: {e}"),
         }
@@ -274,7 +350,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     if cfg.prepare_only {
-        println!("\nAssets ready. Signed install base: {}", install_base.display());
+        println!("\nAssets ready. Signed install base: {}", install_base_path.display());
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -328,7 +404,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         println!("\n== Lock test: holding dependentlibs.list + DLLs open during update ==");
         let run_dir = work.join("lock-test");
         let outcome = updater::lock_during_update(
-            &install_base,
+            &install_base_path,
             &from_manifest,
             &to_manifest,
             &mar_file,
@@ -355,7 +431,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let summary_report = from_manifest
                 .classify(&to_manifest, &install_in_snapshot, true, classify_ignore)
                 .unwrap_or(outcome.report.clone());
-            let _ = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &cfg.from, &cfg.to);
+            let _ = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &from_label, &to_label);
         }
         print!("{buf}");
         return Ok(if outcome.tree_state == TreeState::Damaged {
@@ -386,7 +462,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
             let outcome = updater::launch_during_update(
-                &install_base,
+                &install_base_path,
                 &from_manifest,
                 &to_manifest,
                 &mar_file,
@@ -421,7 +497,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                         buf.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
                         outcome.report.clone()
                     });
-                if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &cfg.from, &cfg.to) {
+                if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &from_label, &to_label) {
                     buf.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
                 }
                 damaged_dirs.push(snapshot);
@@ -700,6 +776,8 @@ fn parse_args() -> Result<Option<Config>, String> {
                     next_val(&mut args, "--launch-during")?.replace('\\', "/"),
                 );
             }
+            "--nightly" => cfg.nightly = true,
+            "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             other => return Err(format!("unknown argument: {other}")),
         }
     }

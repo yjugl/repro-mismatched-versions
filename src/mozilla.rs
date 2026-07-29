@@ -1,4 +1,4 @@
-//! Download URLs for release MAR assets and a small downloader.
+//! Download URLs for release and nightly MAR assets and a small downloader.
 
 use std::fs::{self, File};
 use std::io;
@@ -28,6 +28,55 @@ pub fn complete_mar_url(version: &str, platform: &str) -> String {
     format!(
         "https://ftp.mozilla.org/pub/firefox/releases/{version}/update/{platform}/en-US/\
          firefox-{version}.complete.mar"
+    )
+}
+
+pub fn validate_build_id(s: &str) -> Result<(), String> {
+    if s.len() != 14 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid build ID: '{s}' (expected 14-digit timestamp like 20260728214328)"
+        ));
+    }
+    Ok(())
+}
+
+/// `20260728214328` → `2026-07-28-21-43-28-mozilla-central`
+fn build_id_to_dir(build_id: &str) -> String {
+    format!(
+        "{}-{}-{}-{}-{}-{}-mozilla-central",
+        &build_id[0..4],
+        &build_id[4..6],
+        &build_id[6..8],
+        &build_id[8..10],
+        &build_id[10..12],
+        &build_id[12..14],
+    )
+}
+
+/// e.g. `https://ftp.mozilla.org/pub/firefox/nightly/2026/07/2026-07-28-21-43-28-mozilla-central/firefox-155.0a1.en-US.win64.complete.mar`
+pub fn nightly_complete_mar_url(build_id: &str, version: &str, platform: &str) -> String {
+    let dir = build_id_to_dir(build_id);
+    format!(
+        "https://ftp.mozilla.org/pub/firefox/nightly/{}/{}/{dir}/\
+         firefox-{version}.en-US.{platform}.complete.mar",
+        &build_id[0..4],
+        &build_id[4..6],
+    )
+}
+
+/// e.g. `https://ftp.mozilla.org/pub/firefox/nightly/partials/2026/07/2026-07-28-21-43-28-mozilla-central/firefox-mozilla-central-155.0a1-win64-en-US-20260728095222-20260728214328.partial.mar`
+pub fn nightly_partial_mar_url(
+    from_id: &str,
+    to_id: &str,
+    version: &str,
+    platform: &str,
+) -> String {
+    let dir = build_id_to_dir(to_id);
+    format!(
+        "https://ftp.mozilla.org/pub/firefox/nightly/partials/{}/{}/{dir}/\
+         firefox-mozilla-central-{version}-{platform}-en-US-{from_id}-{to_id}.partial.mar",
+        &to_id[0..4],
+        &to_id[4..6],
     )
 }
 

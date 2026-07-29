@@ -24,12 +24,15 @@ use std::path::Path;
 const SKIP: [&str; 1] = ["updatev3.manifest"];
 
 /// The complete MAR does not carry `update-settings.ini`, but the updater requires it.
-const UPDATE_SETTINGS_INI: &str = "\
-; If you modify this file updates may fail.\n\
-; Do not modify this file.\n\
-\n\
-[Settings]\n\
-ACCEPTED_MAR_CHANNEL_IDS=firefox-mozilla-release\n";
+fn update_settings_ini(channel_id: &str) -> String {
+    format!(
+        "; If you modify this file updates may fail.\n\
+         ; Do not modify this file.\n\
+         \n\
+         [Settings]\n\
+         ACCEPTED_MAR_CHANNEL_IDS={channel_id}\n"
+    )
+}
 
 struct Entry {
     offset: u64,
@@ -43,7 +46,7 @@ fn be_u32(b: &[u8]) -> u32 {
 }
 
 /// Extract `mar_path` into `dest` and write `update-settings.ini`. Cached if `dest` looks complete.
-pub fn build_signed_base(mar_path: &Path, dest: &Path) -> Result<(), String> {
+pub fn build_signed_base(mar_path: &Path, dest: &Path, channel_id: &str) -> Result<(), String> {
     if dest.join("xul.dll.sig").exists() && dest.join("firefox.exe").exists() {
         println!("  cached signed base: {}", dest.display());
         return Ok(());
@@ -56,7 +59,7 @@ pub fn build_signed_base(mar_path: &Path, dest: &Path) -> Result<(), String> {
     let count = extract(mar_path, dest)?;
     println!("  extracted {count} files from {}", mar_path.display());
 
-    fs::write(dest.join("update-settings.ini"), UPDATE_SETTINGS_INI)
+    fs::write(dest.join("update-settings.ini"), update_settings_ini(channel_id))
         .map_err(|e| format!("write update-settings.ini: {e}"))?;
 
     if !dest.join("xul.dll.sig").exists() {

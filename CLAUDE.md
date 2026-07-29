@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A single-binary Rust harness (Windows only — supports win64, win32, win64-aarch64 via `--platform`) that reproduces
 [bug 1681745](https://bugzilla.mozilla.org/show_bug.cgi?id=1681745) — a Firefox
 startup crash caused by a **mixed-version install tree**. It downloads genuine
-Mozilla release MARs, reconstructs the signed "from" build, then drives a
+Mozilla release or nightly MARs, reconstructs the signed "from" build, then drives a
 launch-during-update file-lock race until `updater.exe` leaves the tree with
 binaries and `omni.ja` from two different versions. See `README.md` for the full
 background narrative; this file is the fast orientation.
@@ -21,6 +21,7 @@ cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-lau
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
 cargo run --release -- --no-callback             # omit updater callback args (not the real flow, but can expose different timing)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
+cargo run --release -- --nightly --version 155.0a1 --from 20260728095222 --to 20260728214328  # nightly builds by build ID
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
 cargo build --release
 ```
@@ -65,9 +66,10 @@ building blocks.
   preserved snapshot without a race). Note: `--classify` still runs the full
   prepare phase (downloads + extraction) to build the reference trees it
   classifies against.
-- **`mozilla.rs`** — release MAR download URLs (stable, version+platform-keyed,
-  no hg/Taskcluster resolution) and the `ureq` downloader (writes `.part` then
-  renames; skips existing non-empty files).
+- **`mozilla.rs`** — release and nightly MAR download URLs (release:
+  version+platform-keyed; nightly: build-ID+version+platform-keyed, directory
+  derived from the build ID timestamp) and the `ureq` downloader (writes `.part`
+  then renames; skips existing non-empty files).
 - **`mar.rs`** — minimal MAR-format reader. `build_signed_base()` extracts a
   complete MAR into an install tree and writes `update-settings.ini`. Each MAR
   entry is an independent `.xz` stream decompressed via `xz2`/liblzma. Used for
@@ -138,8 +140,9 @@ building blocks.
 
 ```
 downloads/                     complete (from + to) + partial MARs
-install-base/firefox/          pristine signed "from" build (extracted, cached)
-install-base/firefox-<to>/     pristine signed "to" reference build (extracted, cached)
+install-base/firefox/          pristine signed "from" build (release mode)
+install-base/firefox-<to>/     pristine signed "to" reference build (release mode)
+install-base/firefox-nightly-<buildid>/  pristine signed nightly build (nightly mode)
 install-base/firefox-*.manifest.tsv   size+sha256 fingerprints of each base (cached)
 work/<run>/                    per-attempt install/ + patch/ + ffprofile/ (deleted
                                unless the attempt is DAMAGED)
