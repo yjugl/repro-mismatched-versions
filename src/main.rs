@@ -278,30 +278,32 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // --- Rewrite MAR with reordered/force-fail manifest if requested -----
+    // --- Read and optionally rewrite the MAR manifest ---------------------
+    let mut manifest = mar::read_manifest(&mar_file)?;
+
     let has_reorder = !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty();
     let has_force_fail = cfg.force_fail_before.is_some() || cfg.force_fail_after.is_some();
+
+    if has_reorder {
+        println!("\n== Reordering updatev3.manifest ==");
+        manifest = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
+    }
+
+    let mut extra_entries: Vec<(&str, &[u8])> = Vec::new();
+    if let Some(ref target) = cfg.force_fail_before {
+        println!("\n== Inserting force-fail before '{target}' ==");
+        manifest = insert_force_fail(&manifest, target, false)?;
+        extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
+    } else if let Some(ref target) = cfg.force_fail_after {
+        println!("\n== Inserting force-fail after '{target}' ==");
+        manifest = insert_force_fail(&manifest, target, true)?;
+        extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
+    }
+
+    println!("\n== updatev3.manifest ==");
+    println!("{manifest}");
+
     let mar_file = if has_reorder || has_force_fail {
-        let mut manifest = mar::read_manifest(&mar_file)?;
-
-        if has_reorder {
-            println!("\n== Reordering updatev3.manifest ==");
-            manifest = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
-        }
-
-        let mut extra_entries: Vec<(&str, &[u8])> = Vec::new();
-        if let Some(ref target) = cfg.force_fail_before {
-            println!("\n== Inserting force-fail before '{target}' ==");
-            manifest = insert_force_fail(&manifest, target, false)?;
-            extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
-        } else if let Some(ref target) = cfg.force_fail_after {
-            println!("\n== Inserting force-fail after '{target}' ==");
-            manifest = insert_force_fail(&manifest, target, true)?;
-            extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
-        }
-
-        println!("{manifest}");
-
         let mut suffix = String::new();
         if has_reorder { suffix.push_str("-reordered"); }
         if has_force_fail { suffix.push_str("-forcefail"); }
