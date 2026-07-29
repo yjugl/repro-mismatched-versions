@@ -46,6 +46,7 @@ pub fn launch_during_update(
     windbgx: bool,
     custom_updater: Option<&Path>,
     force_fail: bool,
+    launch_during: Option<&str>,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -167,7 +168,7 @@ pub fn launch_during_update(
             })
             .collect();
 
-        let dll_targets = ["dxcompiler.dll"];
+        let launch_target = launch_during.unwrap_or("dxcompiler.dll");
         loop {
             match updater_proc.try_wait() {
                 Ok(Some(_)) => break,
@@ -178,11 +179,9 @@ pub fn launch_during_update(
                     return Err(format!("poll updater: {e}"));
                 }
             }
-            let all_patched = dll_targets.iter().all(|t| {
-                install_dir.join(format!("{t}.moz-backup")).exists()
-                    && install_dir.join(t).exists()
-            });
-            if all_patched {
+            let patched = install_dir.join(format!("{launch_target}.moz-backup")).exists()
+                && install_dir.join(launch_target).exists();
+            if patched {
                 break;
             }
             thread::sleep(Duration::from_millis(1));

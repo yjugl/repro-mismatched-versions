@@ -32,6 +32,7 @@ struct Config {
     apply_last: Vec<String>,
     force_fail_before: Option<String>,
     force_fail_after: Option<String>,
+    launch_during: Option<String>,
 }
 
 impl Default for Config {
@@ -59,6 +60,7 @@ impl Default for Config {
             apply_last: Vec::new(),
             force_fail_before: None,
             force_fail_after: None,
+            launch_during: None,
         }
     }
 }
@@ -112,6 +114,11 @@ OPTIONS:
                           patch is inserted immediately after the action for
                           FILE, so that file's action succeeds before the
                           updater fails.
+    --launch-during <FILE>  In adaptive mode (delay 0), launch Firefox when the
+                          updater starts patching FILE instead of dxcompiler.dll.
+                          The trigger is FILE.moz-backup appearing AND FILE
+                          itself existing (so for complete-update REMOVE/ADD
+                          pairs, it waits for the ADD, not just the REMOVE).
     -h, --help            Print this help
 ";
 
@@ -388,6 +395,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.windbgx,
                 cfg.custom_updater.as_deref(),
                 has_force_fail,
+                cfg.launch_during.as_deref(),
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -683,6 +691,11 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--force-fail-after" => {
                 cfg.force_fail_after = Some(
                     next_val(&mut args, "--force-fail-after")?.replace('\\', "/"),
+                );
+            }
+            "--launch-during" => {
+                cfg.launch_during = Some(
+                    next_val(&mut args, "--launch-during")?.replace('\\', "/"),
                 );
             }
             other => return Err(format!("unknown argument: {other}")),
