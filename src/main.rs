@@ -28,6 +28,8 @@ struct Config {
     tc_partial: bool,
     windbgx: bool,
     custom_updater: Option<PathBuf>,
+    apply_first: Vec<String>,
+    apply_last: Vec<String>,
 }
 
 impl Default for Config {
@@ -51,6 +53,8 @@ impl Default for Config {
             tc_partial: false,
             windbgx: false,
             custom_updater: None,
+            apply_first: Vec::new(),
+            apply_last: Vec::new(),
         }
     }
 }
@@ -91,6 +95,11 @@ OPTIONS:
                           stock updater.exe. The original updater.exe is kept
                           so the MAR can patch it normally. Useful for applying
                           unsigned MARs with a locally-built updater.
+    --apply-first <F,F,...>  Move PATCH/ADD/REMOVE operations for these files
+                          to the top of updatev3.manifest (in the order given).
+                          Rewrites the staged MAR before launching the updater.
+    --apply-last <F,F,...>   Move PATCH/ADD/REMOVE operations for these files
+                          to the bottom of updatev3.manifest (in the order given).
     -h, --help            Print this help
 ";
 
@@ -238,6 +247,27 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         println!("\nAssets ready. Signed install base: {}", install_base.display());
         return Ok(ExitCode::SUCCESS);
     }
+
+    // --- Rewrite MAR with reordered manifest if requested ----------------
+    let mar_file = if !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty() {
+        println!("\n== Reordering updatev3.manifest ==");
+        let manifest = mar::read_manifest(&mar_file)?;
+        let reordered = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
+        println!("{reordered}");
+        let reordered_mar = downloads.join(
+            mar_file
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+                + "-reordered.mar",
+        );
+        mar::rewrite_mar_manifest(&mar_file, &reordered_mar, &reordered)?;
+        println!("Modified MAR: {}", reordered_mar.display());
+        reordered_mar
+    } else {
+        mar_file
+    };
 
     // --- Lock test: hold files open directly, no Firefox -----------------
     if cfg.lock_test {
@@ -435,6 +465,92 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
     s
 }
 
+fn nth_quoted(s: &str, n: usize) -> Option<&str> {
+    let mut rest = s;
+    for i in 0..=n {
+        rest = rest.trim_start();
+        rest = rest.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        if i == n {
+            return Some(&rest[..end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    None
+}
+
+fn manifest_target_file(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let (op, rest) = trimmed.split_once(|c: char| c.is_ascii_whitespace())?;
+    match op {
+        // patch "patchfile" "target"
+        "patch" => nth_quoted(rest, 1),
+        // patch-if "testfile" "patchfile" "target"
+        "patch-if" => nth_quoted(rest, 2),
+        // add-if[-not] "testfile" "target"
+        "add-if" | "add-if-not" => nth_quoted(rest, 1),
+        // add/remove/rmdir "target"
+        "add" | "remove" | "rmdir" | "rmrfdir" => nth_quoted(rest, 0),
+        _ => None,
+    }
+}
+
+fn reorder_manifest(manifest: &str, apply_first: &[String], apply_last: &[String]) -> String {
+    let lines: Vec<&str> = manifest.lines().collect();
+    let mut preamble: Vec<&str> = Vec::new();
+    let mut first_buckets: Vec<Vec<&str>> = vec![vec![]; apply_first.len()];
+    let mut last_buckets: Vec<Vec<&str>> = vec![vec![]; apply_last.len()];
+    let mut middle: Vec<&str> = Vec::new();
+
+    for line in &lines {
+        if line.trim().starts_with("type ") {
+            preamble.push(line);
+            continue;
+        }
+        if let Some(target) = manifest_target_file(line) {
+            let normalized = target.replace('\\', "/");
+            let mut placed = false;
+            for (i, f) in apply_first.iter().enumerate() {
+                if normalized == *f {
+                    first_buckets[i].push(line);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                for (i, f) in apply_last.iter().enumerate() {
+                    if normalized == *f {
+                        last_buckets[i].push(line);
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if !placed {
+                middle.push(line);
+            }
+        } else {
+            middle.push(line);
+        }
+    }
+
+    let mut result: Vec<&str> = Vec::new();
+    result.extend(&preamble);
+    for bucket in &first_buckets {
+        result.extend(bucket);
+    }
+    result.extend(&middle);
+    for bucket in &last_buckets {
+        result.extend(bucket);
+    }
+
+    let mut text = result.join("\n");
+    if manifest.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 fn parse_args() -> Result<Option<Config>, String> {
     let mut cfg = Config::default();
     let mut args = std::env::args().skip(1);
@@ -468,6 +584,18 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--tc-partial" => cfg.tc_partial = true,
             "--windbgx" => cfg.windbgx = true,
             "--custom-updater" => cfg.custom_updater = Some(PathBuf::from(next_val(&mut args, "--custom-updater")?)),
+            "--apply-first" => {
+                cfg.apply_first = next_val(&mut args, "--apply-first")?
+                    .split(',')
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .collect();
+            }
+            "--apply-last" => {
+                cfg.apply_last = next_val(&mut args, "--apply-last")?
+                    .split(',')
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .collect();
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
