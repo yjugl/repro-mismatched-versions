@@ -30,6 +30,8 @@ struct Config {
     custom_updater: Option<PathBuf>,
     apply_first: Vec<String>,
     apply_last: Vec<String>,
+    force_fail_before: Option<String>,
+    force_fail_after: Option<String>,
 }
 
 impl Default for Config {
@@ -55,6 +57,8 @@ impl Default for Config {
             custom_updater: None,
             apply_first: Vec::new(),
             apply_last: Vec::new(),
+            force_fail_before: None,
+            force_fail_after: None,
         }
     }
 }
@@ -100,6 +104,14 @@ OPTIONS:
                           Rewrites the staged MAR before launching the updater.
     --apply-last <F,F,...>   Move PATCH/ADD/REMOVE operations for these files
                           to the bottom of updatev3.manifest (in the order given).
+    --force-fail-before <FILE>  Insert a PATCH instruction for an invalid patch
+                          (WILLFAIL.patch -> WILLFAIL) immediately before the
+                          action for FILE in updatev3.manifest, causing the
+                          updater to fail at that point. Rewrites the MAR.
+    --force-fail-after <FILE>   Same as --force-fail-before, but the invalid
+                          patch is inserted immediately after the action for
+                          FILE, so that file's action succeeds before the
+                          updater fails.
     -h, --help            Print this help
 ";
 
@@ -134,6 +146,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if !p.exists() {
             return Err(format!("--custom-updater path does not exist: {}", p.display()));
         }
+    }
+
+    if cfg.force_fail_before.is_some() && cfg.force_fail_after.is_some() {
+        return Err("--force-fail-before and --force-fail-after are mutually exclusive".to_string());
     }
 
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -201,7 +217,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         &to_base,
         &install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to)),
     )?;
-    let classify_ignore: &[&str] = if cfg.custom_updater.is_some() { &["updater-custom.exe"] } else { &[] };
+    let mut classify_ignore_vec: Vec<&str> = Vec::new();
+    if cfg.custom_updater.is_some() {
+        classify_ignore_vec.push("updater-custom.exe");
+    }
+    if cfg.force_fail_before.is_some() || cfg.force_fail_after.is_some() {
+        classify_ignore_vec.push("WILLFAIL");
+    }
+    let classify_ignore: &[&str] = &classify_ignore_vec;
 
     // --- Diagnostic: classify an existing tree and stop ------------------
     if let Some(dir) = &cfg.classify {
@@ -248,23 +271,45 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // --- Rewrite MAR with reordered manifest if requested ----------------
-    let mar_file = if !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty() {
-        println!("\n== Reordering updatev3.manifest ==");
-        let manifest = mar::read_manifest(&mar_file)?;
-        let reordered = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
-        println!("{reordered}");
-        let reordered_mar = downloads.join(
+    // --- Rewrite MAR with reordered/force-fail manifest if requested -----
+    let has_reorder = !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty();
+    let has_force_fail = cfg.force_fail_before.is_some() || cfg.force_fail_after.is_some();
+    let mar_file = if has_reorder || has_force_fail {
+        let mut manifest = mar::read_manifest(&mar_file)?;
+
+        if has_reorder {
+            println!("\n== Reordering updatev3.manifest ==");
+            manifest = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
+        }
+
+        let mut extra_entries: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(ref target) = cfg.force_fail_before {
+            println!("\n== Inserting force-fail before '{target}' ==");
+            manifest = insert_force_fail(&manifest, target, false)?;
+            extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
+        } else if let Some(ref target) = cfg.force_fail_after {
+            println!("\n== Inserting force-fail after '{target}' ==");
+            manifest = insert_force_fail(&manifest, target, true)?;
+            extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
+        }
+
+        println!("{manifest}");
+
+        let mut suffix = String::new();
+        if has_reorder { suffix.push_str("-reordered"); }
+        if has_force_fail { suffix.push_str("-forcefail"); }
+        let modified_mar = downloads.join(
             mar_file
                 .file_stem()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()
-                + "-reordered.mar",
+                + &suffix
+                + ".mar",
         );
-        mar::rewrite_mar_manifest(&mar_file, &reordered_mar, &reordered)?;
-        println!("Modified MAR: {}", reordered_mar.display());
-        reordered_mar
+        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries)?;
+        println!("Modified MAR: {}", modified_mar.display());
+        modified_mar
     } else {
         mar_file
     };
@@ -282,6 +327,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             cfg.simulate_removefile,
             cfg.windbgx,
             cfg.custom_updater.as_deref(),
+            has_force_fail,
         )?;
         let buf = report("lock-test", &outcome);
         let state_suffix = match outcome.tree_state {
@@ -341,6 +387,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.simulate_removefile,
                 cfg.windbgx,
                 cfg.custom_updater.as_deref(),
+                has_force_fail,
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -551,6 +598,38 @@ fn reorder_manifest(manifest: &str, apply_first: &[String], apply_last: &[String
     text
 }
 
+fn insert_force_fail(manifest: &str, target_file: &str, after: bool) -> Result<String, String> {
+    let normalized = target_file.replace('\\', "/");
+    let lines: Vec<&str> = manifest.lines().collect();
+    let mut found_pos = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(target) = manifest_target_file(line) {
+            if target.replace('\\', "/") == normalized {
+                found_pos = Some(i);
+                break;
+            }
+        }
+    }
+
+    let pos = found_pos.ok_or_else(|| {
+        let flag = if after { "--force-fail-after" } else { "--force-fail-before" };
+        format!("{flag}: file '{target_file}' not found in manifest")
+    })?;
+    let pos = if after { pos + 1 } else { pos };
+
+    let mut result: Vec<&str> = Vec::with_capacity(lines.len() + 1);
+    result.extend_from_slice(&lines[..pos]);
+    result.push("patch \"WILLFAIL.patch\" \"WILLFAIL\"");
+    result.extend_from_slice(&lines[pos..]);
+
+    let mut text = result.join("\n");
+    if manifest.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 fn parse_args() -> Result<Option<Config>, String> {
     let mut cfg = Config::default();
     let mut args = std::env::args().skip(1);
@@ -595,6 +674,16 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .split(',')
                     .map(|s| s.trim().replace('\\', "/"))
                     .collect();
+            }
+            "--force-fail-before" => {
+                cfg.force_fail_before = Some(
+                    next_val(&mut args, "--force-fail-before")?.replace('\\', "/"),
+                );
+            }
+            "--force-fail-after" => {
+                cfg.force_fail_after = Some(
+                    next_val(&mut args, "--force-fail-after")?.replace('\\', "/"),
+                );
             }
             other => return Err(format!("unknown argument: {other}")),
         }

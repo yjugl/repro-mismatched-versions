@@ -176,6 +176,7 @@ pub fn rewrite_mar_manifest(
     original: &Path,
     output: &Path,
     new_manifest_text: &str,
+    extra_entries: &[(&str, &[u8])],
 ) -> Result<(), String> {
     let data = fs::read(original).map_err(|e| format!("read {}: {e}", original.display()))?;
     if data.len() < 16 || &data[..4] != b"MAR1" {
@@ -213,6 +214,14 @@ pub fn rewrite_mar_manifest(
         }
     }
 
+    let mut extra_info: Vec<(u64, usize)> = Vec::new();
+    for &(_, content) in extra_entries {
+        let blob = xz_compress(content)?;
+        let offset = out.len() as u64;
+        extra_info.push((offset, blob.len()));
+        out.extend_from_slice(&blob);
+    }
+
     let new_index_offset = out.len() as u32;
 
     let mut index_bytes = Vec::new();
@@ -222,6 +231,14 @@ pub fn rewrite_mar_manifest(
         index_bytes.extend_from_slice(&(sz as u32).to_be_bytes());
         index_bytes.extend_from_slice(&entry.flags.to_be_bytes());
         index_bytes.extend_from_slice(entry.name.as_bytes());
+        index_bytes.push(0);
+    }
+    for (i, &(name, _)) in extra_entries.iter().enumerate() {
+        let (off, sz) = extra_info[i];
+        index_bytes.extend_from_slice(&(off as u32).to_be_bytes());
+        index_bytes.extend_from_slice(&(sz as u32).to_be_bytes());
+        index_bytes.extend_from_slice(&0o644u32.to_be_bytes());
+        index_bytes.extend_from_slice(name.as_bytes());
         index_bytes.push(0);
     }
     let index_size = index_bytes.len() as u32;

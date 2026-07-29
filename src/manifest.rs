@@ -15,6 +15,7 @@ fn is_ignored(rel: &str) -> bool {
         || rel.starts_with("tobedeleted\\")
         || rel.starts_with("updating\\")
         || rel == "update-settings.ini"
+        || rel == "WILLFAIL"
 }
 
 /// Size + SHA-256 of one file.

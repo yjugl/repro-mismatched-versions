@@ -45,6 +45,7 @@ pub fn launch_during_update(
     simulate_removefile: bool,
     windbgx: bool,
     custom_updater: Option<&Path>,
+    force_fail: bool,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -59,6 +60,11 @@ pub fn launch_during_update(
         let dst = install_dir.join("updater-custom.exe");
         fs::copy(src, &dst).map_err(|e| format!("copy custom updater to {}: {e}", dst.display()))?;
         println!("    installed custom updater as updater-custom.exe");
+    }
+
+    if force_fail {
+        fs::write(install_dir.join("WILLFAIL"), b"")
+            .map_err(|e| format!("write WILLFAIL: {e}"))?;
     }
 
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
@@ -95,7 +101,7 @@ pub fn launch_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
-                    custom_updater.is_some(),
+                    custom_updater.is_some(), force_fail,
                 );
             }
         }
@@ -222,6 +228,7 @@ pub fn launch_during_update(
             phase_at_launch,
             crashreporter_found,
             custom_updater.is_some(),
+            force_fail,
         );
     }
 
@@ -271,6 +278,7 @@ pub fn launch_during_update(
         phase_at_launch,
         crashreporter_found,
         custom_updater.is_some(),
+        force_fail,
     )
 }
 
@@ -284,8 +292,12 @@ fn finish_classify(
     phase_at_launch: String,
     crashreporter_found: bool,
     custom_updater: bool,
+    force_fail: bool,
 ) -> Result<Outcome, String> {
-    let ignore: &[&str] = if custom_updater { &["updater-custom.exe"] } else { &[] };
+    let mut ignore_vec: Vec<&str> = Vec::new();
+    if custom_updater { ignore_vec.push("updater-custom.exe"); }
+    if force_fail { ignore_vec.push("WILLFAIL"); }
+    let ignore: &[&str] = &ignore_vec;
     let status = fs::read_to_string(patch_dir.join("update.status"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "<missing>".to_string());
@@ -368,6 +380,7 @@ pub fn lock_during_update(
     simulate_removefile: bool,
     windbgx: bool,
     custom_updater: Option<&Path>,
+    force_fail: bool,
 ) -> Result<Outcome, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -388,6 +401,11 @@ pub fn lock_during_update(
         let dst = install_dir.join("updater-custom.exe");
         fs::copy(src, &dst).map_err(|e| format!("copy custom updater to {}: {e}", dst.display()))?;
         println!("    installed custom updater as updater-custom.exe");
+    }
+
+    if force_fail {
+        fs::write(install_dir.join("WILLFAIL"), b"")
+            .map_err(|e| format!("write WILLFAIL: {e}"))?;
     }
 
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
@@ -445,7 +463,7 @@ pub fn lock_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
-                    custom_updater.is_some(),
+                    custom_updater.is_some(), force_fail,
                 );
             }
         }
@@ -533,7 +551,7 @@ pub fn lock_during_update(
         removefile_rollback(&install_dir);
     }
 
-    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some())
+    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some(), force_fail)
 }
 
 fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {
