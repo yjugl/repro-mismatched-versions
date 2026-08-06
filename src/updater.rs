@@ -763,9 +763,10 @@ fn kill_firefox_in(install_dir: &Path) -> bool {
 }
 
 /// Remove Windows startup registrations (Run keys + scheduled tasks) that
-/// the callback-launched Firefox created from this install directory.
-fn cleanup_firefox_registrations(install_dir: &Path) {
-    let dir_lower = install_dir.to_string_lossy().to_lowercase();
+/// Firefox created from paths under `dir`. Scoped to `dir` so it never
+/// touches the user's real Firefox install.
+pub fn cleanup_firefox_registrations(dir: &Path) {
+    let dir_lower = dir.to_string_lossy().to_lowercase();
 
     // 1. HKCU\...\Run — Firefox registers "Mozilla-Firefox-<hash>" entries
     //    with "<install>\firefox.exe -os-autostart".

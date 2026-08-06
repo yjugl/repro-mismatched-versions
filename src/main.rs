@@ -129,6 +129,8 @@ OPTIONS:
                           The trigger is FILE.moz-backup appearing AND FILE
                           itself existing (so for complete-update REMOVE/ADD
                           pairs, it waits for the ADD, not just the REMOVE).
+    --cleanup             Remove Firefox startup registrations (Run keys +
+                          scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
 ";
 
@@ -442,6 +444,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     // --- 3. Sweep launch-during-update -----------------------------------
+    // Clean up stale Firefox startup registrations (Run keys + scheduled
+    // tasks) left by previous runs or manual launches from DAMAGED trees.
+    updater::cleanup_firefox_registrations(&root);
+
     // Deliberately serial: overlapping attempts contend for CPU/disk, shift the
     // updater's backup phase off the race window, and suppress the reproduction.
     let total = cfg.delays_ms.len() as u32 * cfg.iterations;
@@ -723,6 +729,14 @@ fn parse_args() -> Result<Option<Config>, String> {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
+                return Ok(None);
+            }
+            "--cleanup" => {
+                let root = std::env::current_dir()
+                    .map_err(|e| format!("cwd: {e}"))?;
+                println!("Cleaning up Firefox startup registrations under {} ...", root.display());
+                updater::cleanup_firefox_registrations(&root);
+                println!("Done.");
                 return Ok(None);
             }
             "--from" => cfg.from = next_val(&mut args, "--from")?,
