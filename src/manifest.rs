@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 fn is_ignored(rel: &str) -> bool {
     let rel = rel.replace('/', "\\");
     rel.ends_with(".moz-backup")
+        || rel.ends_with(".moz-draft")
         || rel.starts_with("tobedeleted\\")
         || rel.starts_with("updating\\")
         || rel == "update-settings.ini"

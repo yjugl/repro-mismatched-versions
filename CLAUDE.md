@@ -23,6 +23,9 @@ cargo run --release -- --no-callback             # omit updater callback args (n
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
 cargo run --release -- --nightly --version 155.0a1 --from 20260728095222 --to 20260728214328  # nightly builds by build ID
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
+cargo run --release -- --interrupt-test             # kill updater mid-update, verify Firefox starts + updates still apply (bug 2060275)
+cargo run --release -- --interrupt-test --complete-update  # same but interrupt during a complete-MAR update
+cargo run --release -- --nightly --version 155.0a1 --from <id1> --to <id2> --interrupt-test  # both builds must be post-fix (FROM provides updater.exe)
 cargo build --release
 ```
 

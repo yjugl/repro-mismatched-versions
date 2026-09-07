@@ -23,6 +23,7 @@ struct Config {
     classify: Option<PathBuf>,
     callback: bool,
     lock_test: bool,
+    interrupt_test: bool,
     complete_update: bool,
     simulate_removefile: bool,
     tc_partial: bool,
@@ -53,6 +54,7 @@ impl Default for Config {
             classify: None,
             callback: true,
             lock_test: false,
+            interrupt_test: false,
             complete_update: false,
             simulate_removefile: false,
             tc_partial: false,
@@ -96,6 +98,11 @@ OPTIONS:
                           from/to references and print the report, then stop
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
+    --interrupt-test      Kill updater.exe mid-update, then verify:
+                          (1) Firefox can still start from the interrupted tree
+                          (2) a non-staged partial update can be applied to it
+                          (3) a non-staged complete update can be applied to it
+                          Validates the .moz-draft safety net (bug 2060275).
     --complete-update     Use the complete MAR instead of the partial MAR for the update
     --simulate-removefile Before starting the updater, rename dependentlibs.list to
                           dependentlibs.list.moz-backup (simulating the REMOVEFILE that
@@ -354,6 +361,247 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if cfg.prepare_only {
         println!("\nAssets ready. Signed install base: {}", install_base_path.display());
         return Ok(ExitCode::SUCCESS);
+    }
+
+    // --- Interrupt test: kill updater mid-update, then verify recovery ----
+    if cfg.interrupt_test {
+        let partial_mar_for_recovery = if cfg.complete_update || cfg.tc_partial {
+            let (url, filename) = if cfg.nightly {
+                (
+                    mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, nv.unwrap(), &cfg.platform),
+                    format!("firefox-nightly-{}-{}.partial.mar", cfg.from, cfg.to),
+                )
+            } else {
+                (
+                    mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform),
+                    format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to),
+                )
+            };
+            let path = downloads.join(filename);
+            println!("Partial MAR (for interrupt recovery test 2/3):");
+            println!("  {url}");
+            mozilla::download(&agent, &url, &path)?;
+            path
+        } else {
+            mar_file.clone()
+        };
+        let complete_mar_for_recovery = to_complete_mar.clone();
+
+        let update_kind = if cfg.complete_update { "complete" } else { "partial" };
+        println!("\n== Interrupt test: kill updater during {update_kind} update, then verify recovery ==");
+        println!("Validates the .moz-draft safety net (bug 2060275).\n");
+
+        println!("--- Interrupting updater mid-{update_kind}-update ---");
+        let interrupt_dir = work.join("interrupt");
+        let interrupt = updater::interrupt_update(
+            &install_base_path,
+            &mar_file,
+            &interrupt_dir,
+            cfg.custom_updater.as_deref(),
+            cfg.callback,
+        )?;
+
+        if interrupt.updater_finished {
+            println!("  WARNING: updater finished before it could be killed (exit={})", interrupt.exit);
+            println!("  The tree may be cleanly updated; tests below may pass trivially.");
+        } else {
+            println!("  Updater killed mid-update.");
+        }
+        println!("  update.status: {}", interrupt.status);
+        println!("  Last log line: {}", interrupt.last_log_line);
+        if !interrupt.drafts.is_empty() {
+            println!("  .moz-draft files ({}):", interrupt.drafts.len());
+            for d in &interrupt.drafts {
+                println!("    {d}");
+            }
+        }
+        if !interrupt.backups.is_empty() {
+            println!("  .moz-backup files ({}):", interrupt.backups.len());
+            for b in &interrupt.backups {
+                println!("    {b}");
+            }
+        }
+        if interrupt.tobedeleted {
+            println!("  tobedeleted\\ directory present");
+        }
+        if interrupt.drafts.is_empty() && interrupt.backups.is_empty() && !interrupt.updater_finished {
+            println!("  No .moz-draft or .moz-backup files found.");
+        }
+
+        let install_dir = interrupt_dir.join("install");
+        let report = from_manifest.classify(&to_manifest, &install_dir, true, classify_ignore)?;
+        if report.is_clean_rolledback() {
+            println!("  Tree: all files at FROM version (originals intact)");
+        } else if report.is_clean_updated() {
+            println!("  Tree: all files at TO version (update completed before kill)");
+        } else {
+            println!("  Tree: DAMAGED (mixed versions)");
+            for f in &report.stale {
+                println!("    STALE(from) : {f}");
+            }
+            for f in &report.corrupt {
+                println!("    CORRUPT     : {f}");
+            }
+            for f in &report.destroyed {
+                println!("    DESTROYED   : {f}");
+            }
+        }
+
+        let mut results = [""; 3];
+        let mut fail_count = 0u32;
+
+        // Test 1: Firefox startup from interrupted tree
+        println!("\n--- Test 1/3: Firefox startup from interrupted tree ---");
+        let test1_dir = work.join("interrupt-test1");
+        let _ = std::fs::remove_dir_all(&test1_dir);
+        std::fs::create_dir_all(&test1_dir)
+            .map_err(|e| format!("create test1 dir: {e}"))?;
+        let test1_install = test1_dir.join("install");
+        updater::copy_tree(&install_dir, &test1_install)?;
+        let profile1 = test1_dir.join("ffprofile");
+        println!("  Launching firefox.exe --headless ...");
+        match updater::verify_startup(&test1_install, &profile1)? {
+            updater::StartupCheck::StillRunning => {
+                println!("  PASS: Firefox started normally (stayed running for 30s)");
+                results[0] = "PASS";
+            }
+            updater::StartupCheck::Exited(0) => {
+                println!("  PASS: Firefox started and exited cleanly (code 0)");
+                results[0] = "PASS";
+            }
+            updater::StartupCheck::Exited(code) => {
+                println!(
+                    "  FAIL: Firefox exited with code {code} (0x{:08X})",
+                    code as u32
+                );
+                results[0] = "FAIL";
+                fail_count += 1;
+            }
+        }
+
+        // Test 2: Partial update recovery
+        println!("\n--- Test 2/3: Non-staged partial update on interrupted tree ---");
+        let test2_dir = work.join("interrupt-test2");
+        let _ = std::fs::remove_dir_all(&test2_dir);
+        std::fs::create_dir_all(&test2_dir)
+            .map_err(|e| format!("create test2 dir: {e}"))?;
+        let test2_install = test2_dir.join("install");
+        updater::copy_tree(&install_dir, &test2_install)?;
+        let patch2 = test2_dir.join("patch");
+        println!("  Staging partial MAR and running updater to completion ...");
+        let apply2 = updater::apply_update(
+            &test2_install,
+            &partial_mar_for_recovery,
+            &patch2,
+            cfg.custom_updater.as_deref(),
+        )?;
+        println!("  Updater exit={}, status={}", apply2.exit, apply2.status);
+        let report2 = from_manifest.classify(&to_manifest, &test2_install, true, classify_ignore)?;
+        let drafts2 = updater::find_drafts(&test2_install)?;
+        let backups2 = updater::find_backups(&test2_install)?;
+        if report2.is_clean_updated() {
+            println!("  PASS: Tree cleanly updated to TO version");
+            results[1] = "PASS";
+        } else {
+            println!("  FAIL: Tree not cleanly updated after partial update");
+            println!(
+                "    {} at target, {} stale, {} corrupt, {} unchanged, {} destroyed",
+                report2.updated.len(),
+                report2.stale.len(),
+                report2.corrupt.len(),
+                report2.unchanged.len(),
+                report2.destroyed.len()
+            );
+            for f in &report2.stale {
+                println!("    STALE(from) : {f}");
+            }
+            for f in &report2.corrupt {
+                println!("    CORRUPT     : {f}");
+            }
+            for f in &report2.destroyed {
+                println!("    DESTROYED   : {f}");
+            }
+            results[1] = "FAIL";
+            fail_count += 1;
+        }
+        if !drafts2.is_empty() {
+            println!("  Residual .moz-draft files: {}", drafts2.len());
+            for d in &drafts2 {
+                println!("    {d}");
+            }
+        }
+        if !backups2.is_empty() {
+            println!("  Residual .moz-backup files: {}", backups2.len());
+        }
+
+        // Test 3: Complete update recovery
+        println!("\n--- Test 3/3: Non-staged complete update on interrupted tree ---");
+        let test3_dir = work.join("interrupt-test3");
+        let _ = std::fs::remove_dir_all(&test3_dir);
+        std::fs::create_dir_all(&test3_dir)
+            .map_err(|e| format!("create test3 dir: {e}"))?;
+        let test3_install = test3_dir.join("install");
+        updater::copy_tree(&install_dir, &test3_install)?;
+        let patch3 = test3_dir.join("patch");
+        println!("  Staging complete MAR and running updater to completion ...");
+        let apply3 = updater::apply_update(
+            &test3_install,
+            &complete_mar_for_recovery,
+            &patch3,
+            cfg.custom_updater.as_deref(),
+        )?;
+        println!("  Updater exit={}, status={}", apply3.exit, apply3.status);
+        let report3 = from_manifest.classify(&to_manifest, &test3_install, true, classify_ignore)?;
+        let drafts3 = updater::find_drafts(&test3_install)?;
+        let backups3 = updater::find_backups(&test3_install)?;
+        if report3.is_clean_updated() {
+            println!("  PASS: Tree cleanly updated to TO version");
+            results[2] = "PASS";
+        } else {
+            println!("  FAIL: Tree not cleanly updated after complete update");
+            println!(
+                "    {} at target, {} stale, {} corrupt, {} unchanged, {} destroyed",
+                report3.updated.len(),
+                report3.stale.len(),
+                report3.corrupt.len(),
+                report3.unchanged.len(),
+                report3.destroyed.len()
+            );
+            for f in &report3.stale {
+                println!("    STALE(from) : {f}");
+            }
+            for f in &report3.corrupt {
+                println!("    CORRUPT     : {f}");
+            }
+            for f in &report3.destroyed {
+                println!("    DESTROYED   : {f}");
+            }
+            results[2] = "FAIL";
+            fail_count += 1;
+        }
+        if !drafts3.is_empty() {
+            println!("  Residual .moz-draft files: {}", drafts3.len());
+            for d in &drafts3 {
+                println!("    {d}");
+            }
+        }
+        if !backups3.is_empty() {
+            println!("  Residual .moz-backup files: {}", backups3.len());
+        }
+
+        println!("\n== Interrupt test summary ==");
+        println!("  Test 1 (Firefox startup):  {}", results[0]);
+        println!("  Test 2 (Partial update):   {}", results[1]);
+        println!("  Test 3 (Complete update):  {}", results[2]);
+        if fail_count == 0 {
+            println!("\nAll 3 tests passed.");
+        }
+
+        return Ok(if fail_count == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
 
     // --- Read and optionally rewrite the MAR manifest ---------------------
@@ -758,6 +1006,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
             "--lock-test" => cfg.lock_test = true,
+            "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,
             "--simulate-removefile" => cfg.simulate_removefile = true,
             "--tc-partial" => cfg.tc_partial = true,

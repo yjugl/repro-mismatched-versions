@@ -828,7 +828,7 @@ pub fn cleanup_firefox_registrations(dir: &Path) {
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("read entry: {e}"))?;
@@ -850,11 +850,249 @@ fn last_nonempty_line(path: &Path) -> Option<String> {
     content.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())
 }
 
-fn find_backups(install_dir: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn find_backups(install_dir: &Path) -> Result<Vec<String>, String> {
     Ok(list_files(install_dir)?
         .into_iter()
         .filter(|rel| rel.ends_with(".moz-backup"))
         .collect())
+}
+
+pub(crate) fn find_drafts(install_dir: &Path) -> Result<Vec<String>, String> {
+    Ok(list_files(install_dir)?
+        .into_iter()
+        .filter(|rel| rel.ends_with(".moz-draft"))
+        .collect())
+}
+
+fn has_suffix_in_dir(dir: &Path, suffix: &str) -> bool {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(suffix) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct InterruptResult {
+    pub exit: i32,
+    pub status: String,
+    pub drafts: Vec<String>,
+    pub backups: Vec<String>,
+    pub tobedeleted: bool,
+    pub last_log_line: String,
+    pub updater_finished: bool,
+}
+
+/// Start `updater.exe` on a non-staged update, wait for the EXECUTE phase,
+/// then kill it mid-update. Returns details about the interrupted state.
+pub fn interrupt_update(
+    install_base: &Path,
+    mar_file: &Path,
+    run_dir: &Path,
+    custom_updater: Option<&Path>,
+    callback: bool,
+) -> Result<InterruptResult, String> {
+    let install_dir = run_dir.join("install");
+    let patch_dir = run_dir.join("patch");
+    let profile_dir = run_dir.join("ffprofile");
+
+    if run_dir.exists() {
+        fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
+    }
+    copy_tree(install_base, &install_dir)?;
+
+    if let Some(src) = custom_updater {
+        let dst = install_dir.join("updater-custom.exe");
+        fs::copy(src, &dst).map_err(|e| format!("copy custom updater: {e}"))?;
+    }
+
+    fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
+    fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
+    fs::write(patch_dir.join("update.status"), b"pending")
+        .map_err(|e| format!("write update.status: {e}"))?;
+    fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
+
+    if callback {
+        fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
+        write_harness_user_js(&profile_dir)?;
+    }
+
+    let updater_exe = if custom_updater.is_some() {
+        install_dir.join("updater-custom.exe")
+    } else {
+        install_dir.join("updater.exe")
+    };
+    let firefox = install_dir.join("firefox.exe");
+    if !updater_exe.exists() {
+        return Err(format!("updater not found: {}", updater_exe.display()));
+    }
+
+    let mut args: Vec<String> = vec![
+        "3".into(),
+        patch_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        "first".into(),
+        "0".into(),
+    ];
+    if callback {
+        args.push(install_dir.to_string_lossy().into_owned());
+        args.push(firefox.to_string_lossy().into_owned());
+    }
+
+    println!("    starting updater.exe ...");
+    let mut proc = Command::new(&updater_exe)
+        .current_dir(&install_dir)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("start updater: {e}"))?;
+
+    let update_log = patch_dir.join("update.log");
+    let start = Instant::now();
+    let mut updater_finished = false;
+    let mut exit = -1i32;
+
+    loop {
+        if start.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        match proc.try_wait() {
+            Ok(Some(s)) => {
+                updater_finished = true;
+                exit = s.code().unwrap_or(-1);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("poll updater: {e}")),
+        }
+        if let Some(line) = last_nonempty_line(&update_log) {
+            if line.contains("EXECUTE ") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    if !updater_finished {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if Instant::now() > deadline {
+                break;
+            }
+            match proc.try_wait() {
+                Ok(Some(s)) => {
+                    updater_finished = true;
+                    exit = s.code().unwrap_or(-1);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(format!("poll updater: {e}")),
+            }
+            if has_suffix_in_dir(&install_dir, ".moz-draft")
+                || has_suffix_in_dir(&install_dir, ".moz-backup")
+            {
+                thread::sleep(Duration::from_millis(200));
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !updater_finished {
+            println!("    killing updater.exe ...");
+            kill_tree(proc.id());
+            let _ = proc.wait();
+        }
+    }
+
+    if callback {
+        kill_firefox_in(&install_dir);
+        cleanup_firefox_registrations(&install_dir);
+    }
+
+    let status = fs::read_to_string(patch_dir.join("update.status"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<missing>".to_string());
+
+    if let Ok(log) = fs::read(patch_dir.join("update.log")) {
+        let _ = fs::write(run_dir.join("update.log"), log);
+    }
+
+    let last_log_line = last_nonempty_line(&update_log)
+        .unwrap_or_else(|| "<no log>".to_string());
+    let drafts = find_drafts(&install_dir)?;
+    let backups = find_backups(&install_dir)?;
+    let tobedeleted = install_dir.join("tobedeleted").exists();
+
+    Ok(InterruptResult {
+        exit,
+        status,
+        drafts,
+        backups,
+        tobedeleted,
+        last_log_line,
+        updater_finished,
+    })
+}
+
+pub struct ApplyResult {
+    pub exit: i32,
+    pub status: String,
+}
+
+/// Run `updater.exe` to completion on an existing install tree (no racing, no killing).
+pub fn apply_update(
+    install_dir: &Path,
+    mar_file: &Path,
+    patch_dir: &Path,
+    custom_updater: Option<&Path>,
+) -> Result<ApplyResult, String> {
+    if patch_dir.exists() {
+        fs::remove_dir_all(patch_dir).map_err(|e| format!("clean {}: {e}", patch_dir.display()))?;
+    }
+    fs::create_dir_all(patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
+    fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
+    fs::write(patch_dir.join("update.status"), b"pending")
+        .map_err(|e| format!("write update.status: {e}"))?;
+    let _ = fs::create_dir_all(install_dir.join("updating"));
+
+    let updater_exe = if custom_updater.is_some() {
+        install_dir.join("updater-custom.exe")
+    } else {
+        install_dir.join("updater.exe")
+    };
+    if !updater_exe.exists() {
+        return Err(format!("updater not found: {}", updater_exe.display()));
+    }
+
+    let args = [
+        "3",
+        &*patch_dir.to_string_lossy(),
+        &*install_dir.to_string_lossy(),
+        &*install_dir.to_string_lossy(),
+        "first",
+        "0",
+    ];
+
+    let mut proc = Command::new(&updater_exe)
+        .current_dir(install_dir)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("start updater: {e}"))?;
+
+    let exit = wait_with_timeout(&mut proc, Duration::from_secs(120))
+        .unwrap_or_else(|| {
+            let _ = proc.kill();
+            -1
+        });
+
+    let status = fs::read_to_string(patch_dir.join("update.status"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "<missing>".to_string());
+
+    Ok(ApplyResult { exit, status })
 }
 
 fn list_files(dir: &Path) -> Result<Vec<String>, String> {
