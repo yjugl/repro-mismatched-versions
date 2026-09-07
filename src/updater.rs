@@ -864,19 +864,6 @@ pub(crate) fn find_drafts(install_dir: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn has_suffix_in_dir(dir: &Path, suffix: &str) -> bool {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if name.ends_with(suffix) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 pub struct InterruptResult {
     pub exit: i32,
     pub status: String,
@@ -956,8 +943,10 @@ pub fn interrupt_update(
     let mut updater_finished = false;
     let mut exit = -1i32;
 
+    // Wait for the DRAFT phase in update.log — introduced by bug 2060275 as
+    // the phase where .moz-draft files are written while originals stay intact.
     loop {
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > Duration::from_secs(120) {
             break;
         }
         match proc.try_wait() {
@@ -970,7 +959,7 @@ pub fn interrupt_update(
             Err(e) => return Err(format!("poll updater: {e}")),
         }
         if let Some(line) = last_nonempty_line(&update_log) {
-            if line.contains("EXECUTE ") {
+            if line.contains("DRAFT PATCH xul.dll") {
                 break;
             }
         }
@@ -978,7 +967,18 @@ pub fn interrupt_update(
     }
 
     if !updater_finished {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // Disk thrashing to slow the updater and widen the window until xul.dll is drafted.
+        let thrash_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thrash_dir = run_dir.to_path_buf();
+        let thrash_handles: Vec<_> = (0..4)
+            .map(|i| {
+                let stop = thrash_stop.clone();
+                let dir = thrash_dir.clone();
+                thread::spawn(move || disk_thrash(i, &dir, &stop))
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if Instant::now() > deadline {
                 break;
@@ -990,20 +990,28 @@ pub fn interrupt_update(
                     break;
                 }
                 Ok(None) => {}
-                Err(e) => return Err(format!("poll updater: {e}")),
+                Err(e) => {
+                    thrash_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    for h in thrash_handles { let _ = h.join(); }
+                    return Err(format!("poll updater: {e}"));
+                }
             }
-            if has_suffix_in_dir(&install_dir, ".moz-draft")
-                || has_suffix_in_dir(&install_dir, ".moz-backup")
-            {
-                thread::sleep(Duration::from_millis(200));
+            if install_dir.join("xul.dll.moz-draft").exists() {
+                thread::sleep(Duration::from_millis(100));
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(1));
         }
+
         if !updater_finished {
             println!("    killing updater.exe ...");
             kill_tree(proc.id());
             let _ = proc.wait();
+        }
+
+        thrash_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for h in thrash_handles {
+            let _ = h.join();
         }
     }
 

@@ -447,6 +447,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
         }
 
+        if interrupt.drafts.is_empty() {
+            println!("\n  No .moz-draft files found after interrupt.");
+            if report.is_clean_updated() {
+                println!("  The updater completed before it could be meaningfully interrupted.");
+            } else {
+                println!("  This updater may not have the .moz-draft fix (bug 2060275),");
+                println!("  or the DRAFT phase was too fast to catch.");
+            }
+            println!("  Cannot validate the .moz-draft safety net without .moz-draft files.");
+            return Ok(ExitCode::FAILURE);
+        }
+
         let mut results = [""; 3];
         let mut fail_count = 0u32;
 
