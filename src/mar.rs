@@ -49,6 +49,14 @@ fn be_u32(b: &[u8]) -> u32 {
 pub fn build_signed_base(mar_path: &Path, dest: &Path, channel_id: &str) -> Result<(), String> {
     if dest.join("xul.dll.sig").exists() && dest.join("firefox.exe").exists() {
         println!("  cached signed base: {}", dest.display());
+        // update-settings.ini is only written on extraction; fix it up if a cached
+        // base was built with a different channel ID.
+        let settings = dest.join("update-settings.ini");
+        let want = update_settings_ini(channel_id);
+        if fs::read_to_string(&settings).ok().as_deref() != Some(want.as_str()) {
+            fs::write(&settings, want).map_err(|e| format!("write update-settings.ini: {e}"))?;
+            println!("  rewrote update-settings.ini (ACCEPTED_MAR_CHANNEL_IDS={channel_id})");
+        }
         return Ok(());
     }
     if dest.exists() {
