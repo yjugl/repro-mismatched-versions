@@ -1098,6 +1098,62 @@ fn process_tree(pid: u32) -> Vec<u32> {
     tree
 }
 
+/// Suspend (`suspend = true`) or resume every thread owned by `pid` (only
+/// that process, not its descendants). Returns how many threads were hit.
+#[allow(dead_code)] // used by C3 (--pause-at)
+fn set_threads_suspended(pid: u32, suspend: bool) -> Result<usize, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+
+    let verb = if suspend { "suspend" } else { "resume" };
+    let mut count = 0usize;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(format!("{verb} pid {pid}: thread snapshot failed: {}", std::io::Error::last_os_error()));
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if Thread32First(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let h = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !h.is_null() {
+                        let r = if suspend { SuspendThread(h) } else { ResumeThread(h) };
+                        if r != u32::MAX {
+                            count += 1;
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                if Thread32Next(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    if count == 0 {
+        return Err(format!("{verb} pid {pid}: no thread could be {verb}ed"));
+    }
+    Ok(count)
+}
+
+/// Suspend all threads of `pid` (the updater). Returns the thread count.
+#[allow(dead_code)] // used by C3 (--pause-at)
+pub fn suspend_process(pid: u32) -> Result<usize, String> {
+    set_threads_suspended(pid, true)
+}
+
+/// Resume all threads of `pid` suspended by `suspend_process`.
+#[allow(dead_code)] // used by C3 (--pause-at)
+pub fn resume_process(pid: u32) -> Result<usize, String> {
+    set_threads_suspended(pid, false)
+}
+
 fn kill_tree(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
