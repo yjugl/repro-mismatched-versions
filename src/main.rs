@@ -5,6 +5,7 @@
 mod manifest;
 mod mar;
 mod mozilla;
+mod profile;
 mod updater;
 
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ struct Config {
     verify: bool,
     prepare_only: bool,
     classify: Option<PathBuf>,
+    profile_status: Option<PathBuf>,
     callback: bool,
     callback_profile: updater::CallbackProfile,
     lock_test: bool,
@@ -53,6 +55,7 @@ impl Default for Config {
             verify: false,
             prepare_only: false,
             classify: None,
+            profile_status: None,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
@@ -408,6 +411,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         } else {
             ExitCode::FAILURE
         });
+    }
+
+    // --- Diagnostic: profile verdict of an existing run dir and stop ------
+    // Read-only: prints the report, writes nothing into the run dir.
+    if let Some(dir) = &cfg.profile_status {
+        let expected = profile::ExpectedStamps::from_trees(&install_base_path, &to_base)?;
+        println!("
+== Profile status of {} ==", dir.display());
+        let report = from_manifest.classify(&to_manifest, &dir.join("install"), false, classify_ignore)?;
+        let pr = profile::ProfileReport::build(&dir.join("ffprofile"), &report, &expected);
+        print!("{}", pr.render());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cfg.prepare_only {
@@ -1076,6 +1091,10 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
+            // Hidden diagnostic: profile verdict of <run-dir>/ffprofile against <run-dir>/install.
+            "--profile-status" => {
+                cfg.profile_status = Some(PathBuf::from(next_val(&mut args, "--profile-status")?))
+            }
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,
