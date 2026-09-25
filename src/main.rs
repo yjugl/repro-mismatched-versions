@@ -1132,19 +1132,21 @@ fn report_damaged(
                 }
                 println!("\nVerifying / launching the first below.");
             }
-            println!("Mismatched-version install tree at:\n  {}", dir.display());
+            // `dir` is the snapshot root; the install tree is its `install\` subdir.
+            let install = dir.join("install");
+            println!("Mismatched-version install tree at:\n  {}", install.display());
             println!(
                 "\nLaunch it to exercise the mismatched-version failure. This was built for\n\
                  bug 1681745 (mozilla::ErrorLoadingSheet), but the specific failure a given\n\
                  mixed-version tree hits depends on which files are mismatched:\n  \"{}\" --new-instance --profile <tmp-dir>",
-                dir.join("firefox.exe").display()
+                install.join("firefox.exe").display()
             );
 
             if cfg.verify {
                 println!("\n== Verifying startup ==");
                 let profile = work.join("verify-profile");
                 let _ = std::fs::remove_dir_all(&profile);
-                match updater::verify_startup(dir, &profile)? {
+                match updater::verify_startup(&install, &profile)? {
                     updater::StartupCheck::Exited(code) if code != 0 => {
                         println!(
                             "firefox.exe from the mixed-version tree exited early with code {code} (0x{:08X})\n  -> did NOT start normally (a mismatched-version failure)",
