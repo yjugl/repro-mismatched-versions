@@ -39,6 +39,10 @@ pub struct Outcome {
     pub phase_at_stamp: Option<String>,
     /// Milliseconds from the stray's launch to that first appearance.
     pub stamp_elapsed_ms: Option<u64>,
+    /// `--relaunch-check`: the tree relaunched on `ffprofile/` (AHEAD attempts only).
+    pub relaunch: Option<Relaunch>,
+    /// `--relaunch-check`: `--allow-downgrade` on a profile copy, after a LOCKOUT.
+    pub relaunch_control: Option<Relaunch>,
 }
 
 /// First appearance of the stray's `compatibility.ini`, polled while the
@@ -417,6 +421,8 @@ fn finish_classify(
         profile,
         phase_at_stamp,
         stamp_elapsed_ms,
+        relaunch: None,
+        relaunch_control: None,
     })
 }
 
@@ -925,6 +931,25 @@ pub fn remove_tree_retry(dir: &Path) -> Result<(), String> {
             }
             Err(_) => {
                 kill_firefox_in(dir);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+/// `fs::rename`, retrying for up to 5 s after killing Firefox processes under
+/// `src` (a leftover process holding a file makes the rename fail with
+/// "Access is denied").
+pub fn rename_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if start.elapsed() >= Duration::from_secs(5) => {
+                return Err(format!("rename {} -> {}: {e}", src.display(), dst.display()))
+            }
+            Err(_) => {
+                kill_firefox_in(src);
                 thread::sleep(Duration::from_millis(250));
             }
         }

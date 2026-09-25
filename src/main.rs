@@ -25,6 +25,7 @@ struct Config {
     profile_status: Option<PathBuf>,
     relaunch: Option<PathBuf>,
     swap_test: bool,
+    relaunch_check: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
     lock_test: bool,
@@ -60,6 +61,7 @@ impl Default for Config {
             profile_status: None,
             relaunch: None,
             swap_test: false,
+            relaunch_check: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
@@ -117,6 +119,12 @@ OPTIONS:
                           --from is relaunched on that profile (expect LOCKOUT);
                           controls: --allow-downgrade on a copy and --from on a
                           fresh profile (expect STARTED). Exit 0 if all three hold.
+    --relaunch-check      In the sweep, relaunch every AHEAD attempt's tree on its
+                          ffprofile before the snapshot rename (LOCKOUT / STARTED /
+                          CRASHED / EXITED); after a LOCKOUT, also run the
+                          --allow-downgrade control on a profile copy. Adds
+                          -LOCKOUT to the snapshot name. Exit 0 if at least one
+                          LOCKOUT was reproduced (instead of one DAMAGED).
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
     --interrupt-test      Kill updater.exe mid-update, then verify:
@@ -785,7 +793,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         };
         let snapshot = work.join(format!("lock-test-{state_suffix}"));
         let _ = std::fs::remove_dir_all(&snapshot);
-        if let Err(e) = std::fs::rename(&run_dir, &snapshot) {
+        if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
             println!("  warning: could not rename to snapshot: {e}");
         }
         if outcome.tree_state == TreeState::Damaged {
@@ -819,6 +827,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     let mut damaged_dirs: Vec<PathBuf> = Vec::new();
     let mut tally: Vec<(&'static str, profile::ProfileVerdict)> = Vec::new();
+    let mut relaunch_tally: Vec<(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)> = Vec::new();
+    let mut lockout_dirs: Vec<PathBuf> = Vec::new();
     let mut n = 0u32;
     for &delay in &cfg.delays_ms {
         for iter in 1..=cfg.iterations {
@@ -828,7 +838,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let run_dir = work.join(&run_name);
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
-            let outcome = updater::launch_during_update(
+            let mut outcome = updater::launch_during_update(
                 &install_base_path,
                 &from_manifest,
                 &to_manifest,
@@ -843,6 +853,20 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.launch_during.as_deref(),
                 &expected,
             )?;
+            let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
+            // Relaunch before the snapshot rename, so the install path still
+            // matches the stamp's LastPlatformDir.
+            if cfg.relaunch_check && ahead {
+                let install = run_dir.join("install");
+                let r = updater::relaunch_on_profile(&install, &run_dir.join("ffprofile"), &[], None)?;
+                if r.verdict == updater::RelaunchVerdict::Lockout {
+                    let copy = run_dir.join("ffprofile-allow-downgrade");
+                    updater::copy_profile(&run_dir.join("ffprofile"), &copy)?;
+                    outcome.relaunch_control =
+                        Some(updater::relaunch_on_profile(&install, &copy, &["--allow-downgrade"], None)?);
+                }
+                outcome.relaunch = Some(r);
+            }
             let mut buf = report(&run_name, &outcome);
 
             let state_suffix = match outcome.tree_state {
@@ -852,10 +876,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 TreeState::UpdatedDirty => "UPDATED-DIRTY",
             };
             tally.push((state_suffix, outcome.profile.verdict));
-            let ahead = if outcome.profile.verdict == profile::ProfileVerdict::Ahead { "-AHEAD" } else { "" };
-            let snapshot = work.join(format!("{run_name}-{state_suffix}{ahead}"));
+            let relaunch_verdict = outcome.relaunch.as_ref().map(|r| r.verdict);
+            relaunch_tally.push((state_suffix, outcome.profile.verdict, relaunch_verdict));
+            let lockout = relaunch_verdict == Some(updater::RelaunchVerdict::Lockout);
+            let snapshot = work.join(format!(
+                "{run_name}-{state_suffix}{}{}",
+                if ahead { "-AHEAD" } else { "" },
+                if lockout { "-LOCKOUT" } else { "" }
+            ));
             let _ = std::fs::remove_dir_all(&snapshot);
-            if let Err(e) = std::fs::rename(&run_dir, &snapshot) {
+            if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
                 buf.push_str(&format!("  warning: could not rename to snapshot: {e}\n"));
             }
             let status_file = if snapshot.exists() { snapshot.join("profile-status.txt") } else { run_dir.join("profile-status.txt") };
@@ -874,7 +904,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &from_label, &to_label) {
                     buf.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
                 }
-                damaged_dirs.push(snapshot);
+                damaged_dirs.push(snapshot.clone());
+            }
+            if lockout {
+                lockout_dirs.push(if snapshot.exists() { snapshot } else { run_dir.clone() });
             }
 
             print!("{buf}");
@@ -882,16 +915,43 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     print_tally(&tally);
+    if cfg.relaunch_check {
+        print_relaunch_tally(&relaunch_tally);
+    }
 
     let damaged: Option<&PathBuf> = damaged_dirs.first();
 
     // --- 4. Report / verify ----------------------------------------------
+    let code = report_damaged(cfg, &work, damaged, &damaged_dirs)?;
+    if !cfg.relaunch_check {
+        return Ok(code);
+    }
+    if lockout_dirs.is_empty() {
+        println!("\nNo LOCKOUT reproduced this sweep (--relaunch-check).");
+        Ok(ExitCode::FAILURE)
+    } else {
+        println!("\n================ DOWNGRADE LOCKOUT REPRODUCED ================");
+        println!("{} attempt(s) left a profile the installed build refuses to open:", lockout_dirs.len());
+        for d in &lockout_dirs {
+            println!("  {}", d.display());
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+/// DAMAGED summary + optional `--verify`; the sweep's exit code without `--relaunch-check`.
+fn report_damaged(
+    cfg: &Config,
+    work: &std::path::Path,
+    damaged: Option<&PathBuf>,
+    damaged_dirs: &[PathBuf],
+) -> Result<ExitCode, String> {
     match damaged {
         Some(dir) => {
             println!("\n================ DAMAGED INSTALL REPRODUCED ================");
             if damaged_dirs.len() > 1 {
                 println!("{} mismatched-version trees reproduced this sweep:", damaged_dirs.len());
-                for d in &damaged_dirs {
+                for d in damaged_dirs {
                     println!("  {}", d.display());
                 }
                 println!("\nVerifying / launching the first below.");
@@ -1035,6 +1095,12 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         o.phase_at_launch,
     );
     let _ = writeln!(s, "    {}", profile_line(o));
+    if let Some(r) = &o.relaunch {
+        let _ = write!(s, "    {}", indent(&r.render(), "    "));
+    }
+    if let Some(r) = &o.relaunch_control {
+        let _ = write!(s, "    control --allow-downgrade (profile copy): {}", indent(&r.render(), "    "));
+    }
     if o.tree_state == TreeState::Damaged {
         for f in &o.report.stale {
             let _ = writeln!(s, "    STALE(from) : {f}");
@@ -1081,7 +1147,54 @@ fn profile_status_text(o: &updater::Outcome) -> String {
         _ => s.push_str("  stamp first seen: (not observed during the attempt)\n"),
     }
     s.push_str(&format!("  update.log at stray launch: {}\n", o.phase_at_launch));
+    if let Some(r) = &o.relaunch {
+        s.push_str(&format!("  {}", indent(&r.render(), "  ")));
+    }
+    if let Some(r) = &o.relaunch_control {
+        s.push_str(&format!("  control --allow-downgrade (profile copy): {}", indent(&r.render(), "  ")));
+    }
     s
+}
+
+/// Prefix every line after the first with `pad` (a trailing newline stays bare).
+fn indent(text: &str, pad: &str) -> String {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    format!("{}\n", body.replace('\n', &format!("\n{pad}")))
+}
+
+/// Counts per (tree state x profile verdict) row x relaunch verdict column
+/// (`-` = no relaunch: the attempt was not AHEAD). Empty rows are skipped.
+fn print_relaunch_tally(
+    tally: &[(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)],
+) {
+    use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
+    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, Started};
+    if tally.is_empty() {
+        return;
+    }
+    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(Exited), None];
+    println!("\n== Tally: tree state x profile verdict x relaunch verdict ({} attempts) ==", tally.len());
+    print!("  {:<26}", "");
+    for c in cols {
+        print!("{:>9}", c.map_or("-", |v| v.label()));
+    }
+    println!();
+    for state in ["UPDATED", "UPDATED-DIRTY", "ROLLBACK", "DAMAGED"] {
+        for pv in [Ahead, NotAhead, NoStamp] {
+            let row: Vec<usize> = cols
+                .iter()
+                .map(|c| tally.iter().filter(|(s, v, r)| *s == state && *v == pv && r == c).count())
+                .collect();
+            if row.iter().all(|&n| n == 0) {
+                continue;
+            }
+            print!("  {:<26}", format!("{state} x {}", pv.label()));
+            for n in row {
+                print!("{n:>9}");
+            }
+            println!();
+        }
+    }
 }
 
 /// Counts per (tree state x profile verdict).
@@ -1274,6 +1387,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             // Hidden diagnostic: relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--swap-test" => cfg.swap_test = true,
+            "--relaunch-check" => cfg.relaunch_check = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,
