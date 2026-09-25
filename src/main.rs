@@ -202,6 +202,19 @@ OPTIONS:
     --cleanup             Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
+
+DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
+    --no-stray            Sweep without launching the stray firefox.exe
+                          (updater + --hold only): an injected, race-free
+                          failure. Not with --pause-at.
+    --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
+                          AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
+                          against <RUN>/install, then stop. Read-only.
+    --relaunch <RUN>      Relaunch <RUN>/install on a copy of <RUN>/ffprofile
+                          (in work/relaunch-probe/, so the run's stamp is kept)
+                          and print the verdict (LOCKOUT / STARTED / ...), then
+                          stop. A lockout shows a real message box, which the
+                          harness closes itself.
 ";
 
 fn main() -> ExitCode {
@@ -1539,11 +1552,11 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
-            // Hidden diagnostic: profile verdict of <run-dir>/ffprofile against <run-dir>/install.
+            // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): profile verdict of <run-dir>/ffprofile against <run-dir>/install.
             "--profile-status" => {
                 cfg.profile_status = Some(PathBuf::from(next_val(&mut args, "--profile-status")?))
             }
-            // Hidden diagnostic: relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
+            // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--swap-test" => cfg.swap_test = true,
             "--relaunch-check" => cfg.relaunch_check = true,
@@ -1583,7 +1596,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 );
             }
             "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
-            // Hidden: do not launch the stray firefox.exe (updater + --hold only).
+            // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
             "--pause-at" => {
                 let v = next_val(&mut args, "--pause-at")?.replace('\\', "/");
