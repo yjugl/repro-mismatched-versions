@@ -48,6 +48,100 @@ pub struct Outcome {
     pub relaunch_control: Option<Relaunch>,
     /// `--hold <FILE>`: the install file held open while the updater ran.
     pub hold: Option<String>,
+    /// `--pause-at`: what happened while the updater was suspended.
+    pub pause: Option<PauseInfo>,
+}
+
+/// `--pause-at` trigger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PauseAt {
+    /// `firefox.exe` and `xul.dll` on disk both have the TO size.
+    NewBinaries,
+    /// `FILE.moz-backup` exists and FILE exists (the `--launch-during` trigger).
+    File(String),
+}
+
+impl PauseAt {
+    pub fn label(&self) -> &str {
+        match self {
+            PauseAt::NewBinaries => "new-binaries",
+            PauseAt::File(f) => f,
+        }
+    }
+}
+
+/// `--stray-exit`: what happens to the stray before the updater is resumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrayExit {
+    Kill,
+    Keep,
+}
+
+impl StrayExit {
+    pub fn label(self) -> &'static str {
+        match self {
+            StrayExit::Kill => "kill",
+            StrayExit::Keep => "keep",
+        }
+    }
+}
+
+/// `--pause-at` + `--stray-exit` for one attempt.
+pub struct PauseSpec {
+    pub at: PauseAt,
+    pub stray_exit: StrayExit,
+}
+
+/// Per-attempt record of a `--pause-at` attempt.
+pub struct PauseInfo {
+    pub at: String,
+    pub stray_exit: StrayExit,
+    /// Milliseconds from updater start to the trigger (`None` = not reached).
+    pub trigger_ms: Option<u64>,
+    /// `new-binaries`: 20 ms resume/re-suspend rounds before the hashes matched TO.
+    pub hash_retries: Option<u32>,
+    /// `new-binaries`: `firefox.exe` and `xul.dll` hashes matched TO while suspended.
+    pub hash_confirmed: bool,
+    /// Stamp read from `ffprofile/compatibility.ini` while the updater was suspended.
+    pub stamp: Option<Stamp>,
+    /// Milliseconds from the stray's launch to that stamp.
+    pub stamp_ms: Option<u64>,
+    /// Exit code of a stray that exited on its own while the updater was suspended.
+    pub stray_exited: Option<i32>,
+    /// Stray still running when the updater was resumed.
+    pub stray_alive_at_resume: bool,
+    /// How long the updater stayed suspended (stray phase only).
+    pub suspended_ms: u64,
+}
+
+impl PauseInfo {
+    /// One-line summary for the per-attempt report.
+    pub fn render(&self) -> String {
+        let trigger = match self.trigger_ms {
+            Some(ms) => format!("yes (+{ms}ms after updater start)"),
+            None => "NO (updater finished or timed out first; no stray launched)".to_string(),
+        };
+        let hash = match (self.hash_retries, self.hash_confirmed) {
+            (Some(n), true) => format!("; hashes = TO after {n} retries"),
+            (Some(n), false) => format!("; hashes NOT TO after {n} retries (stray launched anyway)"),
+            (None, _) => String::new(),
+        };
+        let mut s = format!("pause-at {}: trigger reached: {trigger}{hash}", self.at);
+        if self.trigger_ms.is_some() {
+            let stamp = match (&self.stamp, self.stamp_ms) {
+                (Some(st), Some(ms)) => format!("yes, {} at +{ms}ms, updater suspended", st.version),
+                _ => "NO (none within 20 s while suspended)".to_string(),
+            };
+            let exited = self.stray_exited.map_or(String::new(), |c| format!(" (exited on its own, code {c})"));
+            s.push_str(&format!(
+                "\n    stamp observed: {stamp}; stray-exit={}; stray alive at resume: {}{exited}; suspended {} ms",
+                self.stray_exit.label(),
+                if self.stray_alive_at_resume { "yes" } else { "no" },
+                self.suspended_ms
+            ));
+        }
+        s
+    }
 }
 
 /// First appearance of the stray's `compatibility.ini`, polled while the
@@ -70,14 +164,17 @@ impl<'a> StampWatch<'a> {
     }
 
     fn poll(&mut self, updater_exited: bool) {
+        self.poll_tagged(if updater_exited { " [after updater exit]" } else { "" });
+    }
+
+    /// `poll`, appending `tag` to the recorded update.log line.
+    fn poll_tagged(&mut self, tag: &str) {
         if self.seen.is_some() || !self.stamp_file.exists() {
             return;
         }
         let ms = self.stray_start.elapsed().as_millis() as u64;
         let mut line = last_nonempty_line(self.update_log).unwrap_or_else(|| "<no log yet>".to_string());
-        if updater_exited {
-            line.push_str(" [after updater exit]");
-        }
+        line.push_str(tag);
         self.seen = Some((ms, line));
     }
 
@@ -128,6 +225,7 @@ pub fn launch_during_update(
     launch_during: Option<&str>,
     hold: Option<&str>,
     no_stray: bool,
+    pause: Option<&PauseSpec>,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
@@ -252,6 +350,164 @@ pub fn launch_during_update(
             custom_updater.is_some(), force_fail, expected, watch.seen,
         )?;
         o.hold = hold.map(str::to_string);
+        return Ok(o);
+    }
+
+    // --pause-at: suspend the updater at the trigger, launch the stray while
+    // it is frozen, wait for its stamp, optionally kill it, then resume. No
+    // disk thrash: the pause, not contention, holds the window open.
+    if let Some(spec) = pause {
+        let updater_timeout = Duration::from_secs(120);
+        let pid = updater_proc.id();
+        let mut info = PauseInfo {
+            at: spec.at.label().to_string(),
+            stray_exit: spec.stray_exit,
+            trigger_ms: None,
+            hash_retries: None,
+            hash_confirmed: false,
+            stamp: None,
+            stamp_ms: None,
+            stray_exited: None,
+            stray_alive_at_resume: false,
+            suspended_ms: 0,
+        };
+        let fail = |proc: &mut std::process::Child, e: String| -> Result<Outcome, String> {
+            let _ = proc.kill();
+            let _ = proc.wait();
+            Err(e)
+        };
+
+        // 1. Poll the trigger every ~1 ms.
+        let reached = loop {
+            match updater_proc.try_wait() {
+                Ok(Some(_)) => break false,
+                Ok(None) => {}
+                Err(e) => return fail(&mut updater_proc, format!("poll updater: {e}")),
+            }
+            if pause_trigger(&spec.at, &install_dir, to_manifest) {
+                break true;
+            }
+            if start.elapsed() >= updater_timeout {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+
+        let mut crashreporter_found = false;
+        let mut stray: Option<std::process::Child> = None;
+        let mut watch = StampWatch::new(&profile_dir, &update_log);
+        let phase_at_launch;
+        if reached {
+            info.trigger_ms = Some(start.elapsed().as_millis() as u64);
+            // 2. Freeze the updater; for new-binaries, confirm by content.
+            if let Err(e) = suspend_process(pid) {
+                return fail(&mut updater_proc, e);
+            }
+            if spec.at == PauseAt::NewBinaries {
+                let mut retries = 0u32;
+                loop {
+                    if binaries_match_to(&install_dir, to_manifest) {
+                        info.hash_confirmed = true;
+                        break;
+                    }
+                    if retries == 100 {
+                        break;
+                    }
+                    retries += 1;
+                    if let Err(e) = resume_process(pid) {
+                        return fail(&mut updater_proc, e);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    if let Err(e) = suspend_process(pid) {
+                        return fail(&mut updater_proc, e);
+                    }
+                }
+                info.hash_retries = Some(retries);
+            }
+            let suspended_at = Instant::now();
+            phase_at_launch = last_nonempty_line(&update_log).unwrap_or_else(|| "<no log yet>".to_string());
+
+            // 3. Launch the stray; wait up to 20 s for its stamp.
+            let mut ff = match firefox_command(&firefox, &install_dir, &profile_dir).spawn() {
+                Ok(ff) => ff,
+                Err(e) => {
+                    let _ = resume_process(pid);
+                    return fail(&mut updater_proc, format!("start stray firefox.exe: {e}"));
+                }
+            };
+            watch = StampWatch::new(&profile_dir, &update_log);
+            let stamp_deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(st) = Stamp::read(&profile_dir) {
+                    watch.poll_tagged(" [updater suspended]");
+                    info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
+                    info.stamp = Some(st);
+                    break;
+                }
+                if let Ok(Some(status)) = ff.try_wait() {
+                    info.stray_exited = Some(status.code().unwrap_or(-1));
+                    // A stamp written just before the exit.
+                    if let Some(st) = Stamp::read(&profile_dir) {
+                        watch.poll_tagged(" [updater suspended]");
+                        info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
+                        info.stamp = Some(st);
+                    }
+                    break;
+                }
+                if Instant::now() >= stamp_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            // 4. --stray-exit kill: kill it before the updater resumes.
+            if spec.stray_exit == StrayExit::Kill {
+                kill_tree(ff.id());
+                let _ = ff.wait();
+                crashreporter_found |= kill_firefox_in(&install_dir);
+                thread::sleep(Duration::from_millis(500));
+            }
+            info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
+            stray = Some(ff);
+
+            // 5. Resume; only now does the updater timeout start.
+            info.suspended_ms = suspended_at.elapsed().as_millis() as u64;
+            if let Err(e) = resume_process(pid) {
+                if let Some(mut ff) = stray {
+                    kill_tree(ff.id());
+                    let _ = ff.wait();
+                }
+                return fail(&mut updater_proc, e);
+            }
+        } else {
+            phase_at_launch = "<--pause-at trigger not reached; no stray launched>".to_string();
+        }
+
+        // 6. Existing teardown.
+        let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
+            .unwrap_or_else(|| {
+                let _ = updater_proc.kill();
+                -1
+            });
+        drop(held);
+        watch.hold(Duration::from_millis(1500));
+        if let Some(mut ff) = stray {
+            kill_tree(ff.id());
+            let _ = ff.wait();
+        }
+        crashreporter_found |= kill_firefox_in(&install_dir);
+        cleanup_firefox_registrations(&install_dir);
+        thread::sleep(Duration::from_millis(800));
+        if simulate_removefile {
+            removefile_rollback(&install_dir);
+        }
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            phase_at_launch, crashreporter_found,
+            custom_updater.is_some(), force_fail, expected, watch.seen,
+        )?;
+        o.hold = hold.map(str::to_string);
+        o.pause = Some(info);
         return Ok(o);
     }
 
@@ -474,6 +730,35 @@ fn finish_classify(
         relaunch: None,
         relaunch_control: None,
         hold: None,
+        pause: None,
+    })
+}
+
+/// `--pause-at` trigger check (polled every ~1 ms while the updater runs).
+fn pause_trigger(at: &PauseAt, install_dir: &Path, to_manifest: &Manifest) -> bool {
+    match at {
+        PauseAt::NewBinaries => NEW_BINARIES.iter().all(|f| {
+            let want = to_manifest.files.get(*f).map(|h| h.size);
+            fs::metadata(install_dir.join(f)).ok().map(|m| m.len()) == want && want.is_some()
+        }),
+        PauseAt::File(f) => {
+            let p = install_dir.join(f.replace('/', "\\"));
+            let mut backup = p.clone().into_os_string();
+            backup.push(".moz-backup");
+            Path::new(&backup).exists() && p.exists()
+        }
+    }
+}
+
+/// The files `--pause-at new-binaries` waits for.
+pub const NEW_BINARIES: [&str; 2] = ["firefox.exe", "xul.dll"];
+
+/// `firefox.exe` and `xul.dll` on disk hash to the TO reference (a file the
+/// suspended updater still holds without read sharing counts as no match).
+fn binaries_match_to(install_dir: &Path, to_manifest: &Manifest) -> bool {
+    NEW_BINARIES.iter().all(|f| {
+        let want = to_manifest.files.get(*f);
+        want.is_some() && crate::manifest::hash_file(&install_dir.join(f)).ok().as_ref() == want
     })
 }
 
@@ -1195,7 +1480,6 @@ fn process_tree(pid: u32) -> Vec<u32> {
 
 /// Suspend (`suspend = true`) or resume every thread owned by `pid` (only
 /// that process, not its descendants). Returns how many threads were hit.
-#[allow(dead_code)] // used by C3 (--pause-at)
 fn set_threads_suspended(pid: u32, suspend: bool) -> Result<usize, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -1238,13 +1522,11 @@ fn set_threads_suspended(pid: u32, suspend: bool) -> Result<usize, String> {
 }
 
 /// Suspend all threads of `pid` (the updater). Returns the thread count.
-#[allow(dead_code)] // used by C3 (--pause-at)
 pub fn suspend_process(pid: u32) -> Result<usize, String> {
     set_threads_suspended(pid, true)
 }
 
 /// Resume all threads of `pid` suspended by `suspend_process`.
-#[allow(dead_code)] // used by C3 (--pause-at)
 pub fn resume_process(pid: u32) -> Result<usize, String> {
     set_threads_suspended(pid, false)
 }

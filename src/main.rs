@@ -43,6 +43,8 @@ struct Config {
     launch_during: Option<String>,
     hold: Option<String>,
     no_stray: bool,
+    pause_at: Option<updater::PauseAt>,
+    stray_exit: Option<updater::StrayExit>,
     nightly: bool,
     version: Option<String>,
 }
@@ -82,6 +84,8 @@ impl Default for Config {
             launch_during: None,
             hold: None,
             no_stray: false,
+            pause_at: None,
+            stray_exit: None,
             nightly: false,
             version: None,
         }
@@ -182,6 +186,19 @@ OPTIONS:
                           stock signed updater fails renaming it (failed: 7)
                           and rolls back. No MAR rewrite. FILE must be a target
                           in updatev3.manifest. Not with --lock-test.
+    --pause-at <new-binaries|FILE>  Deterministic stray launch: suspend
+                          updater.exe when the trigger is reached, launch the
+                          stray firefox.exe while it is frozen, wait (up to
+                          20 s) for its profile stamp, then resume it.
+                          new-binaries = firefox.exe and xul.dll both have the
+                          --to size (confirmed by hash while suspended); FILE =
+                          the --launch-during trigger. Implies --delays 0;
+                          attempts are named pause-iter<N>. With new-binaries,
+                          a --hold FILE must come after both binaries in
+                          updatev3.manifest. Not with --windbgx, --lock-test
+                          or --no-stray.
+    --stray-exit <kill|keep>  With --pause-at: kill the stray before resuming
+                          the updater, or leave it running  [default: keep]
     --cleanup             Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -222,6 +239,15 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     if cfg.force_fail_before.is_some() && cfg.force_fail_after.is_some() {
         return Err("--force-fail-before and --force-fail-after are mutually exclusive".to_string());
+    }
+    if cfg.pause_at.is_some() {
+        for (set, flag) in [(cfg.windbgx, "--windbgx"), (cfg.lock_test, "--lock-test"), (cfg.no_stray, "--no-stray")] {
+            if set {
+                return Err(format!("--pause-at cannot be combined with {flag}"));
+            }
+        }
+    } else if cfg.stray_exit.is_some() {
+        return Err("--stray-exit requires --pause-at".to_string());
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
@@ -782,6 +808,59 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         );
     }
 
+    // --- --pause-at: validate the trigger against the manifests -----------
+    if let Some(ref at) = cfg.pause_at {
+        let idx = |f: &str| manifest_index(&manifest, f);
+        match at {
+            updater::PauseAt::NewBinaries => {
+                let mut bin_idx = Vec::new();
+                for f in updater::NEW_BINARIES {
+                    let size = |m: &manifest::Manifest| m.files.get(f).map(|h| h.size);
+                    let (fs, ts) = (size(&from_manifest), size(&to_manifest));
+                    if fs.is_none() || ts.is_none() || fs == ts {
+                        return Err(format!(
+                            "--pause-at new-binaries: {f} FROM size {fs:?} vs TO size {ts:?}; \
+                             the sizes must differ for the size trigger to work"
+                        ));
+                    }
+                    let i = idx(f).ok_or_else(|| {
+                        format!("--pause-at new-binaries: {f} is not a target in updatev3.manifest")
+                    })?;
+                    bin_idx.push(i);
+                }
+                // C2 step 3: the held file must fail *after* both binaries are
+                // committed, or the update rolls back before the stray can stamp N+1.
+                if let Some(ref file) = cfg.hold {
+                    let h = idx(file).unwrap_or(0);
+                    if bin_idx.iter().any(|&b| h <= b) {
+                        return Err(format!(
+                            "--hold {file} (#{h}) must come after both firefox.exe (#{}) and xul.dll (#{}) \
+                             in updatev3.manifest with --pause-at new-binaries, otherwise the update fails \
+                             before the stray can stamp the --to version",
+                            bin_idx[0], bin_idx[1]
+                        ));
+                    }
+                }
+                println!(
+                    "--pause-at new-binaries: firefox.exe #{}, xul.dll #{} (1-based, excl. `type`)",
+                    bin_idx[0], bin_idx[1]
+                );
+            }
+            updater::PauseAt::File(f) => {
+                let i = idx(f).ok_or_else(|| {
+                    format!("--pause-at {f}: not a target in updatev3.manifest (see the listing above)")
+                })?;
+                println!("--pause-at {f}: manifest instruction #{i} (1-based, excl. `type`)");
+            }
+        }
+    }
+    let pause_spec = cfg.pause_at.clone().map(|at| updater::PauseSpec {
+        at,
+        stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
+    });
+    // --pause-at implies --delays 0.
+    let delays: Vec<u64> = if pause_spec.is_some() { vec![0] } else { cfg.delays_ms.clone() };
+
     let mar_file = if has_reorder || has_force_fail {
         let mut suffix = String::new();
         if has_reorder { suffix.push_str("-reordered"); }
@@ -851,10 +930,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     // Deliberately serial: overlapping attempts contend for CPU/disk, shift the
     // updater's backup phase off the race window, and suppress the reproduction.
-    let total = cfg.delays_ms.len() as u32 * cfg.iterations;
+    let total = delays.len() as u32 * cfg.iterations;
     println!(
         "\n== Launch-during-update sweep ({} delays x {} iterations) ==",
-        cfg.delays_ms.len(),
+        delays.len(),
         cfg.iterations
     );
 
@@ -863,11 +942,17 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let mut relaunch_tally: Vec<(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)> = Vec::new();
     let mut lockout_dirs: Vec<PathBuf> = Vec::new();
     let mut n = 0u32;
-    for &delay in &cfg.delays_ms {
+    for &delay in &delays {
         for iter in 1..=cfg.iterations {
             n += 1;
-            let delay_label = if delay == 0 { "adaptive".to_string() } else { format!("{delay}ms") };
-            let run_name = if delay == 0 { format!("adaptive-iter{iter}") } else { format!("t{delay}-iter{iter}") };
+            let (delay_label, run_name) = match &pause_spec {
+                Some(p) => (
+                    format!("pause-at {} (stray-exit {})", p.at.label(), p.stray_exit.label()),
+                    format!("pause-iter{iter}"),
+                ),
+                None if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
+                None => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
+            };
             let run_dir = work.join(&run_name);
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
@@ -886,6 +971,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.launch_during.as_deref(),
                 cfg.hold.as_deref(),
                 cfg.no_stray,
+                pause_spec.as_ref(),
                 &expected,
             )?;
             let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
@@ -1145,6 +1231,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     if let Some(f) = &o.hold {
         let _ = writeln!(s, "    hold: {f} (held without FILE_SHARE_DELETE from before updater start to updater exit)");
     }
+    if let Some(p) = &o.pause {
+        let _ = writeln!(s, "    {}", p.render());
+    }
     let _ = writeln!(s, "    {}", profile_line(o));
     if let Some(r) = &o.relaunch {
         let _ = write!(s, "    {}", indent(&r.render(), "    "));
@@ -1198,6 +1287,9 @@ fn profile_status_text(o: &updater::Outcome) -> String {
         _ => s.push_str("  stamp first seen: (not observed during the attempt)\n"),
     }
     s.push_str(&format!("  update.log at stray launch: {}\n", o.phase_at_launch));
+    if let Some(p) = &o.pause {
+        s.push_str(&format!("  {}\n", p.render()));
+    }
     if let Some(r) = &o.relaunch {
         s.push_str(&format!("  {}", indent(&r.render(), "  ")));
     }
@@ -1493,6 +1585,21 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
             // Hidden: do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
+            "--pause-at" => {
+                let v = next_val(&mut args, "--pause-at")?.replace('\\', "/");
+                cfg.pause_at = Some(if v == "new-binaries" {
+                    updater::PauseAt::NewBinaries
+                } else {
+                    updater::PauseAt::File(v)
+                });
+            }
+            "--stray-exit" => {
+                cfg.stray_exit = Some(match next_val(&mut args, "--stray-exit")?.as_str() {
+                    "kill" => updater::StrayExit::Kill,
+                    "keep" => updater::StrayExit::Keep,
+                    other => return Err(format!("bad --stray-exit: {other} (kill|keep)")),
+                });
+            }
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             other => return Err(format!("unknown argument: {other}")),
