@@ -1465,7 +1465,27 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
         .spawn()
         .map_err(|e| format!("start firefox.exe: {e}"))?;
 
-    let result = match wait_with_timeout(&mut proc, Duration::from_secs(30)) {
+    // A startup error (e.g. "Platform version ... is not compatible" for an
+    // exe/xul mismatch) is a blocking MessageBoxW even under --headless: close
+    // it so Firefox exits with its error code instead of looking "still running".
+    let start = Instant::now();
+    let exit = loop {
+        match proc.try_wait() {
+            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            break None;
+        }
+        if let Some((hwnd, text)) = find_dialog(proc.id()) {
+            println!("  startup dialog (closed): {}", text.replace('\n', " | "));
+            close_dialog(hwnd);
+            thread::sleep(Duration::from_millis(400));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let result = match exit {
         Some(code) => StartupCheck::Exited(code),
         None => {
             kill_tree(proc.id());
