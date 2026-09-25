@@ -71,6 +71,35 @@ pub fn build_signed_base(mar_path: &Path, dest: &Path, channel_id: &str) -> Resu
     Ok(())
 }
 
+/// Read `key` from `[section]` of an ini file. Tolerates CRLF, a BOM and surrounding whitespace.
+pub fn read_ini_value(path: &Path, section: &str, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut in_section = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case(section);
+        } else if in_section {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `[App] Version` and `BuildID` from `<tree>/application.ini`.
+pub fn app_version(tree: &Path) -> Result<(String, String), String> {
+    let ini = tree.join("application.ini");
+    let get = |key| {
+        read_ini_value(&ini, "App", key)
+            .ok_or_else(|| format!("{}: missing [App] {key}", ini.display()))
+    };
+    Ok((get("Version")?, get("BuildID")?))
+}
+
 /// Extract every file entry of a MAR into `dest`, returning the count written.
 pub fn extract(mar_path: &Path, dest: &Path) -> Result<usize, String> {
     let mut f = File::open(mar_path).map_err(|e| format!("open {}: {e}", mar_path.display()))?;

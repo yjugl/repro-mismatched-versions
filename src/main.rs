@@ -228,7 +228,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let install_base_path = if cfg.nightly {
         install_base_root.join(format!("firefox-nightly-{}", cfg.from))
     } else {
-        install_base_root.join("firefox")
+        install_base_root.join(format!("firefox-{}", cfg.from))
     };
     let to_base = if cfg.nightly {
         install_base_root.join(format!("firefox-nightly-{}", cfg.to))
@@ -298,6 +298,31 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     println!("Extracting signed {} target from complete MAR ...", to_label);
     mar::build_signed_base(&to_complete_mar, &to_base, channel_id)?;
     println!("  signed target ready: {}", to_base.display());
+
+    // --- 2b. Sanity-check that each cached base is the version asked for ------
+    let (from_expected, to_expected) = if cfg.nightly {
+        (("--from", nv.unwrap(), cfg.from.as_str()), ("--to", nv.unwrap(), cfg.to.as_str()))
+    } else {
+        (("--from", cfg.from.as_str(), ""), ("--to", cfg.to.as_str(), ""))
+    };
+    for (tree, (flag, want_version, want_build_id)) in
+        [(&install_base_path, from_expected), (&to_base, to_expected)]
+    {
+        let (version, build_id) = mar::app_version(tree)?;
+        println!("  {flag} base {}: Version={version} BuildID={build_id}", tree.display());
+        if version != want_version || (!want_build_id.is_empty() && build_id != want_build_id) {
+            let want = if want_build_id.is_empty() {
+                format!("Version={want_version}")
+            } else {
+                format!("Version={want_version} BuildID={want_build_id}")
+            };
+            return Err(format!(
+                "{flag} base {} is Version={version} BuildID={build_id}, expected {want}; \
+                 delete it to force re-extraction",
+                tree.display()
+            ));
+        }
+    }
 
     // --- 2c. Fingerprint both reference trees (cached beside install-base) ----
     println!("Fingerprinting reference trees for content-based classification ...");
