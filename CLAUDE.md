@@ -29,10 +29,32 @@ cargo run --release -- --nightly --version 155.0a1 --from <id1> --to <id2> --int
 cargo build --release
 ```
 
+Profile-downgrade tests (D0-D4):
+
+```powershell
+cargo run --release -- --swap-test               # D0: TO stamps a profile, FROM relaunched on it -> expect LOCKOUT; exit 0 if all controls hold
+cargo run --release -- --iterations 1 --pause-at new-binaries --stray-exit kill --hold dependentlibs.list --relaunch-check  # deterministic stray (D2c shape): ROLLBACK + AHEAD + LOCKOUT on 152.0.6 -> 153.0
+cargo run --release -- --iterations 3 --pause-at new-binaries --stray-exit keep --hold dependentlibs.list --relaunch-check  # D2b: stray alive through rollback, pre-fix
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 20 --relaunch-check --split-dirty  # D3: natural race, post-fix (also with --launch-during firefox.exe / xul.dll)
+cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty  # D4: natural race, pre-fix control
+cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
+cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
+```
+
+D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) are
+**blocked**: `firefox.exe` is that manifest's last instruction, so no `--hold`
+file comes after both new binaries, and no post-`firefox.exe` failure trigger
+exists yet (C2/C3, still partial).
+
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
 raise `--iterations`). `--verify` launches `firefox.exe` from a damaged tree and
-reports whether it fails to start.
+reports whether it fails to start. With `--relaunch-check` the target is a
+`LOCKOUT` instead (exit 0 if at least one was reproduced).
+
+A lockout relaunch shows a **real, visible message box** ("This profile was
+last used with a newer version...") even under `--headless`; the harness
+detects and closes it itself. Do not click it.
 
 ## Runtime prerequisites (beyond a Rust/MSVC toolchain)
 
@@ -45,7 +67,7 @@ reports whether it fails to start.
 
 ## Architecture
 
-Five modules; `main.rs` orchestrates the pipeline and the others are the
+Six modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -55,15 +77,17 @@ building blocks.
   race whose window and the hold/settle constants in `updater.rs` are tuned for a
   single attempt running alone, so overlapping attempts contend for CPU/disk,
   slew the updater's backup phase off the window, and suppress the repro. Each
-  attempt owns a distinct `work/<run>/` tree. The sweep runs to completion and
-  preserves a snapshot of *every* `DAMAGED` tree it reproduces) →
-  **successful (non-damaged) attempts are dropped** (their `work/<run>/` is
-  deleted), and on a `DAMAGED` outcome the tree is snapshotted to
-  `work/<run>-DAMAGED/` — with the updater's `patch/` directory
-  (containing `update.mar`, `update.status`, `update.log`) and a
-  generated `file-status.txt` (per-file sha256 status: matches-neither first,
-  then at-FROM / at-TARGET / identical-in-both / missing) — then optionally
-  `--verify`. `TreeState::Damaged` is the reproduction target. `--classify
+  attempt owns a distinct `work/<run>/` tree. The sweep runs to completion) →
+  **every attempt is kept**: `work/<run>/` is renamed to
+  `work/<run>-<STATE>[-AHEAD][-LOCKOUT]/` (first free name; `-2`, `-3`, ... if
+  taken, never overwriting) with its `patch/` directory (`update.mar`,
+  `update.status`, `update.log`), profiles and a `profile-status.txt`; a
+  `DAMAGED` tree also gets `install/file-status.txt` (per-file sha256 status:
+  matches-neither first, then at-FROM / at-TARGET / identical-in-both /
+  missing) and optionally `--verify`. `TreeState::Damaged` is the classic
+  reproduction target; with `--relaunch-check` it is a `LOCKOUT`. `--swap-test`
+  (D0, race-free lockout control in `work/swap/`) and the diagnostic
+  `--profile-status` / `--relaunch <run>` also live here. `--classify
   <dir>` runs the same content classifier against any existing tree, prints the
   report, writes `file-status.txt` into it, and stops (handy for re-inspecting a
   preserved snapshot without a race). Note: `--classify` still runs the full
@@ -88,6 +112,12 @@ building blocks.
   cheap; `verify_unchanged` additionally re-hashes the identical-in-both files
   (off in the hot sweep, on when a summary is written so its "verified on disk"
   claim is real).
+- **`profile.rs`** — pure (file reads only) profile verdict. `Stamp` parses
+  `<profile>/compatibility.ini` `LastVersion`; `ExpectedStamps` derives the
+  FROM/TO stamps from the reference trees' `application.ini`/`platform.ini`;
+  `ProfileReport` combines the stamp with which `firefox.exe`/`xul.dll` are on
+  disk into `AHEAD` (stamp major > installed major: the downgrade dialog) /
+  `NOT-AHEAD` / `NO-STAMP`.
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -104,9 +134,15 @@ building blocks.
   to the attempt's own install dir by querying each `firefox.exe` process's full
   image path via `QueryFullProcessImageNameW` — so it only kills browsers
   launched from this attempt's tree (including the callback-launched instance),
-  never an unrelated one.
+  never an unrelated one. The callback is forwarded `--headless --new-instance
+  --profile <run>/cbprofile` (or `ffprofile` with `--callback-profile same`) so
+  it never touches the developer's real profiles. Downgrade additions:
+  `StampWatch` (when the stray stamped the profile), `relaunch_on_profile()`
+  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED`), `suspend_process()` /
+  `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
+  resume), and the `--hold` file handle.
 
-### Three non-obvious design decisions (read these before "fixing" them)
+### Four non-obvious design decisions (read these before "fixing" them)
 
 1. **The signed base comes from the complete MAR, not `target.zip`.** The partial
    MAR patches Authenticode `.sig` files that exist only in the *signed* released
@@ -139,23 +175,38 @@ building blocks.
    Do not revert to a status- or diff-against-pristine-only check — it misses
    `succeeded`-but-broken trees.
 
+4. **Signed updaters are failed with `--hold`, and relaunch precedes the
+   rename.** `--force-fail-*` rewrites the MAR, which breaks its signature and
+   needs an unsigned-MAR `--custom-updater` (none exists for 156/157). `--hold`
+   instead keeps a manifest target open without `FILE_SHARE_DELETE`, so the
+   stock signed updater's backup rename fails (`failed: 7`) and it rolls back:
+   the same mechanism a stray Firefox triggers. The `--relaunch-check` relaunch
+   runs *before* `work/<run>` is renamed to its snapshot, because the stamp's
+   `LastPlatformDir` records the install path; relaunching from a renamed
+   path would not test the same profile/install pairing.
+
 ## Runtime layout (all git-ignored)
 
 ```
 downloads/                     complete (from + to) + partial MARs
-install-base/firefox/          pristine signed "from" build (release mode)
+install-base/firefox-<from>/   pristine signed "from" build (release mode)
 install-base/firefox-<to>/     pristine signed "to" reference build (release mode)
 install-base/firefox-nightly-<buildid>/  pristine signed nightly build (nightly mode)
 install-base/firefox-*.manifest.tsv   size+sha256 fingerprints of each base (cached)
-work/<run>/                    per-attempt install/ + patch/ + ffprofile/ (deleted
-                               unless the attempt is DAMAGED)
-work/<run>-DAMAGED/            snapshot of a reproduced mixed-version tree, plus
-                               patch/ (update.mar, update.status, update.log)
-                               and file-status.txt
+work/<run>/                    per-attempt install/ + patch/ + ffprofile/ (stray's
+                               profile) + cbprofile/ (callback's), while running
+work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
+                               UPDATED / UPDATED-DIRTY / ROLLBACK / DAMAGED; -N =
+                               -2, -3, ... when the name is taken), with patch/
+                               (update.mar, update.status, update.log) and
+                               profile-status.txt; DAMAGED adds install/file-status.txt
+work/swap/                     --swap-test tree, profile and swap-test.txt
+work/relaunch-probe/           --relaunch profile copy
 ```
 
-Only `DAMAGED` attempts survive: every other `work/<run>/` is removed as soon as
-it is classified, so `work/` accumulates only reproductions.
+Every attempt survives as a snapshot, so `work/` grows with each sweep; delete
+old snapshots by hand. Older installs may still have an unversioned
+`install-base/firefox/` (pre-A1 FROM base), now unused.
 
 `build_signed_base()` and `download()` both cache: they skip work if the output
 already looks complete. Delete `install-base/` or `downloads/` to force a refetch.

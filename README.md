@@ -66,9 +66,9 @@ Run `cargo run --release -- --help` for the full list.
    `install/updating/`, start `updater.exe`, launch `firefox.exe` mid-update, wait
    for the updater, kill Firefox, then classify the tree **by content** against
    both references as
-   `UPDATED` / `ROLLBACK-OK` / `UPDATED-DIRTY` / `DAMAGED`. Non-DAMAGED
-   attempts are deleted immediately; only DAMAGED trees are preserved.
-5. **On DAMAGED**, the tree is snapshotted under `work/<run>-DAMAGED/`. With
+   `UPDATED` / `ROLLBACK-OK` / `UPDATED-DIRTY` / `DAMAGED`. Every attempt is
+   kept as a snapshot, `work/<run>-<STATE>/`.
+5. **On DAMAGED**, the snapshot is `work/<run>-DAMAGED/`. With
    `--verify`, `firefox.exe` is launched headless from it: a healthy build stays
    running, whereas the mixed-version tree exits early with a non-zero code
    (some mismatched-version failure), which is reported.
@@ -87,14 +87,16 @@ cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify
 
 ```
 downloads/                     complete MARs (from + to) + partial MAR
-install-base/firefox/          pristine signed "from" build (extracted complete MAR)
+install-base/firefox-<from>/   pristine signed "from" build (extracted complete MAR)
 install-base/firefox-<to>/     pristine signed "to" reference build
 install-base/firefox-*.manifest.tsv   size+sha256 fingerprints (cached)
-work/<run>/                    per-attempt install/ + patch/ + ffprofile/
-                               (deleted after classification unless DAMAGED)
-work/<run>-DAMAGED/            snapshot: the install tree, plus patch/
-                               (update.mar, update.status, update.log)
-                               and a generated file-status.txt
+work/<run>/                    per-attempt install/ + patch/ + ffprofile/ + cbprofile/
+work/<run>-<STATE>[-AHEAD][-LOCKOUT]/  snapshot of every attempt (a -2, -3, ...
+                               suffix is added if the name is taken): install/,
+                               patch/ (update.mar, update.status, update.log),
+                               profiles and profile-status.txt; DAMAGED trees
+                               also get install/file-status.txt
+work/swap/                     --swap-test working tree
 ```
 
 ## Reproducing the failure manually
@@ -102,7 +104,42 @@ work/<run>-DAMAGED/            snapshot: the install tree, plus patch/
 After a DAMAGED tree is produced:
 
 ```powershell
-& "work\<run>-DAMAGED\firefox.exe" --new-instance --profile "$env:TEMP\ff-repro-test"
+& "work\<run>-DAMAGED\install\firefox.exe" --new-instance --profile "$env:TEMP\ff-repro-test"
 ```
 
 Firefox will not start normally from a mixed-version tree.
+
+## Profile downgrade tests
+
+An extension
+reproduces the Windows sequences that leave a profile stamped by a **newer**
+Firefox major than the installed one, which shows the "You've launched an older
+version of Firefox" dialog. The main case is a Firefox launched mid-update that
+stamps the profile N+1, followed by a clean rollback to N. The target tests are
+D0-D4:
+
+```powershell
+# D0: positive control, no race (TO stamps a profile, FROM relaunched on it)
+cargo run --release -- --swap-test
+
+# Deterministic stray: freeze the updater once both new binaries are on disk,
+# let the stray stamp N+1, kill it, force a rollback with --hold, relaunch
+cargo run --release -- --iterations 1 --pause-at new-binaries --stray-exit kill --hold dependentlibs.list --relaunch-check
+
+# D3/D4: natural race, post-fix and pre-fix updater, tallied by
+# tree state x profile verdict x relaunch verdict
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 20 --relaunch-check --split-dirty
+cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty
+```
+
+Each attempt reports a profile verdict (`AHEAD` / `NOT-AHEAD` / `NO-STAMP`) and,
+with `--relaunch-check`, a relaunch verdict (`LOCKOUT` / `STARTED` / `CRASHED` /
+`EXITED`). A lockout relaunch shows a real, visible message box even under
+`--headless`; the harness closes it itself, so don't click it.
+
+Status: the deterministic lockout works on 152.0.6 -> 153.0 (pre-fix updater).
+D1/D2a, the same lockout with the post-fix 156.0b5 -> 157.0b1 updater, are
+blocked: `firefox.exe` is the last instruction in that manifest, so `--hold`
+cannot fail the update after both new binaries are written, and there is no
+other post-`firefox.exe` failure trigger yet. The D0-D4 runs have not been
+recorded yet.
