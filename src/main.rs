@@ -24,6 +24,7 @@ struct Config {
     classify: Option<PathBuf>,
     profile_status: Option<PathBuf>,
     relaunch: Option<PathBuf>,
+    swap_test: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
     lock_test: bool,
@@ -58,6 +59,7 @@ impl Default for Config {
             classify: None,
             profile_status: None,
             relaunch: None,
+            swap_test: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
@@ -109,6 +111,12 @@ OPTIONS:
                           same = the attempt's <run>/ffprofile  [default: separate]
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
+    --swap-test           Downgrade-lockout positive control, no race (work/swap/):
+                          the --to build stamps a fresh profile, the install is
+                          replaced by the --from build at the same path, and
+                          --from is relaunched on that profile (expect LOCKOUT);
+                          controls: --allow-downgrade on a copy and --from on a
+                          fresh profile (expect STARTED). Exit 0 if all three hold.
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
     --interrupt-test      Kill updater.exe mid-update, then verify:
@@ -443,6 +451,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         print!("{}", r.render());
         let _ = std::fs::remove_dir_all(&probe);
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if cfg.swap_test {
+        return swap_test(&work.join("swap"), &install_base_path, &to_base, &expected);
     }
 
     if cfg.prepare_only {
@@ -924,6 +936,86 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 }
 
+/// `--swap-test` (test D0): TO stamps a profile, the install is replaced by
+/// FROM at the same path, FROM is relaunched on it (expect LOCKOUT), plus the
+/// `--allow-downgrade` and fresh-profile controls (expect STARTED).
+fn swap_test(
+    swap: &std::path::Path,
+    from_base: &std::path::Path,
+    to_base: &std::path::Path,
+    expected: &profile::ExpectedStamps,
+) -> Result<ExitCode, String> {
+    use std::time::Duration;
+    use updater::RelaunchVerdict::{Lockout, Started};
+
+    println!("\n== Swap test (D0) in {} ==", swap.display());
+    updater::remove_tree_retry(swap)?;
+    let install = swap.join("install");
+    let ffprofile = swap.join("ffprofile");
+    let mut out = String::new();
+    let mut log = |s: String| {
+        print!("{s}");
+        out.push_str(&s);
+    };
+    log(format!("FROM stamp: {}\nTO stamp:   {}\n", expected.from, expected.to));
+
+    // 1. TO stamps the profile.
+    updater::copy_tree(to_base, &install)?;
+    updater::new_harness_profile(&ffprofile)?;
+    let stamped = updater::stamp_profile(
+        &install,
+        &ffprofile,
+        &expected.to,
+        Duration::from_secs(30),
+        Duration::from_secs(3),
+    )?;
+    let got = profile::Stamp::read(&ffprofile).map_or("(none)".to_string(), |s| s.to_string());
+    match stamped {
+        Some(ms) => log(format!("\n[1] TO on a fresh profile: stamped {got} after {ms} ms (ran 3 s more, killed)\n")),
+        None => log(format!("\n[1] TO on a fresh profile: FAILED, no TO stamp within 30 s (stamp: {got})\n")),
+    }
+
+    // 2. Replace the install with FROM at the same path; relaunch on the profile.
+    updater::remove_tree_retry(&install)?;
+    updater::copy_tree(from_base, &install)?;
+    let r2 = updater::relaunch_on_profile(&install, &ffprofile, &[], None)?;
+    log(format!("\n[2] FROM relaunched on the TO-stamped profile (expect LOCKOUT):\n{}", r2.render()));
+
+    // 3. Control A: --allow-downgrade on a copy of the profile.
+    let copy = swap.join("ffprofile-allow-downgrade");
+    updater::copy_profile(&ffprofile, &copy)?;
+    let r3 = updater::relaunch_on_profile(&install, &copy, &["--allow-downgrade"], None)?;
+    let r3_rewritten = r3.stamp_after.as_ref() == Some(&expected.from);
+    log(format!(
+        "\n[3] control A: FROM --allow-downgrade on a profile copy (expect STARTED, stamp -> FROM):\n{}  stamp rewritten to FROM: {}\n",
+        r3.render(),
+        if r3_rewritten { "yes" } else { "NO" }
+    ));
+
+    // 4. Control B: FROM on a fresh profile.
+    let fresh = swap.join("ffprofile-fresh");
+    updater::new_harness_profile(&fresh)?;
+    let r4 = updater::relaunch_on_profile(&install, &fresh, &[], None)?;
+    log(format!("\n[4] control B: FROM on a fresh profile (expect STARTED):\n{}", r4.render()));
+
+    let pass = stamped.is_some()
+        && r2.verdict == Lockout
+        && r3.verdict == Started
+        && r3_rewritten
+        && r4.verdict == Started;
+    log(format!(
+        "\nSwap test: {} (step 2 = {}, control A = {}, control B = {})\n",
+        if pass { "PASS" } else { "FAIL" },
+        r2.verdict.label(),
+        r3.verdict.label(),
+        r4.verdict.label()
+    ));
+    let summary = swap.join("swap-test.txt");
+    std::fs::write(&summary, &out).map_err(|e| format!("write {}: {e}", summary.display()))?;
+    println!("Wrote {}", summary.display());
+    Ok(if pass { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 fn report(run_name: &str, o: &updater::Outcome) -> String {
     use std::fmt::Write;
     let state = match o.tree_state {
@@ -1181,6 +1273,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             // Hidden diagnostic: relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
+            "--swap-test" => cfg.swap_test = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,

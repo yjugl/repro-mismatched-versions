@@ -865,6 +865,72 @@ pub fn relaunch_on_profile(
     Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter })
 }
 
+/// Create `profile_dir` (if needed) with the harness `user.js`.
+pub fn new_harness_profile(profile_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(profile_dir).map_err(|e| format!("create {}: {e}", profile_dir.display()))?;
+    write_harness_user_js(profile_dir)
+}
+
+/// Launch `install_dir\firefox.exe` headless on `profile_dir` until its
+/// `compatibility.ini` carries `want` (or `timeout`), let it run `linger`
+/// more, then kill it. Returns the ms until the stamp appeared, or `None`
+/// if it never did.
+pub fn stamp_profile(
+    install_dir: &Path,
+    profile_dir: &Path,
+    want: &Stamp,
+    timeout: Duration,
+    linger: Duration,
+) -> Result<Option<u64>, String> {
+    let firefox = install_dir.join("firefox.exe");
+    let start = Instant::now();
+    let mut proc = firefox_command(&firefox, install_dir, profile_dir)
+        .spawn()
+        .map_err(|e| format!("start {}: {e}", firefox.display()))?;
+    let mut stamped = None;
+    while start.elapsed() < timeout {
+        if Stamp::read(profile_dir).as_ref() == Some(want) {
+            stamped = Some(start.elapsed().as_millis() as u64);
+            break;
+        }
+        if let Ok(Some(_)) = proc.try_wait() {
+            // Exited early; one last look at the stamp below.
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if stamped.is_none() && Stamp::read(profile_dir).as_ref() == Some(want) {
+        stamped = Some(start.elapsed().as_millis() as u64);
+    }
+    if stamped.is_some() {
+        thread::sleep(linger);
+    }
+    kill_tree(proc.id());
+    let _ = proc.wait();
+    kill_firefox_in(install_dir);
+    cleanup_firefox_registrations(install_dir);
+    Ok(stamped)
+}
+
+/// `remove_dir_all`, retrying for up to 5 s after killing Firefox processes
+/// under `dir` (a just-killed process can hold files for a moment).
+pub fn remove_tree_retry(dir: &Path) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if start.elapsed() >= Duration::from_secs(5) => {
+                return Err(format!("remove {}: {e}", dir.display()))
+            }
+            Err(_) => {
+                kill_firefox_in(dir);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
 /// Copy a profile, skipping `parent.lock`, so a control run (e.g.
 /// `--allow-downgrade`) can't disturb the preserved profile's stamp.
 pub fn copy_profile(src: &Path, dst: &Path) -> Result<(), String> {
