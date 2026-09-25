@@ -41,7 +41,7 @@ pub fn launch_during_update(
     mar_file: &Path,
     run_dir: &Path,
     launch_delay_ms: u64,
-    callback: bool,
+    callback: Option<CallbackProfile>,
     simulate_removefile: bool,
     windbgx: bool,
     custom_updater: Option<&Path>,
@@ -117,21 +117,22 @@ pub fn launch_during_update(
         "first".to_string(),
         "0".to_string(),
     ];
-    if callback {
-        updater_args.push(install_dir.to_string_lossy().into_owned());
-        updater_args.push(firefox.to_string_lossy().into_owned());
+    if let Some(mode) = callback {
+        push_callback_args(&mut updater_args, &install_dir, &firefox, run_dir, mode)?;
     }
     let mut updater_proc = if windbgx {
         let mut cmd = Command::new("WinDbgX.exe");
         cmd.current_dir(&install_dir)
             .arg(&updater)
-            .args(&updater_args);
+            .args(&updater_args)
+            .env("MOZ_NO_REMOTE", "1");
         println!("    launching updater.exe under WinDbgX (timeout extended to 1h)");
         cmd.spawn().map_err(|e| format!("start WinDbgX.exe: {e}"))?
     } else {
         Command::new(&updater)
             .current_dir(&install_dir)
             .args(&updater_args)
+            .env("MOZ_NO_REMOTE", "1")
             .spawn()
             .map_err(|e| format!("start updater.exe: {e}"))?
     };
@@ -604,6 +605,40 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
 
 // --- helpers --------------------------------------------------------------
 
+/// Which profile the updater's callback `firefox.exe` is pointed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackProfile {
+    /// `<run>/cbprofile`, isolated from the mid-update launch's profile.
+    Separate,
+    /// The attempt's `<run>/ffprofile` (the updater relaunches the user's profile).
+    Same,
+}
+
+/// Append the callback args (`<install> <firefox.exe>`) plus the arguments
+/// the updater forwards to the callback, so that it never touches the
+/// developer's real profiles. Creates the callback profile with `user.js`.
+fn push_callback_args(
+    args: &mut Vec<String>,
+    install_dir: &Path,
+    firefox: &Path,
+    run_dir: &Path,
+    mode: CallbackProfile,
+) -> Result<(), String> {
+    let cb_profile = match mode {
+        CallbackProfile::Separate => run_dir.join("cbprofile"),
+        CallbackProfile::Same => run_dir.join("ffprofile"),
+    };
+    fs::create_dir_all(&cb_profile).map_err(|e| format!("create callback profile: {e}"))?;
+    write_harness_user_js(&cb_profile)?;
+    args.push(install_dir.to_string_lossy().into_owned());
+    args.push(firefox.to_string_lossy().into_owned());
+    args.push("--headless".to_string());
+    args.push("--new-instance".to_string());
+    args.push("--profile".to_string());
+    args.push(cb_profile.to_string_lossy().into_owned());
+    Ok(())
+}
+
 const HARNESS_USER_JS: &str = r#"// Written by the bug1681745-repro harness to prevent side effects.
 user_pref("app.update.background.enabled", false);
 user_pref("app.update.auto", false);
@@ -881,7 +916,7 @@ pub fn interrupt_update(
     mar_file: &Path,
     run_dir: &Path,
     custom_updater: Option<&Path>,
-    callback: bool,
+    callback: Option<CallbackProfile>,
 ) -> Result<InterruptResult, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -903,7 +938,7 @@ pub fn interrupt_update(
         .map_err(|e| format!("write update.status: {e}"))?;
     fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
 
-    if callback {
+    if callback.is_some() {
         fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
         write_harness_user_js(&profile_dir)?;
     }
@@ -926,15 +961,15 @@ pub fn interrupt_update(
         "first".into(),
         "0".into(),
     ];
-    if callback {
-        args.push(install_dir.to_string_lossy().into_owned());
-        args.push(firefox.to_string_lossy().into_owned());
+    if let Some(mode) = callback {
+        push_callback_args(&mut args, &install_dir, &firefox, run_dir, mode)?;
     }
 
     println!("    starting updater.exe ...");
     let mut proc = Command::new(&updater_exe)
         .current_dir(&install_dir)
         .args(&args)
+        .env("MOZ_NO_REMOTE", "1")
         .spawn()
         .map_err(|e| format!("start updater: {e}"))?;
 
@@ -1015,7 +1050,7 @@ pub fn interrupt_update(
         }
     }
 
-    if callback {
+    if callback.is_some() {
         kill_firefox_in(&install_dir);
         cleanup_firefox_registrations(&install_dir);
     }

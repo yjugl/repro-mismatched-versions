@@ -22,6 +22,7 @@ struct Config {
     prepare_only: bool,
     classify: Option<PathBuf>,
     callback: bool,
+    callback_profile: updater::CallbackProfile,
     lock_test: bool,
     interrupt_test: bool,
     complete_update: bool,
@@ -53,6 +54,7 @@ impl Default for Config {
             prepare_only: false,
             classify: None,
             callback: true,
+            callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
             interrupt_test: false,
             complete_update: false,
@@ -96,6 +98,10 @@ OPTIONS:
     --prepare-only        Only download & extract assets, then stop
     --no-callback         Omit the updater callback args (install dir + firefox.exe).
                           By default they are passed, matching the real update flow.
+    --callback-profile <separate|same>  Profile the updater's callback firefox.exe
+                          runs on (forwarded as --headless --new-instance --profile,
+                          with MOZ_NO_REMOTE=1). separate = <run>/cbprofile;
+                          same = the attempt's <run>/ffprofile  [default: separate]
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
@@ -444,7 +450,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             &mar_file,
             &interrupt_dir,
             cfg.custom_updater.as_deref(),
-            cfg.callback,
+            cfg.callback.then_some(cfg.callback_profile),
         )?;
 
         if interrupt.updater_finished {
@@ -780,7 +786,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 &mar_file,
                 &run_dir,
                 delay,
-                cfg.callback,
+                cfg.callback.then_some(cfg.callback_profile),
                 cfg.simulate_removefile,
                 cfg.windbgx,
                 cfg.custom_updater.as_deref(),
@@ -1060,6 +1066,13 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .map_err(|_| "bad --iterations".to_string())?;
             }
             "--no-callback" => cfg.callback = false,
+            "--callback-profile" => {
+                cfg.callback_profile = match next_val(&mut args, "--callback-profile")?.as_str() {
+                    "separate" => updater::CallbackProfile::Separate,
+                    "same" => updater::CallbackProfile::Same,
+                    other => return Err(format!("bad --callback-profile: {other} (separate|same)")),
+                };
+            }
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
