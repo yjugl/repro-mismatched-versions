@@ -4,7 +4,7 @@
 //! against the browser launched mid-update.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -954,6 +954,19 @@ pub fn rename_retry(src: &Path, dst: &Path) -> Result<(), String> {
             }
         }
     }
+}
+
+/// First snapshot path that doesn't exist yet: `want` itself, else
+/// `want-2`, `want-3`, ... Existing snapshots are never overwritten.
+pub fn free_snapshot_path(want: &Path) -> PathBuf {
+    if !want.exists() {
+        return want.to_path_buf();
+    }
+    let name = want.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (2u32..)
+        .map(|i| want.with_file_name(format!("{name}-{i}")))
+        .find(|p| !p.exists())
+        .expect("unbounded suffix search")
 }
 
 /// Copy a profile, skipping `parent.lock`, so a control run (e.g.

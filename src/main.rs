@@ -791,8 +791,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             TreeState::Updated => "UPDATED",
             TreeState::UpdatedDirty => "UPDATED-DIRTY",
         };
-        let snapshot = work.join(format!("lock-test-{state_suffix}"));
-        let _ = std::fs::remove_dir_all(&snapshot);
+        let snapshot = updater::free_snapshot_path(&work.join(format!("lock-test-{state_suffix}")));
         if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
             println!("  warning: could not rename to snapshot: {e}");
         }
@@ -879,12 +878,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let relaunch_verdict = outcome.relaunch.as_ref().map(|r| r.verdict);
             relaunch_tally.push((state_suffix, outcome.profile.verdict, relaunch_verdict));
             let lockout = relaunch_verdict == Some(updater::RelaunchVerdict::Lockout);
-            let snapshot = work.join(format!(
+            let snapshot = updater::free_snapshot_path(&work.join(format!(
                 "{run_name}-{state_suffix}{}{}",
                 if ahead { "-AHEAD" } else { "" },
                 if lockout { "-LOCKOUT" } else { "" }
-            ));
-            let _ = std::fs::remove_dir_all(&snapshot);
+            )));
             if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
                 buf.push_str(&format!("  warning: could not rename to snapshot: {e}\n"));
             }
