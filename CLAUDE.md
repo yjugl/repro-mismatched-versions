@@ -38,6 +38,8 @@ cargo run --release -- --iterations 3 --pause-at new-binaries --stray-exit keep 
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check  # D1: post-fix, ROLLBACK + AHEAD + LOCKOUT (D2a: --stray-exit keep)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 20 --relaunch-check --split-dirty  # D3: natural race, post-fix (also with --launch-during firefox.exe / xul.dll)
 cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty  # D4: natural race, pre-fix control
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig --verify  # D7: stale firefox.exe.moz-backup restored by a DRAFT-phase rollback (post-fix): DAMAGED
+cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe --hold xul.dll.sig --verify  # D8: same, pre-fix updater, EXECUTE failure before firefox.exe
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 ```
@@ -49,6 +51,14 @@ binaries, and a start-time `--hold` on a complete update fails in the early
 precomplete REMOVEFILE pass. Instead, `--pause-at commit:FILE` blocks the
 post-fix updater inside FILE's draft commit with an oplock on
 `FILE.moz-draft`, and `--hold-draft` keeps that handle open so the commit fails.
+
+D7/D8 (phase F): `--stale-backup FILE[=SRC]` plants `FILE.moz-backup`
+(SRC's bytes, or FILE's FROM content + a marker) before the updater starts;
+`--block-draft FILE` creates and holds `FILE.moz-draft` so a post-fix updater
+fails in DRAFT (`failed: 62`). The rollback's `Finish` runs `backup_restore`
+for every action, executed or not, so the stale backup replaces FILE. The
+report (and `<snapshot>/stale-backup.txt`) gives the failure phase and each
+planted backup's fate: `restored` / `discarded` / `left`.
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
@@ -146,7 +156,10 @@ building blocks.
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
   resume), the `--hold` file handle, and `DraftOplock` (`--pause-at
   commit:FILE` / `--hold-draft`: an RH oplock on `FILE.moz-draft` whose break
-  is the pause point).
+  is the pause point). Phase F: `Injections` (`--stale-backup` planted
+  `StaleBackup`s, `--block-draft` held draft), planted by
+  `launch_during_update` after staging, and `InjectionReport` (failure phase,
+  `BackupFate` per planted backup) filled in after the updater exits.
 
 ### Four non-obvious design decisions (read these before "fixing" them)
 
@@ -207,7 +220,8 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                UPDATED / UPDATED-DIRTY / ROLLBACK / DAMAGED; -N =
                                -2, -3, ... when the name is taken), with patch/
                                (update.mar, update.status, update.log) and
-                               profile-status.txt; DAMAGED adds install/file-status.txt
+                               profile-status.txt; DAMAGED adds install/file-status.txt;
+                               --stale-backup/--block-draft add stale-backup.txt
 work/swap/                     --swap-test tree, profile and swap-test.txt
 work/relaunch-probe/           --relaunch profile copy
 ```

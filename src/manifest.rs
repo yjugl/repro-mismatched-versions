@@ -282,6 +282,11 @@ impl TreeReport {
 
 // --- helpers --------------------------------------------------------------
 
+/// Size + SHA-256 of an in-memory buffer (`--stale-backup` planted content).
+pub fn hash_bytes(bytes: &[u8]) -> FileHash {
+    FileHash { size: bytes.len() as u64, sha256: Sha256::digest(bytes).into() }
+}
+
 pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     let mut f = BufReader::new(File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
     let mut hasher = Sha256::new();
@@ -320,7 +325,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn bytes_to_hex(b: &[u8]) -> String {
+pub fn bytes_to_hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for byte in b {
         s.push_str(&format!("{byte:02x}"));

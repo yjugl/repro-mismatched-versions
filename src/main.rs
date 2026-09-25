@@ -46,6 +46,9 @@ struct Config {
     no_stray: bool,
     pause_at: Option<updater::PauseAt>,
     stray_exit: Option<updater::StrayExit>,
+    /// `--stale-backup FILE[=SRC]` (repeatable): (install-relative FILE, SRC).
+    stale_backups: Vec<(String, Option<PathBuf>)>,
+    block_draft: Option<String>,
     nightly: bool,
     version: Option<String>,
 }
@@ -88,6 +91,8 @@ impl Default for Config {
             no_stray: false,
             pause_at: None,
             stray_exit: None,
+            stale_backups: Vec::new(),
+            block_draft: None,
             nightly: false,
             version: None,
         }
@@ -213,6 +218,31 @@ OPTIONS:
                           failure after it use --complete-update, e.g.
                           --complete-update --pause-at commit:browser/omni.ja
                           --hold-draft (156.0b5 -> 157.0b1).
+    --stale-backup <FILE[=SRC]>  Before the updater starts, plant a stale
+                          install-relative FILE.moz-backup, as an older failed
+                          update leaves behind: a copy of SRC (relative to the
+                          repo root, or absolute), or by default FILE's --from
+                          content with a marker appended. FILE must be a target
+                          in updatev3.manifest and the content must differ from
+                          both FILE's --from and --to content. Repeatable. The
+                          report says per FILE: restored (FILE now has the
+                          planted content), discarded or left (FILE.moz-backup
+                          still there); also in <snapshot>\\stale-backup.txt.
+                          Conflicts with a stray trigger on FILE (adaptive
+                          dxcompiler.dll / --launch-during FILE, --pause-at
+                          FILE) unless --no-stray.
+    --block-draft <FILE>  Before the updater starts, create FILE.moz-draft and
+                          hold it without FILE_SHARE_DELETE until the updater
+                          exits, so a post-fix (156+) updater fails in DRAFT
+                          (draft_discard cannot remove it). FILE must be a
+                          patch/add target. Pre-fix updaters never open
+                          .moz-draft files (the report warns if update.log has
+                          no DRAFT line). The report shows the failure phase
+                          (last DRAFT/EXECUTE line before `### ... failed`).
+                          E.g. D7: --from 156.0b5 --to 157.0b1 --delays 0
+                          --no-stray --stale-backup
+                          firefox.exe=install-base/firefox-152.0.6/firefox.exe
+                          --block-draft xul.dll.sig --verify
     --cleanup             Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -278,6 +308,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
         return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
+    }
+    if !cfg.stale_backups.is_empty() || cfg.block_draft.is_some() {
+        for (set, flag) in [(cfg.lock_test, "--lock-test"), (cfg.interrupt_test, "--interrupt-test"), (cfg.windbgx, "--windbgx")] {
+            if set {
+                return Err(format!("--stale-backup / --block-draft cannot be combined with {flag}"));
+            }
+        }
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
@@ -908,6 +945,30 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
         }
     }
+    // --- --stale-backup / --block-draft: validate and build the planted content ---
+    let stale_backups = build_stale_backups(cfg, &manifest, &root, &install_base_path, &from_manifest, &to_manifest)?;
+    if let Some(ref f) = cfg.block_draft {
+        let ops = manifest_ops(&manifest, f);
+        if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not")) {
+            return Err(format!(
+                "--block-draft {f}: must be a patch/add target in updatev3.manifest (found: {})",
+                if ops.is_empty() { "not a target".to_string() } else { ops.join(", ") }
+            ));
+        }
+        if matches!(&cfg.pause_at, Some(updater::PauseAt::Commit(c)) if c == f) {
+            return Err(format!("--block-draft {f} cannot be combined with --pause-at commit:{f} (both use {f}.moz-draft)"));
+        }
+        println!(
+            "--block-draft {f}: manifest instruction #{} ({}); post-fix (156+) updaters only",
+            manifest_index(&manifest, f).unwrap_or(0),
+            ops.join(", ")
+        );
+    }
+    let injections = updater::Injections {
+        stale_backups: &stale_backups,
+        block_draft: cfg.block_draft.as_deref(),
+    };
+
     let pause_spec = cfg.pause_at.clone().map(|at| updater::PauseSpec {
         at,
         stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
@@ -1027,6 +1088,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.hold.as_deref(),
                 cfg.no_stray,
                 pause_spec.as_ref(),
+                &injections,
                 &expected,
             )?;
             let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
@@ -1067,6 +1129,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let status_file = if snapshot.exists() { snapshot.join("profile-status.txt") } else { run_dir.join("profile-status.txt") };
             if let Err(e) = std::fs::write(&status_file, profile_status_text(&outcome)) {
                 buf.push_str(&format!("  warning: could not write {}: {e}\n", status_file.display()));
+            }
+            if let Some(inj) = &outcome.injections {
+                let f = status_file.with_file_name("stale-backup.txt");
+                if let Err(e) = std::fs::write(&f, inj.render()) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
             }
 
             if outcome.tree_state == TreeState::Damaged {
@@ -1291,6 +1359,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     if let Some(p) = &o.pause {
         let _ = writeln!(s, "    {}", p.render());
     }
+    if let Some(inj) = &o.injections {
+        let _ = write!(s, "    {}", indent(&inj.render(), "    "));
+    }
     let _ = writeln!(s, "    {}", profile_line(o));
     if let Some(r) = &o.relaunch {
         let _ = write!(s, "    {}", indent(&r.render(), "    "));
@@ -1437,6 +1508,89 @@ fn nth_quoted(s: &str, n: usize) -> Option<&str> {
         rest = &rest[end + 1..];
     }
     None
+}
+
+/// `--stale-backup`: validate each FILE[=SRC] and build its planted content
+/// (SRC's bytes, or FILE's FROM content + a marker).
+fn build_stale_backups(
+    cfg: &Config,
+    manifest: &str,
+    root: &std::path::Path,
+    from_base: &std::path::Path,
+    from_manifest: &manifest::Manifest,
+    to_manifest: &manifest::Manifest,
+) -> Result<Vec<updater::StaleBackup>, String> {
+    let mut out: Vec<updater::StaleBackup> = Vec::new();
+    for (file, src) in &cfg.stale_backups {
+        let i = manifest_index(manifest, file).ok_or_else(|| {
+            format!("--stale-backup {file}: not a target in updatev3.manifest (see the listing above)")
+        })?;
+        if out.iter().any(|sb| sb.file == *file) {
+            return Err(format!("--stale-backup {file}: given twice"));
+        }
+        let (bytes, source) = match src {
+            Some(src) => {
+                let path = if src.is_absolute() { src.clone() } else { root.join(src) };
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("--stale-backup {file}={}: {e}", src.display()))?;
+                (bytes, format!("copy of {}", src.display()))
+            }
+            None => {
+                let path = from_base.join(file.replace('/', "\\"));
+                let mut bytes = std::fs::read(&path).map_err(|e| {
+                    format!("--stale-backup {file}: no SRC given and FROM has no {file} to mark ({e})")
+                })?;
+                bytes.extend_from_slice(updater::STALE_BACKUP_MARKER);
+                (bytes, "FROM content + marker".to_string())
+            }
+        };
+        let hash = manifest::hash_bytes(&bytes);
+        let key = file.replace('/', "\\");
+        for (m, which) in [(from_manifest, "FROM"), (to_manifest, "TO")] {
+            if m.files.get(&key) == Some(&hash) {
+                return Err(format!(
+                    "--stale-backup {file}: the planted content is identical to {file}'s {which} content, \
+                     so a restore could not be told apart; pick another SRC"
+                ));
+            }
+        }
+        // The adaptive / --launch-during and --pause-at <FILE> triggers wait for
+        // FILE.moz-backup, which a planted backup satisfies before the updater starts.
+        if !cfg.no_stray {
+            let conflict = match &cfg.pause_at {
+                Some(updater::PauseAt::File(f)) => (f == file).then(|| format!("--pause-at {f}")),
+                Some(_) => None,
+                None => {
+                    let target = cfg.launch_during.as_deref().unwrap_or("dxcompiler.dll");
+                    (target == file && cfg.delays_ms.contains(&0))
+                        .then(|| format!("the adaptive (--delays 0) stray trigger on {target}"))
+                }
+            };
+            if let Some(c) = conflict {
+                return Err(format!(
+                    "--stale-backup {file}: {c} waits for {file}.moz-backup, which the planted backup \
+                     satisfies at once; add --no-stray or pick another trigger"
+                ));
+            }
+        }
+        println!(
+            "--stale-backup {file}: manifest instruction #{i}; planting {file}.moz-backup = {source} ({} bytes, sha256 {})",
+            bytes.len(),
+            manifest::bytes_to_hex(&hash.sha256)
+        );
+        out.push(updater::StaleBackup { file: file.clone(), source, bytes, hash });
+    }
+    Ok(out)
+}
+
+/// Ops (`patch`, `add`, ...) of every instruction targeting `file` (`/` or `\`).
+fn manifest_ops<'a>(manifest: &'a str, file: &str) -> Vec<&'a str> {
+    let want = file.replace('\\', "/");
+    manifest
+        .lines()
+        .filter(|l| manifest_target_file(l).is_some_and(|t| t.replace('\\', "/") == want))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect()
 }
 
 fn manifest_target_file(line: &str) -> Option<&str> {
@@ -1641,6 +1795,15 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
             "--hold-draft" => cfg.hold_draft = true,
+            "--stale-backup" => {
+                let v = next_val(&mut args, "--stale-backup")?;
+                let (file, src) = match v.split_once('=') {
+                    Some((f, s)) => (f, Some(PathBuf::from(s))),
+                    None => (v.as_str(), None),
+                };
+                cfg.stale_backups.push((file.replace('\\', "/"), src));
+            }
+            "--block-draft" => cfg.block_draft = Some(next_val(&mut args, "--block-draft")?.replace('\\', "/")),
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
             "--pause-at" => {

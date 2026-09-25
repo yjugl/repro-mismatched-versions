@@ -50,6 +50,141 @@ pub struct Outcome {
     pub hold: Option<String>,
     /// `--pause-at`: what happened while the updater was suspended.
     pub pause: Option<PauseInfo>,
+    /// `--stale-backup` / `--block-draft`: failure phase and planted-backup fates.
+    pub injections: Option<InjectionReport>,
+}
+
+/// `--stale-backup FILE[=SRC]`: a `FILE.moz-backup` planted after staging and
+/// before the updater starts (a leftover from an older failed update).
+pub struct StaleBackup {
+    /// Install-relative, `/`-separated.
+    pub file: String,
+    /// Where the planted content comes from (SRC, or FROM + marker).
+    pub source: String,
+    pub bytes: Vec<u8>,
+    pub hash: crate::manifest::FileHash,
+}
+
+/// Marker appended to FILE's FROM content by `--stale-backup FILE` (no SRC),
+/// so the planted content matches neither reference.
+pub const STALE_BACKUP_MARKER: &[u8] = b"\r\n[bug1681745-repro --stale-backup marker]\r\n";
+
+/// `--stale-backup` and `--block-draft` for one attempt.
+pub struct Injections<'a> {
+    pub stale_backups: &'a [StaleBackup],
+    /// `--block-draft FILE`: a pre-existing `FILE.moz-draft` held without
+    /// `FILE_SHARE_DELETE`, so the post-fix updater's `draft_discard` fails in DRAFT.
+    pub block_draft: Option<&'a str>,
+}
+
+impl Injections<'_> {
+    fn active(&self) -> bool {
+        !self.stale_backups.is_empty() || self.block_draft.is_some()
+    }
+}
+
+/// What became of a planted `FILE.moz-backup` after the updater exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupFate {
+    /// FILE now has the planted content and `FILE.moz-backup` is gone.
+    Restored,
+    /// `FILE.moz-backup` is gone and FILE is not the planted content.
+    Discarded,
+    /// `FILE.moz-backup` is still there.
+    Left,
+}
+
+impl BackupFate {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackupFate::Restored => "restored",
+            BackupFate::Discarded => "discarded",
+            BackupFate::Left => "left",
+        }
+    }
+}
+
+/// Per-attempt `--stale-backup` / `--block-draft` result.
+pub struct InjectionReport {
+    /// Last `DRAFT`/`EXECUTE` line before `### draft failed` / `### execution
+    /// failed`, with that marker (`None` = no such marker in update.log).
+    pub failure_phase: Option<String>,
+    pub draft_lines: usize,
+    pub execute_lines: usize,
+    pub block_draft: Option<String>,
+    /// (FILE, source, planted sha256 hex, fate).
+    pub stale: Vec<(String, String, String, BackupFate)>,
+}
+
+impl InjectionReport {
+    /// Multi-line summary (each line newline-terminated), for the report and `stale-backup.txt`.
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let phase = self.failure_phase.as_deref().unwrap_or("none (no `### draft failed` / `### execution failed` in update.log)");
+        s.push_str(&format!(
+            "failure phase: {phase}; update.log has {} DRAFT and {} EXECUTE lines\n",
+            self.draft_lines, self.execute_lines
+        ));
+        if let Some(f) = &self.block_draft {
+            s.push_str(&format!("block-draft: {f}.moz-draft planted and held without FILE_SHARE_DELETE until updater exit\n"));
+            if self.draft_lines == 0 {
+                s.push_str("WARNING: update.log has no DRAFT line: this updater has no DRAFT phase (pre-fix, < 156), so --block-draft had no effect\n");
+            }
+        }
+        for (file, source, hex, fate) in &self.stale {
+            s.push_str(&format!("stale-backup {file}.moz-backup ({source}, sha256 {hex}): {}\n", fate.label()));
+        }
+        s
+    }
+}
+
+/// Strip the `YYYY-MM-DD HH:MM:SS+ZZZZ: ` prefix of an update.log line.
+fn log_msg(line: &str) -> &str {
+    let l = line.trim();
+    if l.starts_with(|c: char| c.is_ascii_digit()) {
+        if let Some((_, m)) = l.split_once(": ") {
+            return m;
+        }
+    }
+    l
+}
+
+/// `--stale-backup` / `--block-draft` report, read after the updater exited.
+fn injection_report(install_dir: &Path, update_log: &Path, inj: &Injections) -> InjectionReport {
+    let log = fs::read_to_string(update_log).unwrap_or_default();
+    let msgs: Vec<&str> = log.lines().map(log_msg).collect();
+    let is_step = |m: &&&str| m.starts_with("DRAFT ") || m.starts_with("EXECUTE ");
+    let failure_phase = msgs
+        .iter()
+        .position(|m| m.starts_with("### draft failed") || m.starts_with("### execution failed"))
+        .map(|i| {
+            let last = msgs[..i].iter().rev().find(is_step).copied().unwrap_or("<no DRAFT/EXECUTE line before it>");
+            format!("{last} ({})", msgs[i])
+        });
+    let stale = inj
+        .stale_backups
+        .iter()
+        .map(|sb| {
+            let path = install_dir.join(sb.file.replace('/', "\\"));
+            let mut backup = path.clone().into_os_string();
+            backup.push(".moz-backup");
+            let fate = if Path::new(&backup).exists() {
+                BackupFate::Left
+            } else if crate::manifest::hash_file(&path).ok().as_ref() == Some(&sb.hash) {
+                BackupFate::Restored
+            } else {
+                BackupFate::Discarded
+            };
+            (sb.file.clone(), sb.source.clone(), crate::manifest::bytes_to_hex(&sb.hash.sha256), fate)
+        })
+        .collect();
+    InjectionReport {
+        failure_phase,
+        draft_lines: msgs.iter().filter(|m| m.starts_with("DRAFT ")).count(),
+        execute_lines: msgs.iter().filter(|m| m.starts_with("EXECUTE ")).count(),
+        block_draft: inj.block_draft.map(str::to_string),
+        stale,
+    }
 }
 
 /// `--pause-at` trigger.
@@ -239,6 +374,59 @@ pub fn launch_during_update(
     hold: Option<&str>,
     no_stray: bool,
     pause: Option<&PauseSpec>,
+    injections: &Injections,
+    expected: &ExpectedStamps,
+) -> Result<Outcome, String> {
+    let mut o = launch_during_update_inner(
+        install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
+        simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
+        pause, injections, expected,
+    )?;
+    if injections.active() {
+        o.injections = Some(injection_report(
+            &run_dir.join("install"),
+            &run_dir.join("patch").join("update.log"),
+            injections,
+        ));
+    }
+    Ok(o)
+}
+
+/// Write each `--stale-backup` `FILE.moz-backup` into `install_dir`.
+fn plant_stale_backups(install_dir: &Path, stale: &[StaleBackup]) -> Result<(), String> {
+    for sb in stale {
+        let path = install_dir.join(format!("{}.moz-backup", sb.file.replace('/', "\\")));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        fs::write(&path, &sb.bytes).map_err(|e| format!("--stale-backup: write {}: {e}", path.display()))?;
+        println!(
+            "    stale-backup: planted {}.moz-backup ({}, {} bytes)",
+            sb.file,
+            sb.source,
+            sb.bytes.len()
+        );
+    }
+    Ok(())
+}
+
+fn launch_during_update_inner(
+    install_base: &Path,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    mar_file: &Path,
+    run_dir: &Path,
+    launch_delay_ms: u64,
+    callback: Option<CallbackProfile>,
+    simulate_removefile: bool,
+    windbgx: bool,
+    custom_updater: Option<&Path>,
+    force_fail: bool,
+    launch_during: Option<&str>,
+    hold: Option<&str>,
+    no_stray: bool,
+    pause: Option<&PauseSpec>,
+    injections: &Injections,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
@@ -302,10 +490,20 @@ pub fn launch_during_update(
     }
 
     // --- --hold: open after staging, before the updater starts -------------
-    let held = match hold {
-        Some(rel) => Some(HeldFile::open(&install_dir, rel, "--hold")?),
-        None => None,
-    };
+    // --stale-backup / --block-draft: planted here too (after staging, before
+    // the updater); the --block-draft handle is released with the --hold one.
+    let mut held: Vec<HeldFile> = Vec::new();
+    if let Some(rel) = hold {
+        held.push(HeldFile::open(&install_dir, rel, "--hold")?);
+    }
+    plant_stale_backups(&install_dir, injections.stale_backups)?;
+    if let Some(rel) = injections.block_draft {
+        let draft_rel = format!("{rel}.moz-draft");
+        let path = install_dir.join(draft_rel.replace('/', "\\"));
+        fs::write(&path, b"bug1681745-repro --block-draft\r\n")
+            .map_err(|e| format!("--block-draft: write {}: {e}", path.display()))?;
+        held.push(HeldFile::open(&install_dir, &draft_rel, "--block-draft")?);
+    }
 
     // --- Start the updater ------------------------------------------------
     let mut updater_args: Vec<String> = vec![
@@ -778,6 +976,7 @@ fn finish_classify(
         relaunch_control: None,
         hold: None,
         pause: None,
+        injections: None,
     })
 }
 

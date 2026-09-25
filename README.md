@@ -148,3 +148,23 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iteration
 ```
 
 The D0-D4 runs have not been recorded yet.
+
+### Stale `.moz-backup` restored by a rollback (D7/D8)
+
+A failed update can leave `FILE.moz-backup` files behind (the pre-fix rollback
+cannot restore in-use files). If a later update fails, even in the post-fix
+DRAFT phase before any installed file is touched, its rollback runs
+`backup_restore` for every action and renames such a stale backup over the
+current file. `--stale-backup FILE[=SRC]` plants one before the updater starts,
+and `--block-draft FILE` makes a post-fix updater fail in DRAFT (a held,
+pre-existing `FILE.moz-draft`):
+
+```powershell
+# D7: post-fix, DRAFT failure; firefox.exe ends up as the stale 152 exe
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig --verify
+# D8: pre-fix, EXECUTE failure on the first instruction (before firefox.exe)
+cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe --hold xul.dll.sig --verify
+```
+
+The report says whether each planted backup was `restored`, `discarded` or
+`left`, also written to `<snapshot>\stale-backup.txt`.
