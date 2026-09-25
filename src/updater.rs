@@ -31,6 +31,9 @@ pub struct Outcome {
     pub report: TreeReport,
     pub backups: Vec<String>,
     pub tobedeleted: bool,
+    /// `UpdatedDirty` whose only residue is the running `updater.exe`, moved
+    /// to `tobedeleted\` (no `.moz-backup` left). Reported apart with `--split-dirty`.
+    pub dirt_only_updater: bool,
     pub phase_at_launch: String,
     pub crashreporter_found: bool,
     /// Downgrade verdict for `run_dir/ffprofile` against the resulting tree.
@@ -445,6 +448,9 @@ fn finish_classify(
     } else {
         TreeState::UpdatedDirty
     };
+    let dirt_only_updater = tree_state == TreeState::UpdatedDirty
+        && backups.is_empty()
+        && tobedeleted_is_only_updater(&install_dir.join("tobedeleted"), from_manifest, to_manifest);
 
     let profile = ProfileReport::build(&run_dir.join("ffprofile"), &report, expected);
     let (stamp_elapsed_ms, phase_at_stamp) = match stamp_seen {
@@ -459,6 +465,7 @@ fn finish_classify(
         report,
         backups,
         tobedeleted,
+        dirt_only_updater,
         phase_at_launch,
         crashreporter_found,
         profile,
@@ -468,6 +475,20 @@ fn finish_classify(
         relaunch_control: None,
         hold: None,
     })
+}
+
+/// True if `dir` holds exactly one entry, a file whose content is the FROM
+/// or TO `updater.exe` (the updater renames it to `moz<guid>`, so match by content).
+fn tobedeleted_is_only_updater(dir: &Path, from_manifest: &Manifest, to_manifest: &Manifest) -> bool {
+    let entries: Vec<_> = match fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+        Err(_) => return false,
+    };
+    if entries.len() != 1 || !entries[0].file_type().is_ok_and(|t| t.is_file()) {
+        return false;
+    }
+    let Ok(h) = crate::manifest::hash_file(&entries[0].path()) else { return false };
+    [from_manifest, to_manifest].iter().any(|m| m.files.get("updater.exe") == Some(&h))
 }
 
 fn disk_thrash(id: u32, dir: &Path, stop: &std::sync::atomic::AtomicBool) {

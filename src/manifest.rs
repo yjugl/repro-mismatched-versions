@@ -282,7 +282,7 @@ impl TreeReport {
 
 // --- helpers --------------------------------------------------------------
 
-fn hash_file(path: &Path) -> Result<FileHash, String> {
+pub fn hash_file(path: &Path) -> Result<FileHash, String> {
     let mut f = BufReader::new(File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];

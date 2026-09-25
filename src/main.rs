@@ -26,6 +26,7 @@ struct Config {
     relaunch: Option<PathBuf>,
     swap_test: bool,
     relaunch_check: bool,
+    split_dirty: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
     lock_test: bool,
@@ -64,6 +65,7 @@ impl Default for Config {
             relaunch: None,
             swap_test: false,
             relaunch_check: false,
+            split_dirty: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
@@ -129,6 +131,11 @@ OPTIONS:
                           --allow-downgrade control on a profile copy. Adds
                           -LOCKOUT to the snapshot name. Exit 0 if at least one
                           LOCKOUT was reproduced (instead of one DAMAGED).
+    --split-dirty         In the sweep report and tallies, show an UPDATED-DIRTY
+                          attempt whose only residue is updater.exe moved to
+                          tobedeleted\\ (the in-place updater's own in-use exe,
+                          as in real updates) as its own row, apart from other
+                          UPDATED-DIRTY attempts. Snapshot names are unchanged.
     --lock-test           Hold dependentlibs.list + key DLLs open directly (no Firefox)
                           to confirm the file-lock mechanism produces DAMAGED
     --interrupt-test      Kill updater.exe mid-update, then verify:
@@ -811,7 +818,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             has_force_fail,
             &expected,
         )?;
-        let buf = report("lock-test", &outcome);
+        let buf = report("lock-test", &outcome, false);
         let state_suffix = match outcome.tree_state {
             TreeState::Damaged => "DAMAGED",
             TreeState::RollbackOk => "ROLLBACK",
@@ -895,7 +902,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 }
                 outcome.relaunch = Some(r);
             }
-            let mut buf = report(&run_name, &outcome);
+            let mut buf = report(&run_name, &outcome, cfg.split_dirty);
 
             let state_suffix = match outcome.tree_state {
                 TreeState::Damaged => "DAMAGED",
@@ -903,9 +910,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 TreeState::Updated => "UPDATED",
                 TreeState::UpdatedDirty => "UPDATED-DIRTY",
             };
-            tally.push((state_suffix, outcome.profile.verdict));
+            let tally_state = if cfg.split_dirty && outcome.dirt_only_updater { DIRTY_ONLY_UPDATER } else { state_suffix };
+            tally.push((tally_state, outcome.profile.verdict));
             let relaunch_verdict = outcome.relaunch.as_ref().map(|r| r.verdict);
-            relaunch_tally.push((state_suffix, outcome.profile.verdict, relaunch_verdict));
+            relaunch_tally.push((tally_state, outcome.profile.verdict, relaunch_verdict));
             let lockout = relaunch_verdict == Some(updater::RelaunchVerdict::Lockout);
             let snapshot = updater::free_snapshot_path(&work.join(format!(
                 "{run_name}-{state_suffix}{}{}",
@@ -941,9 +949,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     }
 
-    print_tally(&tally);
+    print_tally(&tally, cfg.split_dirty);
     if cfg.relaunch_check {
-        print_relaunch_tally(&relaunch_tally);
+        print_relaunch_tally(&relaunch_tally, cfg.split_dirty);
     }
 
     let damaged: Option<&PathBuf> = damaged_dirs.first();
@@ -1103,11 +1111,24 @@ fn swap_test(
     Ok(if pass { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-fn report(run_name: &str, o: &updater::Outcome) -> String {
+/// `--split-dirty` tally row / report label for `Outcome::dirt_only_updater`.
+const DIRTY_ONLY_UPDATER: &str = "UPDATED-DIRTY (only tobedeleted\\updater.exe)";
+
+/// Tally rows; `split` adds the `DIRTY_ONLY_UPDATER` row after UPDATED-DIRTY.
+fn tally_states(split: bool) -> Vec<&'static str> {
+    let mut v = vec!["UPDATED", "UPDATED-DIRTY", "ROLLBACK", "DAMAGED"];
+    if split {
+        v.insert(2, DIRTY_ONLY_UPDATER);
+    }
+    v
+}
+
+fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     use std::fmt::Write;
     let state = match o.tree_state {
         TreeState::Updated => "UPDATED (clean)",
         TreeState::RollbackOk => "ROLLBACK-OK",
+        TreeState::UpdatedDirty if split_dirty && o.dirt_only_updater => DIRTY_ONLY_UPDATER,
         TreeState::UpdatedDirty => "UPDATED-DIRTY",
         TreeState::Damaged => "DAMAGED",
     };
@@ -1196,6 +1217,7 @@ fn indent(text: &str, pad: &str) -> String {
 /// (`-` = no relaunch: the attempt was not AHEAD). Empty rows are skipped.
 fn print_relaunch_tally(
     tally: &[(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)],
+    split_dirty: bool,
 ) {
     use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
     use updater::RelaunchVerdict::{Crashed, Exited, Lockout, Started};
@@ -1203,13 +1225,15 @@ fn print_relaunch_tally(
         return;
     }
     let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(Exited), None];
+    let states = tally_states(split_dirty);
+    let w = states.iter().map(|s| s.len() + " x NOT-AHEAD".len() + 1).max().unwrap_or(0).max(26);
     println!("\n== Tally: tree state x profile verdict x relaunch verdict ({} attempts) ==", tally.len());
-    print!("  {:<26}", "");
+    print!("  {:<w$}", "");
     for c in cols {
         print!("{:>9}", c.map_or("-", |v| v.label()));
     }
     println!();
-    for state in ["UPDATED", "UPDATED-DIRTY", "ROLLBACK", "DAMAGED"] {
+    for state in states {
         for pv in [Ahead, NotAhead, NoStamp] {
             let row: Vec<usize> = cols
                 .iter()
@@ -1218,7 +1242,7 @@ fn print_relaunch_tally(
             if row.iter().all(|&n| n == 0) {
                 continue;
             }
-            print!("  {:<26}", format!("{state} x {}", pv.label()));
+            print!("  {:<w$}", format!("{state} x {}", pv.label()));
             for n in row {
                 print!("{n:>9}");
             }
@@ -1228,20 +1252,22 @@ fn print_relaunch_tally(
 }
 
 /// Counts per (tree state x profile verdict).
-fn print_tally(tally: &[(&'static str, profile::ProfileVerdict)]) {
+fn print_tally(tally: &[(&'static str, profile::ProfileVerdict)], split_dirty: bool) {
     use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
     if tally.is_empty() {
         return;
     }
     let verdicts = [Ahead, NotAhead, NoStamp];
+    let states = tally_states(split_dirty);
+    let w = states.iter().map(|s| s.len() + 2).max().unwrap_or(0).max(15);
     println!("\n== Tally: tree state x profile verdict ({} attempts) ==", tally.len());
-    print!("  {:<15}", "");
+    print!("  {:<w$}", "");
     for v in verdicts {
         print!("{:>11}", v.label());
     }
     println!();
-    for state in ["UPDATED", "UPDATED-DIRTY", "ROLLBACK", "DAMAGED"] {
-        print!("  {state:<15}");
+    for state in states {
+        print!("  {state:<w$}");
         for v in verdicts {
             let c = tally.iter().filter(|(s, tv)| *s == state && *tv == v).count();
             print!("{c:>11}");
@@ -1429,6 +1455,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--swap-test" => cfg.swap_test = true,
             "--relaunch-check" => cfg.relaunch_check = true,
+            "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,
