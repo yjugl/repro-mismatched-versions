@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::manifest::{Manifest, TreeReport};
-use crate::profile::{ExpectedStamps, ProfileReport};
+use crate::profile::{ExpectedStamps, ProfileReport, Stamp};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum TreeState {
@@ -692,6 +692,185 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     Ok(result)
 }
 
+// --- relaunch on an existing profile (downgrade lockout detector) --------
+
+/// Outcome of relaunching a tree on a profile left behind by an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaunchVerdict {
+    /// Exit 0, stamp unchanged, and (if stdout was captured) the headless
+    /// "last used with a newer version" message: the downgrade lockout.
+    Lockout,
+    /// Still running at the timeout (killed): a normal startup.
+    Started,
+    /// Non-zero exit, or `crashreporter.exe` seen.
+    Crashed,
+    /// Any other exit (exit 0 with the stamp rewritten, or stdout without the message).
+    Exited,
+}
+
+impl RelaunchVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            RelaunchVerdict::Lockout => "LOCKOUT",
+            RelaunchVerdict::Started => "STARTED",
+            RelaunchVerdict::Crashed => "CRASHED",
+            RelaunchVerdict::Exited => "EXITED",
+        }
+    }
+}
+
+pub struct Relaunch {
+    pub verdict: RelaunchVerdict,
+    /// Exit code, `None` if killed at the timeout.
+    pub exit: Option<i32>,
+    pub elapsed_ms: u64,
+    /// Captured stdout followed by stderr (lossy UTF-8).
+    pub stdout: String,
+    /// Title and text of the first startup dialog seen (then closed), if any.
+    pub dialog: Option<String>,
+    pub stamp_before: Option<Stamp>,
+    pub stamp_after: Option<Stamp>,
+    pub crashreporter: bool,
+}
+
+impl Relaunch {
+    pub fn render(&self) -> String {
+        let s = |st: &Option<Stamp>| st.as_ref().map(|s| s.to_string()).unwrap_or_else(|| "(none)".into());
+        let exit = self.exit.map(|c| c.to_string()).unwrap_or_else(|| "killed at timeout".into());
+        let out = self.stdout.trim();
+        let out = if out.is_empty() { "(nothing captured)".to_string() } else { out.replace('\n', "\n      ") };
+        format!(
+            "relaunch: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n  output: {out}\n",
+            self.verdict.label(),
+            self.elapsed_ms,
+            if self.crashreporter { ", crashreporter.exe seen" } else { "" },
+            s(&self.stamp_before),
+            s(&self.stamp_after),
+            self.dialog.as_deref().unwrap_or("(none)"),
+        )
+    }
+}
+
+const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+const LOCKOUT_MESSAGE: &str = "last used with a newer version";
+/// Launch with `DETACHED_PROCESS` so a Firefox that attaches to the parent
+/// console cannot bypass the piped handles. Flip if B4 shows empty stdout.
+const RELAUNCH_DETACHED: bool = false;
+
+/// Relaunch `install_dir\firefox.exe` headless on `profile_dir` (left as is:
+/// no `user.js` rewrite) and classify how it ends. Stdout/stderr are piped and
+/// drained on reader threads. Always cleans up Firefox processes and startup
+/// registrations under `install_dir` afterwards.
+pub fn relaunch_on_profile(
+    install_dir: &Path,
+    profile_dir: &Path,
+    extra_args: &[&str],
+    timeout: Option<Duration>,
+) -> Result<Relaunch, String> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::mpsc;
+
+    let timeout = timeout.unwrap_or(RELAUNCH_TIMEOUT);
+    let firefox = install_dir.join("firefox.exe");
+    let stamp_before = Stamp::read(profile_dir);
+
+    let mut cmd = Command::new(&firefox);
+    cmd.current_dir(install_dir)
+        .args(["--headless", "--new-instance", "--profile", &profile_dir.to_string_lossy()])
+        .args(extra_args)
+        .env("MOZ_NO_REMOTE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if RELAUNCH_DETACHED {
+        cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
+    }
+
+    let start = Instant::now();
+    let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;
+
+    fn drain<R: std::io::Read + Send + 'static>(mut r: R) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let out_rx = proc.stdout.take().map(drain);
+    let err_rx = proc.stderr.take().map(drain);
+
+    // Windows release builds report the headless downgrade (and other startup
+    // errors) through a MessageBoxW, which blocks until dismissed: capture its
+    // text and close it, then keep waiting for the exit.
+    let mut dialog: Option<String> = None;
+    let exit = loop {
+        match proc.try_wait() {
+            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if start.elapsed() >= timeout {
+            break None;
+        }
+        if let Some((hwnd, t)) = find_dialog(proc.id()) {
+            if dialog.is_none() {
+                dialog = Some(t);
+            }
+            close_dialog(hwnd);
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    if exit.is_none() {
+        kill_tree(proc.id());
+        let _ = proc.wait();
+    }
+    let crashreporter = kill_firefox_in(install_dir);
+    cleanup_firefox_registrations(install_dir);
+
+    // A leftover grandchild could keep a pipe open; don't hang on it.
+    let collect = |rx: Option<mpsc::Receiver<Vec<u8>>>| -> String {
+        rx.and_then(|rx| rx.recv_timeout(Duration::from_secs(3)).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let mut stdout = collect(out_rx);
+    let stderr = collect(err_rx);
+    if !stderr.trim().is_empty() {
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            stdout.push('\n');
+        }
+        stdout.push_str(&stderr);
+    }
+
+    let stamp_after = Stamp::read(profile_dir);
+    let dialog_lockout = dialog.as_deref().is_some_and(|d| d.contains(LOCKOUT_MESSAGE));
+    let verdict = match exit {
+        _ if dialog_lockout && stamp_after == stamp_before && !crashreporter => RelaunchVerdict::Lockout,
+        None => RelaunchVerdict::Started,
+        Some(code) if code != 0 || crashreporter => RelaunchVerdict::Crashed,
+        Some(_) => {
+            let msg_ok = stdout.trim().is_empty() || stdout.contains(LOCKOUT_MESSAGE) || dialog_lockout;
+            if stamp_before.is_some() && stamp_after == stamp_before && msg_ok {
+                RelaunchVerdict::Lockout
+            } else {
+                RelaunchVerdict::Exited
+            }
+        }
+    };
+    let verdict = if crashreporter && verdict == RelaunchVerdict::Started { RelaunchVerdict::Crashed } else { verdict };
+
+    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter })
+}
+
+/// Copy a profile, skipping `parent.lock`, so a control run (e.g.
+/// `--allow-downgrade`) can't disturb the preserved profile's stamp.
+pub fn copy_profile(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_tree_filtered(src, dst, &|name| !name.eq_ignore_ascii_case("parent.lock"))
+}
+
 // --- helpers --------------------------------------------------------------
 
 /// Which profile the updater's callback `firefox.exe` is pointed at.
@@ -774,21 +953,20 @@ fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Optio
     }
 }
 
-fn kill_tree(pid: u32) {
+/// `pid` followed by all its descendants (one Toolhelp snapshot).
+fn process_tree(pid: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
+    let mut entries = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return;
+            return vec![pid];
         }
-
-        let mut entries = Vec::new();
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut entry) != 0 {
@@ -800,26 +978,93 @@ fn kill_tree(pid: u32) {
             }
         }
         CloseHandle(snap);
+    }
 
-        let mut to_kill = vec![pid];
-        let mut i = 0;
-        while i < to_kill.len() {
-            let parent = to_kill[i];
-            for &(child, ppid) in &entries {
-                if ppid == parent && !to_kill.contains(&child) {
-                    to_kill.push(child);
-                }
+    let mut tree = vec![pid];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for &(child, ppid) in &entries {
+            if ppid == parent && !tree.contains(&child) {
+                tree.push(child);
             }
-            i += 1;
         }
+        i += 1;
+    }
+    tree
+}
 
-        for &p in &to_kill {
+fn kill_tree(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    for p in process_tree(pid) {
+        unsafe {
             let handle = OpenProcess(PROCESS_TERMINATE, 0, p);
             if !handle.is_null() {
                 let _ = TerminateProcess(handle, 1);
                 CloseHandle(handle);
             }
         }
+    }
+}
+
+/// A visible Win32 dialog (`#32770`, e.g. a `MessageBoxW`) owned by `pid` or
+/// one of its descendants: `(hwnd, "title: text of its child controls")`.
+fn find_dialog(pid: u32) -> Option<(usize, String)> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+
+    struct Search {
+        pids: Vec<u32>,
+        found: Option<(usize, String)>,
+    }
+    fn text(h: HWND, class: bool) -> String {
+        let mut buf = [0u16; 1024];
+        let n = unsafe {
+            if class {
+                GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32)
+            } else {
+                GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32)
+            }
+        };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+    unsafe extern "system" fn child(h: HWND, l: LPARAM) -> BOOL {
+        let out = &mut *(l as *mut Vec<String>);
+        let t = text(h, false);
+        if !t.trim().is_empty() && text(h, true) == "Static" {
+            out.push(t.trim().to_string());
+        }
+        1
+    }
+    unsafe extern "system" fn top(h: HWND, l: LPARAM) -> BOOL {
+        let s = &mut *(l as *mut Search);
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(h, &mut owner);
+        if s.pids.contains(&owner) && IsWindowVisible(h) != 0 && text(h, true) == "#32770" {
+            let mut parts: Vec<String> = Vec::new();
+            EnumChildWindows(h, Some(child), &mut parts as *mut Vec<String> as LPARAM);
+            s.found = Some((h as usize, format!("{}: {}", text(h, false), parts.join(" "))));
+            return 0;
+        }
+        1
+    }
+
+    let mut s = Search { pids: process_tree(pid), found: None };
+    unsafe {
+        EnumWindows(Some(top), &mut s as *mut Search as LPARAM);
+    }
+    s.found
+}
+
+fn close_dialog(hwnd: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_CLOSE, 0, 0);
     }
 }
 
@@ -953,14 +1198,22 @@ pub fn cleanup_firefox_registrations(dir: &Path) {
 }
 
 pub(crate) fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_tree_filtered(src, dst, &|_| true)
+}
+
+/// `copy_tree`, copying only entries whose file name passes `keep`.
+fn copy_tree_filtered(src: &Path, dst: &Path, keep: &dyn Fn(&str) -> bool) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("read entry: {e}"))?;
+        if !keep(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let ty = entry.file_type().map_err(|e| format!("file_type: {e}"))?;
         if ty.is_dir() {
-            copy_tree(&from, &to)?;
+            copy_tree_filtered(&from, &to, keep)?;
         } else {
             fs::copy(&from, &to)
                 .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;

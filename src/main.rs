@@ -23,6 +23,7 @@ struct Config {
     prepare_only: bool,
     classify: Option<PathBuf>,
     profile_status: Option<PathBuf>,
+    relaunch: Option<PathBuf>,
     callback: bool,
     callback_profile: updater::CallbackProfile,
     lock_test: bool,
@@ -56,6 +57,7 @@ impl Default for Config {
             prepare_only: false,
             classify: None,
             profile_status: None,
+            relaunch: None,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             lock_test: false,
@@ -424,6 +426,22 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         let report = from_manifest.classify(&to_manifest, &dir.join("install"), false, classify_ignore)?;
         let pr = profile::ProfileReport::build(&dir.join("ffprofile"), &report, &expected);
         print!("{}", pr.render());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // --- Diagnostic: relaunch <run>/install on a copy of <run>/ffprofile ---
+    // The copy (work/relaunch-probe/) keeps the run dir's stamp untouched.
+    if let Some(dir) = &cfg.relaunch {
+        println!("
+== Relaunch of {} on a copy of its ffprofile ==", dir.display());
+        let probe = work.join("relaunch-probe");
+        if probe.exists() {
+            std::fs::remove_dir_all(&probe).map_err(|e| format!("clean {}: {e}", probe.display()))?;
+        }
+        updater::copy_profile(&dir.join("ffprofile"), &probe)?;
+        let r = updater::relaunch_on_profile(&dir.join("install"), &probe, &[], None)?;
+        print!("{}", r.render());
+        let _ = std::fs::remove_dir_all(&probe);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1161,6 +1179,8 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--profile-status" => {
                 cfg.profile_status = Some(PathBuf::from(next_val(&mut args, "--profile-status")?))
             }
+            // Hidden diagnostic: relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
+            "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,
             "--complete-update" => cfg.complete_update = true,
