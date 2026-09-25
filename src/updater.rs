@@ -43,6 +43,8 @@ pub struct Outcome {
     pub relaunch: Option<Relaunch>,
     /// `--relaunch-check`: `--allow-downgrade` on a profile copy, after a LOCKOUT.
     pub relaunch_control: Option<Relaunch>,
+    /// `--hold <FILE>`: the install file held open while the updater ran.
+    pub hold: Option<String>,
 }
 
 /// First appearance of the stray's `compatibility.ini`, polled while the
@@ -121,6 +123,8 @@ pub fn launch_during_update(
     custom_updater: Option<&Path>,
     force_fail: bool,
     launch_during: Option<&str>,
+    hold: Option<&str>,
+    no_stray: bool,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
@@ -183,6 +187,12 @@ pub fn launch_during_update(
         }
     }
 
+    // --- --hold: open after staging, before the updater starts -------------
+    let held = match hold {
+        Some(rel) => Some(HeldFile::open(&install_dir, rel)?),
+        None => None,
+    };
+
     // --- Start the updater ------------------------------------------------
     let mut updater_args: Vec<String> = vec![
         "3".to_string(),
@@ -214,6 +224,33 @@ pub fn launch_during_update(
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
+
+    // --no-stray: no Firefox is launched by the harness (the updater callback,
+    // if any, still runs). Only the updater and the optional --hold act.
+    if no_stray {
+        let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
+        let mut watch = StampWatch::new(&profile_dir, &update_log);
+        let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
+            .unwrap_or_else(|| {
+                let _ = updater_proc.kill();
+                -1
+            });
+        drop(held);
+        watch.hold(Duration::from_millis(1500));
+        let crashreporter_found = kill_firefox_in(&install_dir);
+        cleanup_firefox_registrations(&install_dir);
+        thread::sleep(Duration::from_millis(800));
+        if simulate_removefile {
+            removefile_rollback(&install_dir);
+        }
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            "<no stray launched (--no-stray)>".to_string(), crashreporter_found,
+            custom_updater.is_some(), force_fail, expected, watch.seen,
+        )?;
+        o.hold = hold.map(str::to_string);
+        return Ok(o);
+    }
 
     // Adaptive mode: wait for EXECUTE, start disk I/O contention to slow
     // the updater (extending the window where Firefox has dependentlibs.list
@@ -276,6 +313,7 @@ pub fn launch_during_update(
                 -1
             });
 
+        drop(held);
         thrash_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for h in thrash_handles {
             let _ = h.join();
@@ -294,7 +332,7 @@ pub fn launch_during_update(
             removefile_rollback(&install_dir);
         }
 
-        return finish_classify(
+        let mut o = finish_classify(
             from_manifest,
             to_manifest,
             &install_dir,
@@ -307,7 +345,9 @@ pub fn launch_during_update(
             force_fail,
             expected,
             watch.seen,
-        );
+        )?;
+        o.hold = hold.map(str::to_string);
+        return Ok(o);
     }
 
     loop {
@@ -333,6 +373,7 @@ pub fn launch_during_update(
             let _ = updater_proc.kill();
             -1
         });
+    drop(held);
 
     watch.hold(Duration::from_millis(1500));
     if let Ok(mut ff) = firefox_proc {
@@ -347,7 +388,7 @@ pub fn launch_during_update(
         removefile_rollback(&install_dir);
     }
 
-    finish_classify(
+    let mut o = finish_classify(
         from_manifest,
         to_manifest,
         &install_dir,
@@ -360,7 +401,9 @@ pub fn launch_during_update(
         force_fail,
         expected,
         watch.seen,
-    )
+    )?;
+    o.hold = hold.map(str::to_string);
+    Ok(o)
 }
 
 fn finish_classify(
@@ -423,6 +466,7 @@ fn finish_classify(
         stamp_elapsed_ms,
         relaunch: None,
         relaunch_control: None,
+        hold: None,
     })
 }
 
@@ -477,12 +521,7 @@ pub fn lock_during_update(
     force_fail: bool,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
-    };
+    use windows_sys::Win32::Foundation::HANDLE;
 
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -517,28 +556,6 @@ pub fn lock_during_update(
     if !updater.exists() {
         return Err(format!("updater.exe not found: {}", updater.display()));
     }
-
-    // FILE_SHARE_READ | FILE_SHARE_WRITE only (no FILE_SHARE_DELETE) —
-    // matches fopen("r") on Windows, blocks rename and delete.
-    let open_no_share_delete = |path: &Path| -> Result<HANDLE, String> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let h = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut() as _,
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            Err(format!("CreateFileW failed for {}", path.display()))
-        } else {
-            Ok(h)
-        }
-    };
 
     let deplibs_path = install_dir.join("dependentlibs.list");
     let deplibs_handle = open_no_share_delete(&deplibs_path)?;
@@ -647,6 +664,63 @@ pub fn lock_during_update(
     }
 
     finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some(), force_fail, expected, None)
+}
+
+/// Open `path` with `FILE_SHARE_READ | FILE_SHARE_WRITE` only (no
+/// `FILE_SHARE_DELETE`), which matches `fopen("r")` on Windows: the file can
+/// still be read, but rename and delete fail (err 13 in the updater), exactly
+/// like the stray Firefox holding `dependentlibs.list` in `work-bkp/`.
+fn open_no_share_delete(path: &Path) -> Result<windows_sys::Win32::Foundation::HANDLE, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut() as _,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        Err(format!(
+            "CreateFileW failed for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(h)
+    }
+}
+
+/// `--hold <FILE>`: an install file held open with [`open_no_share_delete`]
+/// for the updater's lifetime, so its backup rename fails and the stock
+/// signed updater rolls back. Closed on drop.
+pub struct HeldFile {
+    rel: String,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl HeldFile {
+    pub fn open(install_dir: &Path, rel: &str) -> Result<Self, String> {
+        let handle = open_no_share_delete(&install_dir.join(rel.replace('/', "\\")))
+            .map_err(|e| format!("--hold {rel}: {e}"))?;
+        println!("    hold: {rel} opened without FILE_SHARE_DELETE (blocks its rename)");
+        Ok(HeldFile { rel: rel.to_string(), handle })
+    }
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+        println!("    hold: {} released", self.rel);
+    }
 }
 
 fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {

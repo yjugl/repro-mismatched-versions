@@ -40,6 +40,8 @@ struct Config {
     force_fail_before: Option<String>,
     force_fail_after: Option<String>,
     launch_during: Option<String>,
+    hold: Option<String>,
+    no_stray: bool,
     nightly: bool,
     version: Option<String>,
 }
@@ -76,6 +78,8 @@ impl Default for Config {
             force_fail_before: None,
             force_fail_after: None,
             launch_during: None,
+            hold: None,
+            no_stray: false,
             nightly: false,
             version: None,
         }
@@ -165,6 +169,12 @@ OPTIONS:
                           The trigger is FILE.moz-backup appearing AND FILE
                           itself existing (so for complete-update REMOVE/ADD
                           pairs, it waits for the ADD, not just the REMOVE).
+    --hold <FILE>         Hold install-relative FILE (e.g. dependentlibs.list,
+                          browser/omni.ja) open without FILE_SHARE_DELETE from
+                          before the updater starts until it exits, so the
+                          stock signed updater fails renaming it (failed: 7)
+                          and rolls back. No MAR rewrite. FILE must be a target
+                          in updatev3.manifest. Not with --lock-test.
     --cleanup             Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -205,6 +215,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     if cfg.force_fail_before.is_some() && cfg.force_fail_after.is_some() {
         return Err("--force-fail-before and --force-fail-after are mutually exclusive".to_string());
+    }
+    if cfg.hold.is_some() && cfg.lock_test {
+        return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
     }
 
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -748,6 +761,20 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     println!("\n== updatev3.manifest ==");
     println!("{manifest}");
 
+    // --- --hold: FILE must be a target of the (possibly rewritten) manifest ---
+    if let Some(ref file) = cfg.hold {
+        let idx = |f: &str| manifest_index(&manifest, f);
+        let hold_idx = idx(file).ok_or_else(|| {
+            format!("--hold {file}: not a target in updatev3.manifest (see the listing above)")
+        })?;
+        let show = |i: Option<usize>| i.map_or("absent".to_string(), |i| format!("#{i}"));
+        println!(
+            "--hold {file}: manifest instruction #{hold_idx} (xul.dll {}, firefox.exe {}; 1-based, excl. `type`)",
+            show(idx("xul.dll")),
+            show(idx("firefox.exe"))
+        );
+    }
+
     let mar_file = if has_reorder || has_force_fail {
         let mut suffix = String::new();
         if has_reorder { suffix.push_str("-reordered"); }
@@ -850,6 +877,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.custom_updater.as_deref(),
                 has_force_fail,
                 cfg.launch_during.as_deref(),
+                cfg.hold.as_deref(),
+                cfg.no_stray,
                 &expected,
             )?;
             let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
@@ -1092,6 +1121,9 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         o.report.updated.len(),
         o.phase_at_launch,
     );
+    if let Some(f) = &o.hold {
+        let _ = writeln!(s, "    hold: {f} (held without FILE_SHARE_DELETE from before updater start to updater exit)");
+    }
     let _ = writeln!(s, "    {}", profile_line(o));
     if let Some(r) = &o.relaunch {
         let _ = write!(s, "    {}", indent(&r.render(), "    "));
@@ -1246,6 +1278,17 @@ fn manifest_target_file(line: &str) -> Option<&str> {
         "add" | "remove" | "rmdir" | "rmrfdir" => nth_quoted(rest, 0),
         _ => None,
     }
+}
+
+/// 1-based index of the first instruction targeting `file` (`/` or `\`),
+/// not counting the `type` line (the A3 convention).
+fn manifest_index(manifest: &str, file: &str) -> Option<usize> {
+    let want = file.replace('\\', "/");
+    manifest
+        .lines()
+        .filter_map(manifest_target_file)
+        .position(|t| t.replace('\\', "/") == want)
+        .map(|i| i + 1)
 }
 
 fn reorder_manifest(manifest: &str, apply_first: &[String], apply_last: &[String]) -> String {
@@ -1420,6 +1463,9 @@ fn parse_args() -> Result<Option<Config>, String> {
                     next_val(&mut args, "--launch-during")?.replace('\\', "/"),
                 );
             }
+            "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
+            // Hidden: do not launch the stray firefox.exe (updater + --hold only).
+            "--no-stray" => cfg.no_stray = true,
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             other => return Err(format!("unknown argument: {other}")),
