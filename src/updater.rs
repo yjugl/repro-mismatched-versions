@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::manifest::{Manifest, TreeReport};
+use crate::profile::{ExpectedStamps, ProfileReport};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum TreeState {
@@ -32,6 +33,75 @@ pub struct Outcome {
     pub tobedeleted: bool,
     pub phase_at_launch: String,
     pub crashreporter_found: bool,
+    /// Downgrade verdict for `run_dir/ffprofile` against the resulting tree.
+    pub profile: ProfileReport,
+    /// Last update.log line when `ffprofile/compatibility.ini` first appeared.
+    pub phase_at_stamp: Option<String>,
+    /// Milliseconds from the stray's launch to that first appearance.
+    pub stamp_elapsed_ms: Option<u64>,
+}
+
+/// First appearance of the stray's `compatibility.ini`, polled while the
+/// updater runs and through the post-exit hold.
+struct StampWatch<'a> {
+    stamp_file: std::path::PathBuf,
+    update_log: &'a Path,
+    stray_start: Instant,
+    seen: Option<(u64, String)>,
+}
+
+impl<'a> StampWatch<'a> {
+    fn new(profile_dir: &Path, update_log: &'a Path) -> Self {
+        StampWatch {
+            stamp_file: profile_dir.join("compatibility.ini"),
+            update_log,
+            stray_start: Instant::now(),
+            seen: None,
+        }
+    }
+
+    fn poll(&mut self, updater_exited: bool) {
+        if self.seen.is_some() || !self.stamp_file.exists() {
+            return;
+        }
+        let ms = self.stray_start.elapsed().as_millis() as u64;
+        let mut line = last_nonempty_line(self.update_log).unwrap_or_else(|| "<no log yet>".to_string());
+        if updater_exited {
+            line.push_str(" [after updater exit]");
+        }
+        self.seen = Some((ms, line));
+    }
+
+    /// `wait_with_timeout`, polling the stamp every ~20 ms.
+    fn wait_updater(&mut self, proc: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+        let start = Instant::now();
+        loop {
+            match proc.try_wait() {
+                Ok(Some(status)) => {
+                    self.poll(false);
+                    return Some(status.code().unwrap_or(-1));
+                }
+                Ok(None) => {
+                    self.poll(false);
+                    if start.elapsed() >= timeout {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Sleep `d` (the post-exit hold), still polling the stamp.
+    fn hold(&mut self, d: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < d {
+            self.poll(true);
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.poll(true);
+    }
 }
 
 pub fn launch_during_update(
@@ -47,6 +117,7 @@ pub fn launch_during_update(
     custom_updater: Option<&Path>,
     force_fail: bool,
     launch_during: Option<&str>,
+    expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -102,7 +173,7 @@ pub fn launch_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
-                    custom_updater.is_some(), force_fail,
+                    custom_updater.is_some(), force_fail, expected, None,
                 );
             }
         }
@@ -192,9 +263,10 @@ pub fn launch_during_update(
             .unwrap_or_else(|| "<no log yet>".to_string());
 
         let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+        let mut watch = StampWatch::new(&profile_dir, &update_log);
 
         let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
-        let exit = wait_with_timeout(&mut updater_proc, updater_timeout)
+        let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
             .unwrap_or_else(|| {
                 let _ = updater_proc.kill();
                 -1
@@ -205,7 +277,7 @@ pub fn launch_during_update(
             let _ = h.join();
         }
 
-        thread::sleep(Duration::from_millis(1500));
+        watch.hold(Duration::from_millis(1500));
         if let Ok(mut ff) = firefox_proc {
             kill_tree(ff.id());
             let _ = ff.wait();
@@ -229,6 +301,8 @@ pub fn launch_during_update(
             crashreporter_found,
             custom_updater.is_some(),
             force_fail,
+            expected,
+            watch.seen,
         );
     }
 
@@ -247,15 +321,16 @@ pub fn launch_during_update(
         .unwrap_or_else(|| "<no log yet>".to_string());
 
     let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+    let mut watch = StampWatch::new(&profile_dir, &update_log);
 
     let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(60) };
-    let exit = wait_with_timeout(&mut updater_proc, updater_timeout)
+    let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
         .unwrap_or_else(|| {
             let _ = updater_proc.kill();
             -1
         });
 
-    thread::sleep(Duration::from_millis(1500));
+    watch.hold(Duration::from_millis(1500));
     if let Ok(mut ff) = firefox_proc {
         kill_tree(ff.id());
         let _ = ff.wait();
@@ -279,6 +354,8 @@ pub fn launch_during_update(
         crashreporter_found,
         custom_updater.is_some(),
         force_fail,
+        expected,
+        watch.seen,
     )
 }
 
@@ -293,6 +370,8 @@ fn finish_classify(
     crashreporter_found: bool,
     custom_updater: bool,
     force_fail: bool,
+    expected: &ExpectedStamps,
+    stamp_seen: Option<(u64, String)>,
 ) -> Result<Outcome, String> {
     let mut ignore_vec: Vec<&str> = Vec::new();
     if custom_updater { ignore_vec.push("updater-custom.exe"); }
@@ -320,6 +399,12 @@ fn finish_classify(
         TreeState::UpdatedDirty
     };
 
+    let profile = ProfileReport::build(&run_dir.join("ffprofile"), &report, expected);
+    let (stamp_elapsed_ms, phase_at_stamp) = match stamp_seen {
+        Some((ms, line)) => (Some(ms), Some(line)),
+        None => (None, None),
+    };
+
     Ok(Outcome {
         tree_state,
         status,
@@ -329,6 +414,9 @@ fn finish_classify(
         tobedeleted,
         phase_at_launch,
         crashreporter_found,
+        profile,
+        phase_at_stamp,
+        stamp_elapsed_ms,
     })
 }
 
@@ -381,6 +469,7 @@ pub fn lock_during_update(
     windbgx: bool,
     custom_updater: Option<&Path>,
     force_fail: bool,
+    expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -463,7 +552,7 @@ pub fn lock_during_update(
                 return finish_classify(
                     from_manifest, to_manifest, &install_dir, &patch_dir, run_dir,
                     1, "simulated REMOVEFILE failure".to_string(), false,
-                    custom_updater.is_some(), force_fail,
+                    custom_updater.is_some(), force_fail, expected, None,
                 );
             }
         }
@@ -551,7 +640,7 @@ pub fn lock_during_update(
         removefile_rollback(&install_dir);
     }
 
-    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some(), force_fail)
+    finish_classify(from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit, phase_at_launch, false, custom_updater.is_some(), force_fail, expected, None)
 }
 
 fn close_handles(deplibs: windows_sys::Win32::Foundation::HANDLE, dlls: &[(String, windows_sys::Win32::Foundation::HANDLE)]) {

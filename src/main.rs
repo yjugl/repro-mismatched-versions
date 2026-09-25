@@ -413,10 +413,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         });
     }
 
+    // FROM/TO stamps each reference firefox.exe writes into a profile.
+    let expected = profile::ExpectedStamps::from_trees(&install_base_path, &to_base)?;
+
     // --- Diagnostic: profile verdict of an existing run dir and stop ------
     // Read-only: prints the report, writes nothing into the run dir.
     if let Some(dir) = &cfg.profile_status {
-        let expected = profile::ExpectedStamps::from_trees(&install_base_path, &to_base)?;
         println!("
 == Profile status of {} ==", dir.display());
         let report = from_manifest.classify(&to_manifest, &dir.join("install"), false, classify_ignore)?;
@@ -742,6 +744,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             cfg.windbgx,
             cfg.custom_updater.as_deref(),
             has_force_fail,
+            &expected,
         )?;
         let buf = report("lock-test", &outcome);
         let state_suffix = match outcome.tree_state {
@@ -785,6 +788,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     );
 
     let mut damaged_dirs: Vec<PathBuf> = Vec::new();
+    let mut tally: Vec<(&'static str, profile::ProfileVerdict)> = Vec::new();
     let mut n = 0u32;
     for &delay in &cfg.delays_ms {
         for iter in 1..=cfg.iterations {
@@ -807,6 +811,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.custom_updater.as_deref(),
                 has_force_fail,
                 cfg.launch_during.as_deref(),
+                &expected,
             )?;
             let mut buf = report(&run_name, &outcome);
 
@@ -816,10 +821,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 TreeState::Updated => "UPDATED",
                 TreeState::UpdatedDirty => "UPDATED-DIRTY",
             };
-            let snapshot = work.join(format!("{run_name}-{state_suffix}"));
+            tally.push((state_suffix, outcome.profile.verdict));
+            let ahead = if outcome.profile.verdict == profile::ProfileVerdict::Ahead { "-AHEAD" } else { "" };
+            let snapshot = work.join(format!("{run_name}-{state_suffix}{ahead}"));
             let _ = std::fs::remove_dir_all(&snapshot);
             if let Err(e) = std::fs::rename(&run_dir, &snapshot) {
                 buf.push_str(&format!("  warning: could not rename to snapshot: {e}\n"));
+            }
+            let status_file = if snapshot.exists() { snapshot.join("profile-status.txt") } else { run_dir.join("profile-status.txt") };
+            if let Err(e) = std::fs::write(&status_file, profile_status_text(&outcome)) {
+                buf.push_str(&format!("  warning: could not write {}: {e}\n", status_file.display()));
             }
 
             if outcome.tree_state == TreeState::Damaged {
@@ -839,6 +850,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             print!("{buf}");
         }
     }
+
+    print_tally(&tally);
 
     let damaged: Option<&PathBuf> = damaged_dirs.first();
 
@@ -911,6 +924,7 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         o.report.updated.len(),
         o.phase_at_launch,
     );
+    let _ = writeln!(s, "    {}", profile_line(o));
     if o.tree_state == TreeState::Damaged {
         for f in &o.report.stale {
             let _ = writeln!(s, "    STALE(from) : {f}");
@@ -929,6 +943,58 @@ fn report(run_name: &str, o: &updater::Outcome) -> String {
         let _ = writeln!(s, "    tobedeleted\\ present (in-use backups queued for reboot removal)");
     }
     s
+}
+
+/// `profile: stamp=<version> (<source>) exe=.. xul=.. -> <VERDICT>; stamped at +<ms> during: <log line>`.
+fn profile_line(o: &updater::Outcome) -> String {
+    let p = &o.profile;
+    let stamp = p.stamp.as_ref().map_or("(none)", |s| s.version.as_str());
+    let when = match (o.stamp_elapsed_ms, &o.phase_at_stamp) {
+        (Some(ms), Some(line)) => format!("; stamped at +{ms}ms during: {line}"),
+        _ if p.stamp.is_some() => "; stamped at: (not observed)".to_string(),
+        _ => String::new(),
+    };
+    format!(
+        "profile: stamp={stamp} ({:?}) exe={:?} xul={:?} -> {}{when}",
+        p.source,
+        p.exe,
+        p.xul,
+        p.verdict.label()
+    )
+}
+
+/// Contents of `<snapshot>/profile-status.txt`.
+fn profile_status_text(o: &updater::Outcome) -> String {
+    let mut s = o.profile.render();
+    match (o.stamp_elapsed_ms, &o.phase_at_stamp) {
+        (Some(ms), Some(line)) => s.push_str(&format!("  stamp first seen: +{ms}ms after stray launch\n  update.log at stamp: {line}\n")),
+        _ => s.push_str("  stamp first seen: (not observed during the attempt)\n"),
+    }
+    s.push_str(&format!("  update.log at stray launch: {}\n", o.phase_at_launch));
+    s
+}
+
+/// Counts per (tree state x profile verdict).
+fn print_tally(tally: &[(&'static str, profile::ProfileVerdict)]) {
+    use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
+    if tally.is_empty() {
+        return;
+    }
+    let verdicts = [Ahead, NotAhead, NoStamp];
+    println!("\n== Tally: tree state x profile verdict ({} attempts) ==", tally.len());
+    print!("  {:<15}", "");
+    for v in verdicts {
+        print!("{:>11}", v.label());
+    }
+    println!();
+    for state in ["UPDATED", "UPDATED-DIRTY", "ROLLBACK", "DAMAGED"] {
+        print!("  {state:<15}");
+        for v in verdicts {
+            let c = tally.iter().filter(|(s, tv)| *s == state && *tv == v).count();
+            print!("{c:>11}");
+        }
+        println!();
+    }
 }
 
 fn nth_quoted(s: &str, n: usize) -> Option<&str> {
