@@ -42,6 +42,7 @@ struct Config {
     force_fail_after: Option<String>,
     launch_during: Option<String>,
     hold: Option<String>,
+    hold_draft: bool,
     no_stray: bool,
     pause_at: Option<updater::PauseAt>,
     stray_exit: Option<updater::StrayExit>,
@@ -83,6 +84,7 @@ impl Default for Config {
             force_fail_after: None,
             launch_during: None,
             hold: None,
+            hold_draft: false,
             no_stray: false,
             pause_at: None,
             stray_exit: None,
@@ -186,19 +188,31 @@ OPTIONS:
                           stock signed updater fails renaming it (failed: 7)
                           and rolls back. No MAR rewrite. FILE must be a target
                           in updatev3.manifest. Not with --lock-test.
-    --pause-at <new-binaries|FILE>  Deterministic stray launch: suspend
-                          updater.exe when the trigger is reached, launch the
-                          stray firefox.exe while it is frozen, wait (up to
-                          20 s) for its profile stamp, then resume it.
+    --pause-at <new-binaries|FILE|commit:FILE>  Deterministic stray launch:
+                          suspend updater.exe when the trigger is reached,
+                          launch the stray firefox.exe while it is frozen, wait
+                          (up to 20 s) for its profile stamp, then resume it.
                           new-binaries = firefox.exe and xul.dll both have the
                           --to size (confirmed by hash while suspended); FILE =
-                          the --launch-during trigger. Implies --delays 0;
-                          attempts are named pause-iter<N>. With new-binaries,
-                          a --hold FILE must come after both binaries in
-                          updatev3.manifest. Not with --windbgx, --lock-test
-                          or --no-stray.
+                          the --launch-during trigger; commit:FILE (post-fix
+                          156+ updaters only) = the updater is blocked inside
+                          FILE's EXECUTE commit (FILE.moz-draft -> FILE
+                          rename) by an oplock on the draft, armed once DRAFT
+                          wrote it. Implies --delays 0; attempts are named
+                          pause-iter<N>. With new-binaries, a --hold FILE must
+                          come after both binaries in updatev3.manifest. Not
+                          with --windbgx, --lock-test or --no-stray.
     --stray-exit <kill|keep>  With --pause-at: kill the stray before resuming
                           the updater, or leave it running  [default: keep]
+    --hold-draft          With --pause-at commit:FILE: on resume, keep the
+                          draft's handle (no FILE_SHARE_DELETE) open until the
+                          updater exits, so FILE's commit rename fails
+                          (failed: 7) and the updater rolls back after the
+                          stray stamped. FILE must come after both binaries.
+                          Partials from 155 on end with firefox.exe, so for a
+                          failure after it use --complete-update, e.g.
+                          --complete-update --pause-at commit:browser/omni.ja
+                          --hold-draft (156.0b5 -> 157.0b1).
     --cleanup             Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -261,6 +275,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     } else if cfg.stray_exit.is_some() {
         return Err("--stray-exit requires --pause-at".to_string());
+    }
+    if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
+        return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
@@ -865,11 +882,36 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 })?;
                 println!("--pause-at {f}: manifest instruction #{i} (1-based, excl. `type`)");
             }
+            // C4: pause inside FILE's EXECUTE commit. With --hold-draft the commit
+            // then fails, so FILE must come after both binaries, or the update rolls
+            // back before the stray can stamp the --to version.
+            updater::PauseAt::Commit(f) => {
+                let i = idx(f).ok_or_else(|| {
+                    format!("--pause-at commit:{f}: not a target in updatev3.manifest (see the listing above)")
+                })?;
+                if cfg.hold_draft {
+                    for b in updater::NEW_BINARIES {
+                        if let Some(bi) = idx(b) {
+                            if i <= bi {
+                                return Err(format!(
+                                    "--pause-at commit:{f} (#{i}) with --hold-draft must come after {b} (#{bi}) in updatev3.manifest"
+                                ));
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "--pause-at commit:{f}: manifest instruction #{i} (xul.dll {:?}, firefox.exe {:?}; 1-based, excl. `type`){}",
+                    idx("xul.dll"), idx("firefox.exe"),
+                    if cfg.hold_draft { "; --hold-draft: the commit will fail" } else { "" }
+                );
+            }
         }
     }
     let pause_spec = cfg.pause_at.clone().map(|at| updater::PauseSpec {
         at,
         stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
+        hold_draft: cfg.hold_draft,
     });
     // --pause-at implies --delays 0.
     let delays: Vec<u64> = if pause_spec.is_some() { vec![0] } else { cfg.delays_ms.clone() };
@@ -1596,12 +1638,15 @@ fn parse_args() -> Result<Option<Config>, String> {
                 );
             }
             "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
+            "--hold-draft" => cfg.hold_draft = true,
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
             "--pause-at" => {
                 let v = next_val(&mut args, "--pause-at")?.replace('\\', "/");
                 cfg.pause_at = Some(if v == "new-binaries" {
                     updater::PauseAt::NewBinaries
+                } else if let Some(f) = v.strip_prefix("commit:") {
+                    updater::PauseAt::Commit(f.to_string())
                 } else {
                     updater::PauseAt::File(v)
                 });

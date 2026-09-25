@@ -59,6 +59,10 @@ pub enum PauseAt {
     NewBinaries,
     /// `FILE.moz-backup` exists and FILE exists (the `--launch-during` trigger).
     File(String),
+    /// `commit:FILE` (post-fix updaters): the updater is blocked inside FILE's
+    /// EXECUTE commit (the `FILE.moz-draft` -> FILE rename) by an oplock on the
+    /// draft, armed once the DRAFT phase is over.
+    Commit(String),
 }
 
 impl PauseAt {
@@ -66,6 +70,7 @@ impl PauseAt {
         match self {
             PauseAt::NewBinaries => "new-binaries",
             PauseAt::File(f) => f,
+            PauseAt::Commit(f) => f,
         }
     }
 }
@@ -90,6 +95,9 @@ impl StrayExit {
 pub struct PauseSpec {
     pub at: PauseAt,
     pub stray_exit: StrayExit,
+    /// `--hold-draft` (with `commit:FILE` only): on resume, keep the draft's
+    /// no-share-delete handle open, so FILE's commit fails (rollback).
+    pub hold_draft: bool,
 }
 
 /// Per-attempt record of a `--pause-at` attempt.
@@ -112,6 +120,8 @@ pub struct PauseInfo {
     pub stray_alive_at_resume: bool,
     /// How long the updater stayed suspended (stray phase only).
     pub suspended_ms: u64,
+    /// `commit:FILE`: how the blocked commit was released (`None` = not reached).
+    pub commit_release: Option<String>,
 }
 
 impl PauseInfo {
@@ -127,6 +137,9 @@ impl PauseInfo {
             (None, _) => String::new(),
         };
         let mut s = format!("pause-at {}: trigger reached: {trigger}{hash}", self.at);
+        if let Some(r) = &self.commit_release {
+            s.push_str(&format!("\n    commit release: {r}"));
+        }
         if self.trigger_ms.is_some() {
             let stamp = match (&self.stamp, self.stamp_ms) {
                 (Some(st), Some(ms)) => format!("yes, {} at +{ms}ms, updater suspended", st.version),
@@ -290,7 +303,7 @@ pub fn launch_during_update(
 
     // --- --hold: open after staging, before the updater starts -------------
     let held = match hold {
-        Some(rel) => Some(HeldFile::open(&install_dir, rel)?),
+        Some(rel) => Some(HeldFile::open(&install_dir, rel, "--hold")?),
         None => None,
     };
 
@@ -370,7 +383,10 @@ pub fn launch_during_update(
             stray_exited: None,
             stray_alive_at_resume: false,
             suspended_ms: 0,
+            commit_release: None,
         };
+        let mut oplock: Option<DraftOplock> = None;
+        let mut arm_error: Option<String> = None;
         let fail = |proc: &mut std::process::Child, e: String| -> Result<Outcome, String> {
             let _ = proc.kill();
             let _ = proc.wait();
@@ -384,7 +400,21 @@ pub fn launch_during_update(
                 Ok(None) => {}
                 Err(e) => return fail(&mut updater_proc, format!("poll updater: {e}")),
             }
-            if pause_trigger(&spec.at, &install_dir, to_manifest) {
+            if let PauseAt::Commit(f) = &spec.at {
+                match &oplock {
+                    // Arm as soon as the draft has its full TO size (still in
+                    // DRAFT; update.log is too buffered to catch EXECUTE, whose
+                    // renames take milliseconds). Retry until granted.
+                    None if draft_complete(&install_dir, f, to_manifest) => {
+                        match DraftOplock::arm(&install_dir, f) {
+                            Ok(o) => oplock = Some(o),
+                            Err(e) => arm_error = Some(e),
+                        }
+                    }
+                    Some(o) if o.broken() => break true,
+                    _ => {}
+                }
+            } else if pause_trigger(&spec.at, &install_dir, to_manifest) {
                 break true;
             }
             if start.elapsed() >= updater_timeout {
@@ -470,7 +500,20 @@ pub fn launch_during_update(
             info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
             stray = Some(ff);
 
-            // 5. Resume; only now does the updater timeout start.
+            // 5. Release the blocked commit (commit:FILE), then resume; only
+            // now does the updater timeout start.
+            if let Some(o) = oplock.as_mut() {
+                info.commit_release = Some(if spec.hold_draft {
+                    match o.ack_keep() {
+                        Ok(()) => format!("{} kept open (--hold-draft): the commit rename fails", o.rel),
+                        Err(e) => format!("ack FAILED ({e}); handle kept open"),
+                    }
+                } else {
+                    let r = o.rel.clone();
+                    oplock = None;
+                    format!("{r} closed: the commit proceeds")
+                });
+            }
             info.suspended_ms = suspended_at.elapsed().as_millis() as u64;
             if let Err(e) = resume_process(pid) {
                 if let Some(mut ff) = stray {
@@ -480,7 +523,10 @@ pub fn launch_during_update(
                 return fail(&mut updater_proc, e);
             }
         } else {
-            phase_at_launch = "<--pause-at trigger not reached; no stray launched>".to_string();
+            phase_at_launch = match (&spec.at, &oplock, &arm_error) {
+                (PauseAt::Commit(_), None, Some(e)) => format!("<--pause-at trigger not reached; oplock never armed: {e}>"),
+                _ => "<--pause-at trigger not reached; no stray launched>".to_string(),
+            };
         }
 
         // 6. Existing teardown.
@@ -490,6 +536,7 @@ pub fn launch_during_update(
                 -1
             });
         drop(held);
+        drop(oplock);
         watch.hold(Duration::from_millis(1500));
         if let Some(mut ff) = stray {
             kill_tree(ff.id());
@@ -747,7 +794,16 @@ fn pause_trigger(at: &PauseAt, install_dir: &Path, to_manifest: &Manifest) -> bo
             backup.push(".moz-backup");
             Path::new(&backup).exists() && p.exists()
         }
+        // Signalled by the oplock break, not polled on disk.
+        PauseAt::Commit(_) => false,
     }
+}
+
+/// `commit:FILE`: `FILE.moz-draft` exists with FILE's TO size (DRAFT wrote it).
+fn draft_complete(install_dir: &Path, file: &str, to_manifest: &Manifest) -> bool {
+    let want = to_manifest.files.get(&file.replace('/', "\\")).map(|h| h.size);
+    let draft = install_dir.join(format!("{}.moz-draft", file.replace('/', "\\")));
+    want.is_some() && fs::metadata(draft).ok().map(|m| m.len()) == want
 }
 
 /// The files `--pause-at new-binaries` waits for.
@@ -1014,9 +1070,9 @@ pub struct HeldFile {
 }
 
 impl HeldFile {
-    pub fn open(install_dir: &Path, rel: &str) -> Result<Self, String> {
+    pub fn open(install_dir: &Path, rel: &str, flag: &str) -> Result<Self, String> {
         let handle = open_no_share_delete(&install_dir.join(rel.replace('/', "\\")))
-            .map_err(|e| format!("--hold {rel}: {e}"))?;
+            .map_err(|e| format!("{flag} {rel}: {e}"))?;
         println!("    hold: {rel} opened without FILE_SHARE_DELETE (blocks its rename)");
         Ok(HeldFile { rel: rel.to_string(), handle })
     }
@@ -1026,6 +1082,151 @@ impl Drop for HeldFile {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
         println!("    hold: {} released", self.rel);
+    }
+}
+
+/// `--pause-at commit:FILE`: a read+handle-caching oplock on `FILE.moz-draft`,
+/// opened without `FILE_SHARE_DELETE`. The updater's commit rename opens the
+/// draft for DELETE access, which conflicts with this handle, so the filesystem
+/// breaks the handle-caching oplock and blocks the updater's open until the
+/// break is acknowledged. Closing the handle lets the rename proceed;
+/// acknowledging while keeping it open makes the rename fail (sharing
+/// violation, err 13 -> `failed: 7`).
+pub struct DraftOplock {
+    rel: String,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    event: windows_sys::Win32::Foundation::HANDLE,
+    // Boxed: the kernel writes to them until the request completes.
+    ov: Box<windows_sys::Win32::System::IO::OVERLAPPED>,
+    out: Box<windows_sys::Win32::System::Ioctl::REQUEST_OPLOCK_OUTPUT_BUFFER>,
+    pending: bool,
+}
+
+impl DraftOplock {
+    fn arm(install_dir: &Path, file: &str) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Ioctl::{
+            OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+        };
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let rel = format!("{file}.moz-draft");
+        let path = install_dir.join(rel.replace('/', "\\"));
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut() as _,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "--pause-at commit:{file}: open {}: {} (a post-fix updater writes it in DRAFT)",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        let mut o = DraftOplock {
+            rel,
+            handle,
+            event,
+            ov: Box::new(unsafe { std::mem::zeroed() }),
+            out: Box::new(unsafe { std::mem::zeroed() }),
+            pending: false,
+        };
+        o.request(OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE, REQUEST_OPLOCK_INPUT_FLAG_REQUEST)
+            .map_err(|e| format!("--pause-at commit:{file}: oplock request on {}: {e}", o.rel))?;
+        println!("    pause: RH oplock armed on {} (after DRAFT)", o.rel);
+        Ok(o)
+    }
+
+    /// Issue FSCTL_REQUEST_OPLOCK; Ok means the request is pending (granted).
+    fn request(&mut self, level: u32, flags: u32) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING};
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{
+            FSCTL_REQUEST_OPLOCK, REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
+            REQUEST_OPLOCK_OUTPUT_BUFFER,
+        };
+        let input = REQUEST_OPLOCK_INPUT_BUFFER {
+            StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
+            StructureLength: std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
+            RequestedOplockLevel: level,
+            Flags: flags,
+        };
+        *self.ov = unsafe { std::mem::zeroed() };
+        self.ov.hEvent = self.event;
+        *self.out = unsafe { std::mem::zeroed() };
+        self.out.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION as u16;
+        self.out.StructureLength = std::mem::size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>() as u16;
+        unsafe { windows_sys::Win32::System::Threading::ResetEvent(self.event) };
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                FSCTL_REQUEST_OPLOCK,
+                &input as *const _ as *const _,
+                std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u32,
+                &mut *self.out as *mut _ as *mut _,
+                std::mem::size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>() as u32,
+                std::ptr::null_mut(),
+                &mut *self.ov,
+            )
+        };
+        if ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+            self.pending = true;
+            Ok(())
+        } else if ok != 0 {
+            Err(format!("completed at once (not granted), new level {}", self.out.NewOplockLevel))
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+
+    /// The oplock broke: someone (the updater's commit) is blocked on it.
+    fn broken(&self) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        self.pending && unsafe { WaitForSingleObject(self.event, 0) } == 0
+    }
+
+    /// Acknowledge the break down to read caching, keeping the handle open.
+    fn ack_keep(&mut self) -> Result<(), String> {
+        use windows_sys::Win32::System::Ioctl::{OPLOCK_LEVEL_CACHE_READ, REQUEST_OPLOCK_INPUT_FLAG_ACK};
+        self.pending = false;
+        let level = self.out.NewOplockLevel & OPLOCK_LEVEL_CACHE_READ;
+        match self.request(level, REQUEST_OPLOCK_INPUT_FLAG_ACK) {
+            Ok(()) => Ok(()),
+            // An ack down to "no oplock" completes at once.
+            Err(_) if level == 0 => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for DraftOplock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        unsafe {
+            if self.pending {
+                if !self.broken() {
+                    CancelIoEx(self.handle, &*self.ov);
+                }
+                let mut n = 0u32;
+                GetOverlappedResult(self.handle, &*self.ov, &mut n, 1);
+            }
+            CloseHandle(self.handle);
+            CloseHandle(self.event);
+        }
+        println!("    pause: {} released", self.rel);
     }
 }
 

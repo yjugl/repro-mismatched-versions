@@ -35,16 +35,20 @@ Profile-downgrade tests (D0-D4):
 cargo run --release -- --swap-test               # D0: TO stamps a profile, FROM relaunched on it -> expect LOCKOUT; exit 0 if all controls hold
 cargo run --release -- --iterations 1 --pause-at new-binaries --stray-exit kill --hold dependentlibs.list --relaunch-check  # deterministic stray (D2c shape): ROLLBACK + AHEAD + LOCKOUT on 152.0.6 -> 153.0
 cargo run --release -- --iterations 3 --pause-at new-binaries --stray-exit keep --hold dependentlibs.list --relaunch-check  # D2b: stray alive through rollback, pre-fix
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check  # D1: post-fix, ROLLBACK + AHEAD + LOCKOUT (D2a: --stray-exit keep)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 20 --relaunch-check --split-dirty  # D3: natural race, post-fix (also with --launch-during firefox.exe / xul.dll)
 cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty  # D4: natural race, pre-fix control
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 ```
 
-D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) are
-**blocked**: `firefox.exe` is that manifest's last instruction, so no `--hold`
-file comes after both new binaries, and no post-`firefox.exe` failure trigger
-exists yet (C2/C3, still partial).
+D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) use the
+**complete** MAR (C4): every partial from 155 on ends with
+`firefox.exe` (bug 2058594 reorder), so no partial instruction follows both new
+binaries, and a start-time `--hold` on a complete update fails in the early
+precomplete REMOVEFILE pass. Instead, `--pause-at commit:FILE` blocks the
+post-fix updater inside FILE's draft commit with an oplock on
+`FILE.moz-draft`, and `--hold-draft` keeps that handle open so the commit fails.
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
@@ -140,7 +144,9 @@ building blocks.
   `StampWatch` (when the stray stamped the profile), `relaunch_on_profile()`
   (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED`), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
-  resume), and the `--hold` file handle.
+  resume), the `--hold` file handle, and `DraftOplock` (`--pause-at
+  commit:FILE` / `--hold-draft`: an RH oplock on `FILE.moz-draft` whose break
+  is the pause point).
 
 ### Four non-obvious design decisions (read these before "fixing" them)
 
@@ -180,7 +186,9 @@ building blocks.
    needs an unsigned-MAR `--custom-updater` (none exists for 156/157). `--hold`
    instead keeps a manifest target open without `FILE_SHARE_DELETE`, so the
    stock signed updater's backup rename fails (`failed: 7`) and it rolls back:
-   the same mechanism a stray Firefox triggers. The `--relaunch-check` relaunch
+   the same mechanism a stray Firefox triggers. For post-fix updaters,
+   `--hold-draft` applies the same idea to a `.moz-draft` at its EXECUTE
+   commit (see D1 above). The `--relaunch-check` relaunch
    runs *before* `work/<run>` is renamed to its snapshot, because the stamp's
    `LastPlatformDir` records the install path; relaunching from a renamed
    path would not test the same profile/install pairing.

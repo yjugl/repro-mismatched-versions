@@ -137,9 +137,14 @@ with `--relaunch-check`, a relaunch verdict (`LOCKOUT` / `STARTED` / `CRASHED` /
 `EXITED`). A lockout relaunch shows a real, visible message box even under
 `--headless`; the harness closes it itself, so don't click it.
 
-Status: the deterministic lockout works on 152.0.6 -> 153.0 (pre-fix updater).
-D1/D2a, the same lockout with the post-fix 156.0b5 -> 157.0b1 updater, are
-blocked: `firefox.exe` is the last instruction in that manifest, so `--hold`
-cannot fail the update after both new binaries are written, and there is no
-other post-`firefox.exe` failure trigger yet. The D0-D4 runs have not been
-recorded yet.
+Status: the deterministic lockout works on 152.0.6 -> 153.0 (pre-fix updater)
+and on 156.0b5 -> 157.0b1 (post-fix updater, D1/D2a). Partials from 155 on end
+with `firefox.exe`, so the post-fix case uses the complete MAR. The updater is
+blocked inside the `browser/omni.ja` draft commit by an oplock
+(`--pause-at commit:FILE`), and that commit is made to fail (`--hold-draft`):
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check
+```
+
+The D0-D4 runs have not been recorded yet.
