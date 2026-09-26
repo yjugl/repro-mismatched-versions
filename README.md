@@ -106,6 +106,8 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT]/  snapshot of every attempt (a -2, -3, ...
                                elevation, maintenance service, staging, updater
                                path/sha256/version)
 work/swap/                     --swap-test working tree (+ environment.txt)
+work/mars/                     MARs rewritten by --manifest-variant /
+                               --manifest-insert-after-type / --manifest-file
 ```
 
 ## Reproducing the failure manually
@@ -321,4 +323,26 @@ sessions skip DRAFT and create no backups, so `--block-draft` is refused:
 
 ```powershell
 cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty
+```
+
+### Modified MARs (phase H)
+
+`--manifest-variant <MR1|MRA|MG|MC|MCL>`, `--manifest-insert-after-type
+"<line>"` (repeatable) and `--manifest-file <path>` rewrite the MAR's
+`updatev3.manifest` (the M variants): MR1 inserts `remove
+"firefox.exe.moz-backup"` right after the `type` line, MG `rmdir
+"firefox.exe.moz-backup/"` (partials), MRA/MC a `remove "<path>.moz-backup"`
+for every patch/add/remove target (firefox.exe first; MRA for partials, MC
+for complete MARs), and MCL is MC with firefox.exe last. The rewritten MAR
+goes to `work\mars\`, the manifest used to `<snapshot>\updatev3.manifest.txt`.
+Its signature is no longer valid, so these options need `--custom-updater`
+(an updater built to accept unsigned MARs; `--custom-updater-inplace` copies
+it over `install\updater.exe` for complete MARs, the real in-place
+invocation). The one exception is the negative control, which checks that the
+stock updater refuses the MAR (`failed: 19`, CERT_VERIFY_ERROR) and leaves the
+tree byte-identical to FROM (`<snapshot>\signature-control.txt`, exit 0 if
+every attempt passes):
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1
 ```

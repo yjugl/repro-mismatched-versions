@@ -53,6 +53,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
+cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
+cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --manifest-variant MG --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe  # H1 shape for H2+: a rewritten MAR applied by an updater that accepts unsigned MARs (complete: --complete-update --manifest-variant MC --custom-updater-inplace)
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -151,6 +153,29 @@ removable and not moved by `remove_on_reboot`, or `FILE.moz-backup` not
 renamable: a pre-fix updater and a running `firefox.exe`) is a *failed*
 restore, listed apart (`LogScan::failed_restores`, `NOTRESTD` in
 `--scan-logs`) and not a hit.
+
+H1 (phase H, modified MARs): `--manifest-variant MR1|MRA|MG|MC|MCL`
+(`ManifestVariant`, lines generated from the MAR's own manifest; MRA/MG
+partial only, MC/MCL complete only, MCL = MC + its own `--apply-first
+dependentlibs.list --apply-last xul.dll,browser/omni.ja,omni.ja,firefox.exe`),
+`--manifest-insert-after-type LINE` and `--manifest-file PATH` edit
+`updatev3.manifest` (order: file, reorder, force-fail, then the variant's and
+the explicit lines right after `type`, `insert_after_type`) and rewrite the
+MAR with `mar::rewrite_mar_manifest` into `work/mars/<stem>-<tag>-<hash12>.mar`
+(the legacy `--apply-*` / `--force-fail-*`-only rewrites still go to
+`downloads/`); `<snapshot>/updatev3.manifest.txt` is saved for every rewritten
+MAR. They need `--custom-updater` or `--expect-signature-failure`: the M0
+negative control (stock updater, implies `--delays 0 --no-stray`;
+`signature_control` passes on `failed: 19` = CERT_VERIFY_ERROR, no
+PREPARE/DRAFT/EXECUTE/FINISH line, tree sha256-identical to FROM, no
+residue; `signature-control.txt`; exit 0 iff all pass).
+`--custom-updater-inplace` (complete only) builds `work/inplace-base-<from>/`
+(the FROM base with the custom `updater.exe`) and swaps the in-memory FROM
+reference's `updater.exe` hash for the custom build's, so a rollback that
+restores it is at-FROM; the updater then runs as `install\updater.exe`
+(`env::UpdaterSource::CustomInPlace`). The classifier ignores
+`update_telemetry.json` (157+ updaters, bug 2063316) and
+`updater-custom.exe`, though it only ever judges reference-tree paths.
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
@@ -350,7 +375,12 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                --kill-at-discard adds kill-at-discard.txt;
                                --chain adds step1/ + step2/ [+ step3/] (update.log,
                                update.status, profile-status.txt, ...) and chain.txt;
-                               --staged adds stage/ (staging update.log/.status) and staged.txt
+                               --staged adds stage/ (staging update.log/.status) and staged.txt;
+                               a rewritten MAR adds updatev3.manifest.txt (H1);
+                               --expect-signature-failure adds signature-control.txt
+work/mars/                     MARs rewritten by --manifest-variant / --manifest-insert-after-type /
+                               --manifest-file (H1)
+work/inplace-base-<from>/      --custom-updater-inplace: FROM base with the custom updater.exe
 work/swap/                     --swap-test tree, profile, swap-test.txt and
                                environment.txt (also written into work/interrupt*/
                                and the lock-test snapshot)

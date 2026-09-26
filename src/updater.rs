@@ -1076,7 +1076,11 @@ fn launch_during_update_inner(
 
     // --- --staged (G10): staging, then the replace request; no stray -------
     if staged {
-        let ignore: Vec<&str> = if custom_updater.is_some() { vec!["updater-custom.exe"] } else { Vec::new() };
+        let ignore: Vec<&str> = if custom_updater.is_some() {
+            vec!["updater-custom.exe", "update_telemetry.json"]
+        } else {
+            vec!["update_telemetry.json"]
+        };
         let (info, exit, crashreporter_found) = run_staged(
             &install_dir, &patch_dir, run_dir, &updater, &firefox, callback, held, from_manifest, to_manifest, &ignore,
         )?;
@@ -1912,7 +1916,10 @@ fn finish_classify(
     expected: &ExpectedStamps,
     stamp_seen: Option<(u64, String)>,
 ) -> Result<Outcome, String> {
-    let mut ignore_vec: Vec<&str> = Vec::new();
+    // H1: update_telemetry.json is written by 157+ updaters after a success
+    // (bug 2063316). The classifier only judges the reference trees' paths, so
+    // these names are listed for clarity (and in case a MAR ever ships them).
+    let mut ignore_vec: Vec<&str> = vec!["update_telemetry.json"];
     if custom_updater { ignore_vec.push("updater-custom.exe"); }
     if force_fail { ignore_vec.push("WILLFAIL"); }
     let ignore: &[&str] = &ignore_vec;

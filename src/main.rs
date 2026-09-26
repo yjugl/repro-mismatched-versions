@@ -37,6 +37,87 @@ impl ChainMode {
     }
 }
 
+/// `--manifest-variant` (H1): the M-table MAR variants, inserted right
+/// after the manifest's `type` line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestVariant {
+    /// `remove "firefox.exe.moz-backup"`.
+    Mr1,
+    /// `remove "<path>.moz-backup"` for every patch/add/remove target of a
+    /// partial, firefox.exe first.
+    Mra,
+    /// `rmdir "firefox.exe.moz-backup/"` (partials only).
+    Mg,
+    /// MRA's lines for a complete MAR (every added path and every
+    /// `remove` target).
+    Mc,
+    /// MC, plus firefox.exe last (`--apply-first dependentlibs.list
+    /// --apply-last xul.dll,browser/omni.ja,omni.ja,firefox.exe`).
+    Mcl,
+}
+
+impl ManifestVariant {
+    fn parse(s: &str) -> Option<ManifestVariant> {
+        Some(match s.to_ascii_uppercase().as_str() {
+            "MR1" => ManifestVariant::Mr1,
+            "MRA" => ManifestVariant::Mra,
+            "MG" => ManifestVariant::Mg,
+            "MC" => ManifestVariant::Mc,
+            "MCL" => ManifestVariant::Mcl,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ManifestVariant::Mr1 => "MR1",
+            ManifestVariant::Mra => "MRA",
+            ManifestVariant::Mg => "MG",
+            ManifestVariant::Mc => "MC",
+            ManifestVariant::Mcl => "MCL",
+        }
+    }
+
+    /// MCL's reorder (M table): (`--apply-first`, `--apply-last`).
+    fn reorder(self) -> Option<(Vec<String>, Vec<String>)> {
+        (self == ManifestVariant::Mcl).then(|| {
+            (
+                vec!["dependentlibs.list".to_string()],
+                ["xul.dll", "browser/omni.ja", "omni.ja", "firefox.exe"].iter().map(|s| s.to_string()).collect(),
+            )
+        })
+    }
+
+    /// The lines to insert after `type`, generated from `manifest` (after
+    /// any reorder).
+    fn lines(self, manifest: &str) -> Vec<String> {
+        match self {
+            ManifestVariant::Mr1 => vec![r#"remove "firefox.exe.moz-backup""#.to_string()],
+            ManifestVariant::Mg => vec![r#"rmdir "firefox.exe.moz-backup/""#.to_string()],
+            ManifestVariant::Mra | ManifestVariant::Mc | ManifestVariant::Mcl => {
+                let mut targets: Vec<String> = Vec::new();
+                for line in manifest.lines() {
+                    let op = line.split_whitespace().next().unwrap_or("");
+                    if !matches!(op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not" | "remove") {
+                        continue;
+                    }
+                    if let Some(t) = manifest_target_file(line) {
+                        let t = t.replace('\\', "/");
+                        if !targets.contains(&t) {
+                            targets.push(t);
+                        }
+                    }
+                }
+                if let Some(i) = targets.iter().position(|t| t == "firefox.exe") {
+                    let ff = targets.remove(i);
+                    targets.insert(0, ff);
+                }
+                targets.iter().map(|t| format!("remove \"{t}.moz-backup\"")).collect()
+            }
+        }
+    }
+}
+
 struct Config {
     from: String,
     to: String,
@@ -66,6 +147,21 @@ struct Config {
     apply_last: Vec<String>,
     force_fail_before: Option<String>,
     force_fail_after: Option<String>,
+    /// `--manifest-insert-after-type <LINE>` (H1, repeatable): lines inserted
+    /// right after the manifest's `type` line.
+    manifest_insert: Vec<String>,
+    /// `--manifest-file <PATH>` (H1): replaces `updatev3.manifest`.
+    manifest_file: Option<PathBuf>,
+    /// `--manifest-variant <MR1|MRA|MG|MC|MCL>` (H1): the M variants,
+    /// generated from the MAR's own manifest.
+    manifest_variant: Option<ManifestVariant>,
+    /// `--custom-updater-inplace` (H1): complete MARs only; the custom build
+    /// replaces `install\updater.exe` and runs from there.
+    custom_updater_inplace: bool,
+    /// `--expect-signature-failure` (H1, M0 negative control): apply the
+    /// re-written MAR with the stock updater; pass = signature error + tree
+    /// untouched.
+    expect_signature_failure: bool,
     launch_during: Option<String>,
     hold: Option<String>,
     hold_draft: bool,
@@ -153,6 +249,11 @@ impl Default for Config {
             apply_last: Vec::new(),
             force_fail_before: None,
             force_fail_after: None,
+            manifest_insert: Vec::new(),
+            manifest_file: None,
+            manifest_variant: None,
+            custom_updater_inplace: false,
+            expect_signature_failure: false,
             launch_during: None,
             hold: None,
             hold_draft: false,
@@ -300,6 +401,40 @@ OPTIONS:
                           patch is inserted immediately after the action for
                           FILE, so that file's action succeeds before the
                           updater fails.
+    --manifest-insert-after-type <LINE>  (H1, repeatable) Insert LINE right
+                          after the `type` line of updatev3.manifest, e.g.
+                          'remove \"firefox.exe.moz-backup\"'. Rewrites the MAR
+                          (signature invalid): needs --custom-updater, or
+                          --expect-signature-failure.
+    --manifest-file <PATH>  (H1) Replace updatev3.manifest with PATH's text
+                          (same requirement). Applied first; --apply-*,
+                          --force-fail-* and the insertions then edit it.
+    --manifest-variant <V>  (H1) the M variants, inserted after `type`
+                          (before any --manifest-insert-after-type lines):
+                          MR1  remove \"firefox.exe.moz-backup\"
+                          MRA  remove \"<path>.moz-backup\" for every patch/add/
+                               remove target, firefox.exe first (partial only)
+                          MG   rmdir \"firefox.exe.moz-backup/\" (partial only)
+                          MC   MRA's lines for a complete MAR (--complete-update)
+                          MCL  MC + --apply-first dependentlibs.list
+                               --apply-last xul.dll,browser/omni.ja,omni.ja,
+                               firefox.exe (not with --apply-*)
+                          Same requirement. The manifest used is saved as
+                          <snapshot>/updatev3.manifest.txt; the MAR goes to
+                          work/mars/.
+    --custom-updater-inplace  (H1) With --custom-updater and
+                          --complete-update: copy the custom build over
+                          install\\updater.exe and run it from there (the
+                          real in-place invocation; the FROM reference's
+                          updater.exe becomes the custom build, so a rollback
+                          that restores it is at-FROM).
+    --expect-signature-failure  (H1, M0 negative control) Apply the rewritten
+                          MAR with the stock updater, no stray (implies
+                          --delays 0 --no-stray). An attempt passes if
+                          update.log has `failed: 19` (CERT_VERIFY_ERROR) and
+                          no DRAFT/EXECUTE/FINISH line, and the tree is
+                          byte-identical to FROM with no residue
+                          (signature-control.txt). Exit 0 iff all pass.
     --launch-during <FILE>  In adaptive mode (delay 0), launch Firefox when the
                           updater starts patching FILE instead of dxcompiler.dll.
                           The trigger is FILE.moz-backup appearing AND FILE
@@ -554,6 +689,78 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     if cfg.force_fail_before.is_some() && cfg.force_fail_after.is_some() {
         return Err("--force-fail-before and --force-fail-after are mutually exclusive".to_string());
+    }
+    // H1: manifest edits re-write the MAR, whose signature a stock updater refuses.
+    let has_manifest_edit =
+        !cfg.manifest_insert.is_empty() || cfg.manifest_file.is_some() || cfg.manifest_variant.is_some();
+    if has_manifest_edit && cfg.custom_updater.is_none() && !cfg.expect_signature_failure {
+        return Err(
+            "--manifest-insert-after-type / --manifest-file / --manifest-variant require --custom-updater \
+             (the stock updater refuses a re-written MAR's signature), or --expect-signature-failure \
+             (the M0 negative control)"
+                .to_string(),
+        );
+    }
+    if let Some(p) = &cfg.manifest_file {
+        if !p.is_file() {
+            return Err(format!("--manifest-file: not a file: {}", p.display()));
+        }
+    }
+    if let Some(v) = cfg.manifest_variant {
+        match v {
+            ManifestVariant::Mra | ManifestVariant::Mg if cfg.complete_update => {
+                return Err(format!("--manifest-variant {} is for partial MARs (use MC/MCL with --complete-update)", v.label()));
+            }
+            ManifestVariant::Mc | ManifestVariant::Mcl if !cfg.complete_update => {
+                return Err(format!("--manifest-variant {} is for complete MARs: add --complete-update", v.label()));
+            }
+            ManifestVariant::Mcl if !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty() => {
+                return Err("--manifest-variant MCL sets its own --apply-first / --apply-last".to_string());
+            }
+            _ => {}
+        }
+    }
+    if cfg.custom_updater_inplace {
+        if cfg.custom_updater.is_none() || !cfg.complete_update {
+            return Err(
+                "--custom-updater-inplace requires --custom-updater and --complete-update (a partial patches \
+                 updater.exe, and its source check would fail on the custom build)"
+                    .to_string(),
+            );
+        }
+        if cfg.interrupt_test {
+            return Err("--custom-updater-inplace cannot be combined with --interrupt-test".to_string());
+        }
+    }
+    if cfg.expect_signature_failure {
+        let rewrites = has_manifest_edit
+            || !cfg.apply_first.is_empty()
+            || !cfg.apply_last.is_empty()
+            || cfg.force_fail_before.is_some()
+            || cfg.force_fail_after.is_some();
+        if !rewrites {
+            return Err(
+                "--expect-signature-failure needs a re-written MAR (--manifest-variant, --manifest-insert-after-type, \
+                 --manifest-file, --apply-first/--apply-last or --force-fail-*)"
+                    .to_string(),
+            );
+        }
+        for (set, flag) in [
+            (cfg.custom_updater.is_some(), "--custom-updater (the control is for the stock updater)"),
+            (cfg.pause_at.is_some(), "--pause-at"),
+            (cfg.kill_at_discard.is_some(), "--kill-at-discard"),
+            (cfg.staged, "--staged"),
+            (cfg.chain.is_some(), "--chain"),
+            (cfg.stray_before, "--stray-before"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.scanner.is_some(), "--scanner"),
+            (cfg.windbgx, "--windbgx"),
+        ] {
+            if set {
+                return Err(format!("--expect-signature-failure cannot be combined with {flag}"));
+            }
+        }
     }
     // G12: --probe-open / --hold-at-trigger replace the stray at the pause.
     let pause_action = cfg.probe_open.is_some() || cfg.hold_at_trigger.is_some();
@@ -927,7 +1134,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         &to_base,
         &to_manifest_path,
     )?;
-    let mut classify_ignore_vec: Vec<&str> = Vec::new();
+    // H1: update_telemetry.json: written by 157+ updaters after a success (bug 2063316).
+    let mut classify_ignore_vec: Vec<&str> = vec!["update_telemetry.json"];
     if cfg.custom_updater.is_some() {
         classify_ignore_vec.push("updater-custom.exe");
     }
@@ -1006,11 +1214,40 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    // --- H1: --custom-updater-inplace: a FROM base whose updater.exe is the
+    // custom build, and a FROM reference to match (a rollback that restores
+    // it is then at-FROM, a success leaves the TO updater.exe) ---
+    let mut from_manifest = from_manifest;
+    let run_base: PathBuf = match &cfg.custom_updater {
+        Some(custom) if cfg.custom_updater_inplace && !cfg.prepare_only && !cfg.swap_test => {
+            let base = work.join(format!(
+                "inplace-base-{}",
+                install_base_path.file_name().map_or("from".into(), |n| n.to_string_lossy())
+            ));
+            if base.exists() {
+                std::fs::remove_dir_all(&base).map_err(|e| format!("clean {}: {e}", base.display()))?;
+            }
+            println!("\n--custom-updater-inplace: FROM base with the custom updater.exe: {}", base.display());
+            updater::copy_tree(&install_base_path, &base)?;
+            std::fs::copy(custom, base.join("updater.exe"))
+                .map_err(|e| format!("--custom-updater-inplace: copy {} over updater.exe: {e}", custom.display()))?;
+            from_manifest.files.insert("updater.exe".to_string(), manifest::hash_file(custom)?);
+            base
+        }
+        _ => install_base_path.clone(),
+    };
+    let run_custom: Option<&std::path::Path> =
+        if cfg.custom_updater_inplace { None } else { cfg.custom_updater.as_deref() };
+
     // --- G3: the environment, printed once and written into every attempt ---
     let env_src = if cfg.swap_test {
         env::UpdaterSource::None
     } else if let Some(ref p) = cfg.custom_updater {
-        env::UpdaterSource::Custom(p.clone())
+        if cfg.custom_updater_inplace {
+            env::UpdaterSource::CustomInPlace(p.clone())
+        } else {
+            env::UpdaterSource::Custom(p.clone())
+        }
     } else {
         env::UpdaterSource::Stock(install_base_path.join("updater.exe"))
     };
@@ -1294,14 +1531,32 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     // --- Read and optionally rewrite the MAR manifest ---------------------
-    let mut manifest = mar::read_manifest(&mar_file)?;
+    // H1: --manifest-file replaces it first; --apply-*, --force-fail-* and the
+    // after-`type` insertions (--manifest-variant, then
+    // --manifest-insert-after-type) then edit it.
+    let mut manifest = match &cfg.manifest_file {
+        Some(p) => {
+            println!("\n== --manifest-file {} replaces updatev3.manifest ==", p.display());
+            let text = std::fs::read_to_string(p).map_err(|e| format!("--manifest-file {}: {e}", p.display()))?;
+            let mut text = text.replace("\r\n", "\n");
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        }
+        None => mar::read_manifest(&mar_file)?,
+    };
 
-    let has_reorder = !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty();
+    let (apply_first, apply_last) = cfg
+        .manifest_variant
+        .and_then(ManifestVariant::reorder)
+        .unwrap_or_else(|| (cfg.apply_first.clone(), cfg.apply_last.clone()));
+    let has_reorder = !apply_first.is_empty() || !apply_last.is_empty();
     let has_force_fail = cfg.force_fail_before.is_some() || cfg.force_fail_after.is_some();
 
     if has_reorder {
         println!("\n== Reordering updatev3.manifest ==");
-        manifest = reorder_manifest(&manifest, &cfg.apply_first, &cfg.apply_last);
+        manifest = reorder_manifest(&manifest, &apply_first, &apply_last);
     }
 
     let mut extra_entries: Vec<(&str, &[u8])> = Vec::new();
@@ -1314,6 +1569,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         manifest = insert_force_fail(&manifest, target, true)?;
         extra_entries.push(("WILLFAIL.patch", b"NOT-A-VALID-PATCH"));
     }
+
+    let mut inserts: Vec<String> = cfg.manifest_variant.map_or_else(Vec::new, |v| v.lines(&manifest));
+    inserts.extend(cfg.manifest_insert.iter().cloned());
+    if !inserts.is_empty() {
+        println!(
+            "\n== Inserting {} line(s) after `type`{} ==",
+            inserts.len(),
+            cfg.manifest_variant.map_or(String::new(), |v| format!(" (--manifest-variant {})", v.label()))
+        );
+        manifest = insert_after_type(&manifest, &inserts)?;
+    }
+    let has_manifest_edit = cfg.manifest_file.is_some() || !inserts.is_empty();
 
     println!("\n== updatev3.manifest ==");
     println!("{manifest}");
@@ -1491,14 +1758,38 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         probe_open: cfg.probe_open.clone(),
         hold_at_trigger: cfg.hold_at_trigger.clone(),
     });
-    // --pause-at, --kill-at-discard, --staged and --stray-before imply --delays 0.
-    let delays: Vec<u64> = if pause_spec.is_some() || kill_spec.is_some() || cfg.staged || cfg.stray_before {
+    // --pause-at, --kill-at-discard, --staged, --stray-before and
+    // --expect-signature-failure imply --delays 0.
+    let delays: Vec<u64> = if pause_spec.is_some()
+        || kill_spec.is_some()
+        || cfg.staged
+        || cfg.stray_before
+        || cfg.expect_signature_failure
+    {
         vec![0]
     } else {
         cfg.delays_ms.clone()
     };
 
-    let mar_file = if has_reorder || has_force_fail {
+    let mar_rewritten = has_reorder || has_force_fail || has_manifest_edit;
+    let mar_file = if has_manifest_edit {
+        // H1: under work/mars/ (downloads/ is the operator's cache), named by
+        // the variant and the manifest's hash so each edit gets its own MAR.
+        let dir = work.join("mars");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let hash = manifest::bytes_to_hex(&manifest::hash_bytes(manifest.as_bytes()).sha256);
+        let tag = cfg.manifest_variant.map_or("edited", |v| v.label());
+        let modified_mar = dir.join(format!(
+            "{}-{tag}{}{}-{}.mar",
+            mar_file.file_stem().unwrap().to_string_lossy(),
+            if has_reorder { "-reordered" } else { "" },
+            if has_force_fail { "-forcefail" } else { "" },
+            &hash[..12]
+        ));
+        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries)?;
+        println!("Modified MAR: {}", modified_mar.display());
+        modified_mar
+    } else if has_reorder || has_force_fail {
         let mut suffix = String::new();
         if has_reorder { suffix.push_str("-reordered"); }
         if has_force_fail { suffix.push_str("-forcefail"); }
@@ -1631,14 +1922,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         println!("\n== Lock test: holding dependentlibs.list + DLLs open during update ==");
         let run_dir = work.join("lock-test");
         let outcome = updater::lock_during_update(
-            &install_base_path,
+            &run_base,
             &from_manifest,
             &to_manifest,
             &mar_file,
             &run_dir,
             cfg.simulate_removefile,
             cfg.windbgx,
-            cfg.custom_updater.as_deref(),
+            run_custom,
             has_force_fail,
             &expected,
         )?;
@@ -1691,6 +1982,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let mut relaunch_tally: Vec<(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)> = Vec::new();
     let mut lockout_dirs: Vec<PathBuf> = Vec::new();
     let mut chain_all_ok = true;
+    let mut sig_results: Vec<bool> = Vec::new();
     let mut n = 0u32;
     for &delay in &delays {
         for iter in 1..=cfg.iterations {
@@ -1722,6 +2014,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 },
                 (None, None) if cfg.staged => ("staged".to_string(), format!("staged-iter{iter}")),
                 (None, None) if cfg.stray_before => ("stray-before".to_string(), format!("straybefore-iter{iter}")),
+                (None, None) if cfg.expect_signature_failure => {
+                    ("expect-signature-failure".to_string(), format!("sigfail-iter{iter}"))
+                }
                 (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
                 (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
@@ -1729,7 +2024,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
             let mut outcome = updater::launch_during_update(
-                &install_base_path,
+                &run_base,
                 &from_manifest,
                 &to_manifest,
                 &mar_file,
@@ -1738,11 +2033,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.callback.then_some(cfg.callback_profile),
                 cfg.simulate_removefile,
                 cfg.windbgx,
-                cfg.custom_updater.as_deref(),
+                run_custom,
                 has_force_fail,
                 cfg.launch_during.as_deref(),
                 cfg.hold.as_deref(),
-                cfg.no_stray,
+                cfg.no_stray || cfg.expect_signature_failure,
                 cfg.stray_before,
                 pause_spec.as_ref(),
                 kill_spec.as_ref(),
@@ -1848,6 +2143,22 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
             }
+            // H1: the manifest this attempt's (step-1) MAR carried.
+            if mar_rewritten {
+                let f = status_file.with_file_name("updatev3.manifest.txt");
+                if let Err(e) = std::fs::write(&f, &manifest) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
+            if cfg.expect_signature_failure {
+                let (pass, text) = signature_control(status_file.parent().unwrap_or(&run_dir), &outcome, &from_manifest);
+                sig_results.push(pass);
+                buf.push_str(&text);
+                let f = status_file.with_file_name("signature-control.txt");
+                if let Err(e) = std::fs::write(&f, &text) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
 
             if outcome.tree_state == TreeState::Damaged {
                 let install_in_snapshot = snapshot.join("install");
@@ -1888,6 +2199,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if cfg.relaunch_check {
         print_relaunch_tally(&relaunch_tally, cfg.split_dirty);
     }
+    // H1: the negative control's result is its exit code.
+    if cfg.expect_signature_failure {
+        let passed = sig_results.iter().filter(|p| **p).count();
+        let all = passed == sig_results.len() && !sig_results.is_empty();
+        println!(
+            "\n--expect-signature-failure: {passed}/{} attempt(s) passed (stock updater refused the re-written MAR, \
+             tree untouched): {}",
+            sig_results.len(),
+            if all { "PASS" } else { "FAIL" }
+        );
+        return Ok(if all { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
 
     let damaged: Option<&PathBuf> = damaged_dirs.first();
 
@@ -1918,6 +2241,60 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(if chain_all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     Ok(lockout_code)
+}
+
+/// H1 `--expect-signature-failure` (M0 negative control): did the stock
+/// updater refuse the re-written MAR and leave the tree untouched? `dir` is
+/// the attempt's snapshot (or run) directory. Returns (pass, report text).
+fn signature_control(dir: &std::path::Path, outcome: &updater::Outcome, from_manifest: &manifest::Manifest) -> (bool, String) {
+    let mut out = String::from("  signature control (--expect-signature-failure):\n");
+    let log = std::fs::read_to_string(dir.join("patch").join("update.log")).unwrap_or_default();
+    let msgs: Vec<&str> = log.lines().map(logscan::log_msg).collect();
+    // CERT_VERIFY_ERROR (updatererrors.h): VerifySignature in UpdateThreadFunc.
+    let sig_line = msgs.iter().any(|m| m.trim() == "failed: 19");
+    let phase_lines = msgs
+        .iter()
+        .filter(|m| ["PREPARE ", "DRAFT ", "EXECUTE ", "FINISH "].iter().any(|p| m.starts_with(p)))
+        .count();
+    let status_ok = outcome.status == "failed: 19";
+    out.push_str(&format!(
+        "    update.log `failed: 19` (CERT_VERIFY_ERROR): {}; PREPARE/DRAFT/EXECUTE/FINISH lines: {phase_lines}; update.status: {}\n",
+        if sig_line { "yes" } else { "NO" },
+        outcome.status
+    ));
+    let install = dir.join("install");
+    let mut diffs: Vec<String> = Vec::new();
+    match manifest::Manifest::build(&install) {
+        Ok(m) => {
+            for (rel, h) in &from_manifest.files {
+                match m.files.get(rel) {
+                    None => diffs.push(format!("missing {rel}")),
+                    Some(a) if a != h => diffs.push(format!("changed {rel}")),
+                    Some(_) => {}
+                }
+            }
+            for rel in m.files.keys().filter(|r| !from_manifest.files.contains_key(*r)) {
+                diffs.push(format!("extra {rel}"));
+            }
+        }
+        Err(e) => diffs.push(format!("could not fingerprint the tree: {e}")),
+    }
+    let drafts = updater::find_drafts(&install).unwrap_or_default();
+    let residue: Vec<String> = outcome
+        .backups
+        .iter()
+        .chain(drafts.iter())
+        .cloned()
+        .chain(outcome.tobedeleted.then(|| "tobedeleted\\".to_string()))
+        .collect();
+    out.push_str(&format!(
+        "    tree vs FROM (sha256, every file): {}; residue: {}\n",
+        if diffs.is_empty() { "identical".to_string() } else { format!("{} difference(s): {}", diffs.len(), diffs.join(", ")) },
+        if residue.is_empty() { "none".to_string() } else { residue.join(", ") }
+    ));
+    let pass = sig_line && status_ok && phase_lines == 0 && diffs.is_empty() && residue.is_empty();
+    out.push_str(&format!("    => {}\n", if pass { "PASS" } else { "FAIL" }));
+    (pass, out)
 }
 
 /// `--scan-logs`: scan every log, print one line per hit; exit 0 if any hit.
@@ -2863,6 +3240,24 @@ fn reorder_manifest(manifest: &str, apply_first: &[String], apply_last: &[String
     text
 }
 
+/// H1: insert `lines` right after the manifest's `type` line.
+fn insert_after_type(manifest: &str, lines: &[String]) -> Result<String, String> {
+    let all: Vec<&str> = manifest.lines().collect();
+    let pos = all
+        .iter()
+        .position(|l| l.trim().starts_with("type "))
+        .ok_or("updatev3.manifest has no `type` line to insert after")?;
+    let mut result: Vec<&str> = Vec::with_capacity(all.len() + lines.len());
+    result.extend_from_slice(&all[..=pos]);
+    result.extend(lines.iter().map(String::as_str));
+    result.extend_from_slice(&all[pos + 1..]);
+    let mut text = result.join("\n");
+    if manifest.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 fn insert_force_fail(manifest: &str, target_file: &str, after: bool) -> Result<String, String> {
     let normalized = target_file.replace('\\', "/");
     let lines: Vec<&str> = manifest.lines().collect();
@@ -2984,6 +3379,18 @@ fn parse_args() -> Result<Option<Config>, String> {
                     next_val(&mut args, "--force-fail-after")?.replace('\\', "/"),
                 );
             }
+            "--manifest-insert-after-type" => {
+                cfg.manifest_insert.push(next_val(&mut args, "--manifest-insert-after-type")?.trim().to_string())
+            }
+            "--manifest-file" => cfg.manifest_file = Some(PathBuf::from(next_val(&mut args, "--manifest-file")?)),
+            "--manifest-variant" => {
+                let v = next_val(&mut args, "--manifest-variant")?;
+                cfg.manifest_variant = Some(ManifestVariant::parse(&v).ok_or_else(|| {
+                    format!("--manifest-variant: unknown variant {v:?} (MR1, MRA, MG, MC or MCL)")
+                })?);
+            }
+            "--custom-updater-inplace" => cfg.custom_updater_inplace = true,
+            "--expect-signature-failure" => cfg.expect_signature_failure = true,
             "--launch-during" => {
                 cfg.launch_during = Some(
                     next_val(&mut args, "--launch-during")?.replace('\\', "/"),

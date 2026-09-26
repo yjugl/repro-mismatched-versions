@@ -18,6 +18,9 @@ pub enum UpdaterSource {
     Stock(PathBuf),
     /// `--custom-updater <path>` (runs as `updater-custom.exe`).
     Custom(PathBuf),
+    /// `--custom-updater <path> --custom-updater-inplace` (H1): copied over
+    /// `install\updater.exe` and run from there.
+    CustomInPlace(PathBuf),
 }
 
 pub struct Environment {
@@ -38,7 +41,7 @@ impl Environment {
     pub fn probe(src: &UpdaterSource, from: &Manifest, to: &Manifest, from_label: &str, to_label: &str) -> Environment {
         let exe = match src {
             UpdaterSource::None => None,
-            UpdaterSource::Stock(p) | UpdaterSource::Custom(p) => Some(p.as_path()),
+            UpdaterSource::Stock(p) | UpdaterSource::Custom(p) | UpdaterSource::CustomInPlace(p) => Some(p.as_path()),
         };
         let ps = powershell_probe(exe);
         let get = |k: &str| ps.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
@@ -60,6 +63,10 @@ impl Environment {
                 });
                 let kind = match src {
                     UpdaterSource::Custom(_) => format!("custom (--custom-updater, runs as updater-custom.exe{origin})"),
+                    UpdaterSource::CustomInPlace(_) => format!(
+                        "custom, in place (--custom-updater-inplace, copied over install\\updater.exe{origin}; \
+                         the FROM reference's updater.exe is this build)"
+                    ),
                     _ => format!("stock (updater.exe of the FROM base{origin})"),
                 };
                 let version = match (get("FileVersion"), get("ProductVersion")) {
