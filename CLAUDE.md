@@ -170,7 +170,15 @@ swap): in a failed session, an *executed* `FINISH REMOVEFILE FILE.moz-backup`
 whose restore worked, followed by an executed `FINISH ... FILE` whose restore
 worked, is a hit too (`Hit::via` names the `REMOVEFILE` line): a pre-fix
 updater's forward-order `Finish` put the stale backup back over this run's
-backup of FILE and then restored it. Reverse order (156+) cannot match.
+backup of FILE and then restored it. H6-run exclusion (M17): not when
+FILE's action was executed before the `remove`'s `EXECUTE` (a complete MAR's
+precomplete `REMOVEFILE firefox.exe` ahead of MC's line, whose reverse
+`FINISH` comes after the `remove`'s): the backup moved was this run's own.
+Also from H6-run (M19): `--pause-at commit:FILE --hold-draft` before a
+new binary is only a note on a re-written MAR (`--manifest-variant` /
+`--apply-*`), and a stray that cannot start at the pause because
+`firefox.exe` is absent (a complete MAR's precomplete `REMOVEFILE` moved it
+to its backup) is recorded (`PauseInfo::stray_start_error`), not an error.
 
 I1 (S5, disk full): `--install-root <DIR>` (`updater::set_install_root`,
 `install_path(run_dir)` / `install_parent`) puts an attempt's `install\`

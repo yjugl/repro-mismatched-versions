@@ -411,6 +411,10 @@ pub struct PauseInfo {
     pub probe: Option<(String, String)>,
     /// `--hold-at-trigger FILE`: (FILE, result) of the open taken while suspended.
     pub hold_at_trigger: Option<(String, String)>,
+    /// H6-run (M19): the stray could not be started (e.g. `firefox.exe`
+    /// absent: a complete MAR's precomplete `REMOVEFILE firefox.exe` moved it
+    /// to its backup and its `add` has not been committed yet).
+    pub stray_start_error: Option<String>,
 }
 
 impl PauseInfo {
@@ -439,7 +443,13 @@ impl PauseInfo {
         if self.trigger_ms.is_some() && !self.stray_mode {
             s.push_str(&format!("\n    no stray launched at the pause; suspended {} ms", self.suspended_ms));
         }
-        if self.trigger_ms.is_some() && self.stray_mode {
+        if let (Some(_), Some(e)) = (self.trigger_ms, &self.stray_start_error) {
+            s.push_str(&format!(
+                "
+    stray NOT started ({e}): no firefox.exe to run at the pause, so no stamp; suspended {} ms",
+                self.suspended_ms
+            ));
+        } else if self.trigger_ms.is_some() && self.stray_mode {
             let stamp = match (&self.stamp, self.stamp_ms) {
                 (Some(st), Some(ms)) => format!("yes, {} at +{ms}ms, updater suspended", st.version),
                 _ => "NO (none within 20 s while suspended)".to_string(),
@@ -1385,6 +1395,7 @@ fn launch_during_update_inner(
             stamp_ms: None,
             stray_exited: None,
             stray_alive_at_resume: false,
+            stray_start_error: None,
             suspended_ms: 0,
             commit_release: None,
             stray_mode: spec.launches_stray(),
@@ -1495,47 +1506,58 @@ fn launch_during_update_inner(
                 // above) replace the stray; with --no-stray (H4-run) there is none.
             } else {
                 // 3. Launch the stray; wait up to 20 s for its stamp.
-                let mut ff = match firefox_command(&firefox, &install_dir, &profile_dir).spawn() {
-                    Ok(ff) => ff,
+                let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+                let mut ff = match spawned {
+                    Ok(ff) => Some(ff),
+                    // H6-run (M19): firefox.exe absent at the pause (moved to
+                    // its backup by a precomplete REMOVEFILE, add not committed):
+                    // recorded, and the update goes on without a stray.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !firefox.exists() => {
+                        println!("    pause: firefox.exe absent, no stray started ({e})");
+                        info.stray_start_error = Some(format!("firefox.exe absent: {e}"));
+                        None
+                    }
                     Err(e) => {
                         let _ = resume_process(pid);
                         return fail(&mut updater_proc, format!("start stray firefox.exe: {e}"));
                     }
                 };
-                watch = StampWatch::new(&profile_dir, &update_log);
-                let stamp_deadline = Instant::now() + Duration::from_secs(20);
-                loop {
-                    if let Some(st) = Stamp::read(&profile_dir) {
-                        watch.poll_tagged(" [updater suspended]");
-                        info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
-                        info.stamp = Some(st);
-                        break;
-                    }
-                    if let Ok(Some(status)) = ff.try_wait() {
-                        info.stray_exited = Some(status.code().unwrap_or(-1));
-                        // A stamp written just before the exit.
+                if let Some(ff) = ff.as_mut() {
+                    watch = StampWatch::new(&profile_dir, &update_log);
+                    let stamp_deadline = Instant::now() + Duration::from_secs(20);
+                    loop {
                         if let Some(st) = Stamp::read(&profile_dir) {
                             watch.poll_tagged(" [updater suspended]");
                             info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
                             info.stamp = Some(st);
+                            break;
                         }
-                        break;
+                        if let Ok(Some(status)) = ff.try_wait() {
+                            info.stray_exited = Some(status.code().unwrap_or(-1));
+                            // A stamp written just before the exit.
+                            if let Some(st) = Stamp::read(&profile_dir) {
+                                watch.poll_tagged(" [updater suspended]");
+                                info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
+                                info.stamp = Some(st);
+                            }
+                            break;
+                        }
+                        if Instant::now() >= stamp_deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
                     }
-                    if Instant::now() >= stamp_deadline {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
 
-                // 4. --stray-exit kill: kill it before the updater resumes.
-                if spec.stray_exit == StrayExit::Kill {
-                    kill_tree(ff.id());
-                    let _ = ff.wait();
-                    crashreporter_found |= kill_firefox_in(&install_dir);
-                    thread::sleep(Duration::from_millis(500));
+                    // 4. --stray-exit kill: kill it before the updater resumes.
+                    if spec.stray_exit == StrayExit::Kill {
+                        kill_tree(ff.id());
+                        let _ = ff.wait();
+                        crashreporter_found |= kill_firefox_in(&install_dir);
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
                 }
-                info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
-                stray = Some(ff);
+                stray = ff;
             }
 
             // 5. Release the blocked commit (commit:FILE), then resume; only

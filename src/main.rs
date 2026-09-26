@@ -487,7 +487,12 @@ OPTIONS:
                           (failed: 7) and the updater rolls back after the
                           stray stamped. FILE must come after both binaries
                           (any FILE with --no-stray: no stray, e.g. commit:
-                          xul.dll = an EXECUTE failure before firefox.exe).
+                          xul.dll = an EXECUTE failure before firefox.exe;
+                          on a re-written MAR, --manifest-variant / --apply-*,
+                          only a note: M19, MCL + commit:omni.ja). A stray
+                          that cannot start (firefox.exe absent at the pause,
+                          moved to its backup by a complete MAR's precomplete
+                          REMOVEFILE) is recorded and the update goes on.
                           Partials from 155 on end with firefox.exe, so for a
                           failure after it use --complete-update, e.g.
                           --complete-update --pause-at commit:browser/omni.ja
@@ -1821,10 +1826,20 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 })?;
                 // With --no-stray (H4-run: a pure EXECUTE failure) no stray stamps, so
                 // any FILE is fine, e.g. commit:xul.dll = an EXECUTE failure before firefox.exe.
+                // H6-run (M19): on a re-written MAR (--manifest-variant, --apply-*)
+                // a pause before a new binary's commit is the point of the test (the
+                // stray must *not* find a --to firefox.exe): a note, not an error.
+                let rewritten =
+                    cfg.manifest_variant.is_some() || !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty();
                 if cfg.hold_draft && !cfg.no_stray {
                     for b in updater::NEW_BINARIES {
                         if let Some(bi) = idx(b) {
-                            if i <= bi {
+                            if i <= bi && rewritten {
+                                println!(
+                                    "--pause-at commit:{f} (#{i}) with --hold-draft comes before {b} (#{bi}) in the \
+                                     re-written manifest: the stray runs before {b}'s commit, which never happens"
+                                );
+                            } else if i <= bi {
                                 return Err(format!(
                                     "--pause-at commit:{f} (#{i}) with --hold-draft must come after {b} (#{bi}) in updatev3.manifest"
                                 ));

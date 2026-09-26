@@ -29,7 +29,12 @@
 //! no rename failure in its window), followed by an executed `FINISH ... FILE`
 //! whose restore worked too. A hit with `via` set. In reverse order (156+) the
 //! `remove`'s `FINISH` comes after FILE's, which is then restored from this
-//! run's own backup: no hit.
+//! run's own backup: no hit. H6-run (M17): no swap either when FILE's
+//! action was executed *before* the `remove`'s `EXECUTE` (a complete MAR's
+//! precomplete `REMOVEFILE firefox.exe` ahead of MC's inserted line):
+//! `backup_create(FILE)` had already replaced any stale backup with this
+//! run's own, so the `remove` moved and its `FINISH` put back this run's
+//! backup, and FILE's restore is a genuine rollback.
 //!
 //! Staged updates never create or restore backups (`sStagedUpdate`), so a
 //! session whose WORKING DIRECTORY differs from its INSTALLATION DIRECTORY is
@@ -188,6 +193,9 @@ pub fn scan_text(text: &str) -> LogScan {
     // Forward-order swap: FILE -> the `FINISH REMOVEFILE FILE.moz-backup`
     // line (text, 1-based number) whose restore put the stale backup back.
     let mut swapped: Vec<(String, String)> = Vec::new();
+    // H6-run: FILEs (lowercase) whose `REMOVEFILE FILE.moz-backup` executed
+    // after FILE's own action: the backup it moved was this run's.
+    let mut own_moved: HashSet<String> = HashSet::new();
     if !msgs.is_empty() {
         out.sessions = 1;
     }
@@ -212,6 +220,7 @@ pub fn scan_text(text: &str) -> LogScan {
             seen_session_start = true;
             executed.clear();
             swapped.clear();
+            own_moved.clear();
             install_dir = None;
             staged = false;
             last_step = None;
@@ -239,6 +248,13 @@ pub fn scan_text(text: &str) -> LogScan {
             continue;
         }
         if let Some(f) = action_file(m, "EXECUTE") {
+            if m.starts_with("EXECUTE REMOVEFILE ") {
+                if let Some(base) = f.strip_suffix(".moz-backup") {
+                    if executed.contains(base) {
+                        own_moved.insert(base.to_ascii_lowercase());
+                    }
+                }
+            }
             executed.insert(f);
             continue;
         }
@@ -261,7 +277,7 @@ pub fn scan_text(text: &str) -> LogScan {
                     pending.push(Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: Some(via) });
                 }
                 if m.starts_with("FINISH REMOVEFILE ") {
-                    if let Some(base) = f.strip_suffix(".moz-backup") {
+                    if let Some(base) = f.strip_suffix(".moz-backup").filter(|b| !own_moved.contains(&b.to_ascii_lowercase())) {
                         swapped.push((base.to_ascii_lowercase(), format!("line {}: {m}", i + 1)));
                     }
                 }
