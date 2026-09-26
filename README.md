@@ -236,6 +236,28 @@ every failure line:
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50
 ```
 
+### The real UI (S10)
+
+Two options look at what a user would see instead of the headless message
+box. `--callback-profile same` points the updater's own callback (the
+Firefox it restarts after the update) at the stray's profile; the harness
+then watches that callback from the updater's start, waits for it to end
+(up to 15 s, before a kept stray is killed), closes its message box and
+reports `DOWNGRADE BLOCK` / `PROFILE LOCKED` / .... `--relaunch-visible`
+runs the `--relaunch-check` (or `--relaunch <RUN>`) relaunch without
+`--headless`: the downgrade window ("You've launched an older version of
+Firefox", a Gecko `MozillaDialogClass` window) is found on the process tree,
+its text read through UI Automation and closed by the harness (= Exit, never
+"Create New Profile"). Visible Firefox windows appear on the desktop; don't
+click them.
+
+```powershell
+# D1 with the callback on the stray's profile (D2a: --stray-exit keep)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same
+# D1, relaunched with the real UI
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible
+```
+
 ### Killed during cleanup, then a second update (S2)
 
 `--kill-at-discard FILE` kills `updater.exe` inside its final cleanup

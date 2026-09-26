@@ -62,6 +62,8 @@ pub struct Outcome {
     pub stray_before: Option<StrayBeforeInfo>,
     /// `--scanner <ms>` (G15): the security-software-like scanner's opens.
     pub scanner: Option<crate::scanner::ScannerInfo>,
+    /// `--callback-profile same` (G16, O3): what the updater's callback did.
+    pub callback: Option<CallbackInfo>,
 }
 
 /// `--staged` (G10): a staged update as Firefox runs it on Windows
@@ -760,13 +762,17 @@ pub fn launch_during_update(
     // --scanner (G15): started by the inner function just before the updater,
     // stopped by the updater's exit; collected here whichever path ran.
     let mut scan_slot: Option<crate::scanner::Scanner> = None;
+    // --callback-profile same (G16): watched from the updater's start.
+    let mut cb_slot: Option<CallbackWatch> = None;
     let r = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
-        stray_before, pause, kill, staged, injections, expected, scanner, &mut scan_slot,
+        stray_before, pause, kill, staged, injections, expected, scanner, &mut scan_slot, &mut cb_slot,
     );
     let scan = scan_slot.map(|s| s.finish());
+    let cb = cb_slot.map(|w| w.finish());
     let mut o = r?;
+    o.callback = cb;
     if let Some(mut info) = scan {
         info.correlate(&run_dir.join("patch").join("update.log"), &run_dir.join("install"));
         o.scanner = Some(info);
@@ -989,6 +995,7 @@ fn launch_during_update_inner(
     expected: &ExpectedStamps,
     scanner: Option<u64>,
     scan_slot: &mut Option<crate::scanner::Scanner>,
+    cb_slot: &mut Option<CallbackWatch>,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -1178,6 +1185,16 @@ fn launch_during_update_inner(
     if let Some(s) = scan_slot.as_ref() {
         s.set_updater(updater_proc.id());
     }
+    if callback == Some(CallbackProfile::Same) && kill.is_none() {
+        *cb_slot = Some(CallbackWatch::start(updater_proc.id()));
+    }
+    // Before the teardown kills Firefox: let the callback run to its end (a
+    // closed message box) while the stray, if kept, is still alive.
+    let settle_callback = |cb: &Option<CallbackWatch>| {
+        if let Some(w) = cb {
+            w.settle(CALLBACK_SETTLE);
+        }
+    };
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
@@ -1294,6 +1311,7 @@ fn launch_during_update_inner(
             });
         drop(held);
         watch.hold(Duration::from_millis(1500));
+        settle_callback(cb_slot);
         end_stray_before(&mut sb_proc, &mut sb_info);
         let crashreporter_found = kill_firefox_in(&install_dir);
         cleanup_firefox_registrations(&install_dir);
@@ -1518,6 +1536,7 @@ fn launch_during_update_inner(
         drop(held);
         drop(oplock);
         watch.hold(Duration::from_millis(1500));
+        settle_callback(cb_slot);
         if let Some(mut ff) = stray {
             kill_tree(ff.id());
             let _ = ff.wait();
@@ -1608,6 +1627,7 @@ fn launch_during_update_inner(
         }
 
         watch.hold(Duration::from_millis(1500));
+        settle_callback(cb_slot);
         if let Ok(mut ff) = firefox_proc {
             kill_tree(ff.id());
             let _ = ff.wait();
@@ -1664,6 +1684,7 @@ fn launch_during_update_inner(
     drop(held);
 
     watch.hold(Duration::from_millis(1500));
+    settle_callback(cb_slot);
     if let Ok(mut ff) = firefox_proc {
         kill_tree(ff.id());
         let _ = ff.wait();
@@ -1940,6 +1961,7 @@ fn finish_classify(
         staged: None,
         stray_before: None,
         scanner: None,
+        callback: None,
     })
 }
 
@@ -2524,6 +2546,13 @@ pub struct Relaunch {
     pub stamp_before: Option<Stamp>,
     pub stamp_after: Option<Stamp>,
     pub crashreporter: bool,
+    /// `--relaunch-visible` (G16, O5): run without `--headless`.
+    pub visible: bool,
+    /// Visible: the downgrade window, `class: title` plus its UI Automation
+    /// text (then closed by the harness).
+    pub window: Option<String>,
+    /// Visible: every other visible Gecko top-level window seen (`class: title`).
+    pub windows: Vec<String>,
 }
 
 impl Relaunch {
@@ -2532,8 +2561,18 @@ impl Relaunch {
         let exit = self.exit.map(|c| c.to_string()).unwrap_or_else(|| "killed at timeout".into());
         let out = self.stdout.trim();
         let out = if out.is_empty() { "(nothing captured)".to_string() } else { out.replace('\n', "\n      ") };
+        let ui = if self.visible {
+            format!(
+                "  window: {}\n  other windows: {}\n",
+                self.window.as_deref().unwrap_or("(none)"),
+                if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") }
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "relaunch: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n  output: {out}\n",
+            "relaunch{}: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n{ui}  output: {out}\n",
+            if self.visible { " (visible, no --headless)" } else { "" },
             self.verdict.label(),
             self.elapsed_ms,
             if self.crashreporter { ", crashreporter.exe seen" } else { "" },
@@ -2545,7 +2584,12 @@ impl Relaunch {
 }
 
 const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// `--callback-profile same`: longest wait for the callback after the updater.
+const CALLBACK_SETTLE: Duration = Duration::from_secs(15);
 const LOCKOUT_MESSAGE: &str = "last used with a newer version";
+/// Title of the non-headless downgrade window (`profileDowngrade.xhtml`,
+/// "You've launched an older version of Firefox"; the apostrophe is U+2019).
+const DOWNGRADE_TITLE: &str = "launched an older version";
 /// Launch with `DETACHED_PROCESS` so a Firefox that attaches to the parent
 /// console cannot bypass the piped handles. Flip if B4 shows empty stdout.
 const RELAUNCH_DETACHED: bool = false;
@@ -2560,6 +2604,23 @@ pub fn relaunch_on_profile(
     extra_args: &[&str],
     timeout: Option<Duration>,
 ) -> Result<Relaunch, String> {
+    relaunch_on_profile_ui(install_dir, profile_dir, extra_args, timeout, false)
+}
+
+/// `relaunch_on_profile`, optionally `visible` (G16, O5: `--relaunch-visible`):
+/// no `--headless`, plus `--wait-for-browser` so the launcher process waits
+/// for the browser (keeps the process tree and its exit code, as headless
+/// does implicitly). The non-headless downgrade UI is a Gecko window
+/// (`profileDowngrade.xhtml`), not a message box: it is found by class and
+/// title, its text read through UI Automation, then closed (WM_CLOSE = the
+/// dialog's cancel = "quit", never "Create New Profile").
+pub fn relaunch_on_profile_ui(
+    install_dir: &Path,
+    profile_dir: &Path,
+    extra_args: &[&str],
+    timeout: Option<Duration>,
+    visible: bool,
+) -> Result<Relaunch, String> {
     use std::os::windows::process::CommandExt;
     use std::sync::mpsc;
 
@@ -2569,7 +2630,8 @@ pub fn relaunch_on_profile(
 
     let mut cmd = Command::new(&firefox);
     cmd.current_dir(install_dir)
-        .args(["--headless", "--new-instance", "--profile", &profile_dir.to_string_lossy()])
+        .arg(if visible { "--wait-for-browser" } else { "--headless" })
+        .args(["--new-instance", "--profile", &profile_dir.to_string_lossy()])
         .args(extra_args)
         .env("MOZ_NO_REMOTE", "1")
         .stdin(Stdio::null())
@@ -2598,6 +2660,9 @@ pub fn relaunch_on_profile(
     // errors) through a MessageBoxW, which blocks until dismissed: capture its
     // text and close it, then keep waiting for the exit.
     let mut dialog: Option<String> = None;
+    let mut window: Option<String> = None;
+    let mut windows: Vec<String> = Vec::new();
+    let mut window_closed: Vec<usize> = Vec::new();
     let exit = loop {
         match proc.try_wait() {
             Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
@@ -2612,6 +2677,26 @@ pub fn relaunch_on_profile(
                 dialog = Some(t);
             }
             close_dialog(hwnd);
+        }
+        if visible {
+            for (hwnd, class, title) in find_moz_windows(proc.id()) {
+                if title.contains(DOWNGRADE_TITLE) {
+                    if !window_closed.contains(&hwnd) {
+                        window_closed.push(hwnd);
+                        if window.is_none() {
+                            let text = uia_text(hwnd, Duration::from_secs(15))
+                                .unwrap_or_else(|e| format!("(text not read: {e})"));
+                            window = Some(format!("{class}: {title} | text: {text}"));
+                        }
+                    }
+                    close_dialog(hwnd);
+                } else {
+                    let w = format!("{class}: {title}");
+                    if !title.trim().is_empty() && !windows.contains(&w) {
+                        windows.push(w);
+                    }
+                }
+            }
         }
         thread::sleep(Duration::from_millis(100));
     };
@@ -2639,7 +2724,7 @@ pub fn relaunch_on_profile(
     }
 
     let stamp_after = Stamp::read(profile_dir);
-    let dialog_lockout = dialog.as_deref().is_some_and(|d| d.contains(LOCKOUT_MESSAGE));
+    let dialog_lockout = dialog.as_deref().is_some_and(|d| d.contains(LOCKOUT_MESSAGE)) || window.is_some();
     let verdict = match exit {
         _ if dialog_lockout && stamp_after == stamp_before && !crashreporter => RelaunchVerdict::Lockout,
         None => RelaunchVerdict::Started,
@@ -2655,7 +2740,7 @@ pub fn relaunch_on_profile(
     };
     let verdict = if crashreporter && verdict == RelaunchVerdict::Started { RelaunchVerdict::Crashed } else { verdict };
 
-    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter })
+    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter, visible, window, windows })
 }
 
 /// Create `profile_dir` (if needed) with the harness `user.js`.
@@ -3010,6 +3095,290 @@ fn close_dialog(hwnd: usize) {
     unsafe {
         PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_CLOSE, 0, 0);
     }
+}
+
+/// `--relaunch-visible` (G16, O5): visible top-level Gecko windows
+/// (`MozillaDialogClass` / `MozillaWindowClass`) owned by `pid` or one of its
+/// descendants: `(hwnd, class, title)`.
+fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Search {
+        pids: Vec<u32>,
+        found: Vec<(usize, String, String)>,
+    }
+    unsafe extern "system" fn top(h: HWND, l: LPARAM) -> BOOL {
+        let s = &mut *(l as *mut Search);
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(h, &mut owner);
+        if s.pids.contains(&owner) && IsWindowVisible(h) != 0 {
+            let mut buf = [0u16; 512];
+            let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+            let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if class == "MozillaDialogClass" || class == "MozillaWindowClass" {
+                let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+                let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                s.found.push((h as usize, class, title));
+            }
+        }
+        1
+    }
+    let mut s = Search { pids: process_tree(pid), found: Vec::new() };
+    unsafe {
+        EnumWindows(Some(top), &mut s as *mut Search as LPARAM);
+    }
+    s.found
+}
+
+/// The accessible names under `hwnd`, via UI Automation in a Windows
+/// PowerShell child (best effort, `timeout`): the text of a Gecko window,
+/// which has no Win32 child controls. Joined with " | ".
+fn uia_text(hwnd: usize, timeout: Duration) -> Result<String, String> {
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes; \
+         $e = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); \
+         $names = @(); \
+         foreach ($i in 1..5) {{ \
+           $all = $e.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition); \
+           $names = @($all | ForEach-Object {{ $_.Current.Name }} | Where-Object {{ $_ -and $_.Trim() }}); \
+           if ($names.Count -ge 3) {{ break }}; Start-Sleep -Milliseconds 500 \
+         }}; \
+         $names | Select-Object -Unique | ForEach-Object {{ $_.Trim() }}"
+    );
+    let mut child = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start powershell: {e}"))?;
+    let mut out = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(o) = out.as_mut() {
+            let _ = std::io::Read::read_to_end(o, &mut buf);
+        }
+        buf
+    });
+    if wait_with_timeout(&mut child, timeout).is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("UI Automation timed out after {} s", timeout.as_secs()));
+    }
+    let bytes = reader.join().unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let parts: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("UI Automation returned no names".to_string());
+    }
+    Ok(parts.join(" | "))
+}
+
+/// One top-level `firefox.exe` launched by the updater's callback.
+pub struct CallbackProc {
+    pub pid: u32,
+    /// Milliseconds from the updater's start to the first sight.
+    pub seen_ms: u64,
+    /// Exit code and the ms (from the updater's start) it was seen; `None` =
+    /// still running at the teardown (killed by it).
+    pub exit: Option<(i32, u64)>,
+}
+
+/// `--callback-profile same` (G16, O3): what the updater's own callback
+/// `firefox.exe` (on the stray's `ffprofile/`) did: the processes, the
+/// startup message boxes it showed (text, then closed by the harness), and
+/// how the wait ended.
+#[derive(Default)]
+pub struct CallbackInfo {
+    pub procs: Vec<CallbackProc>,
+    /// `(+ms, "title: text")` of each message box seen (then closed).
+    pub dialogs: Vec<(u64, String)>,
+    /// Updater exit seen at (ms from its start).
+    pub updater_exit_ms: Option<u64>,
+    pub settle: String,
+}
+
+impl CallbackInfo {
+    pub fn verdict(&self) -> &'static str {
+        let d = |pat: &str| self.dialogs.iter().any(|(_, t)| t.contains(pat));
+        if self.procs.is_empty() {
+            "NOT LAUNCHED"
+        } else if d(LOCKOUT_MESSAGE) {
+            "DOWNGRADE BLOCK"
+        } else if d("already running") {
+            "PROFILE LOCKED"
+        } else if !self.dialogs.is_empty() {
+            "OTHER DIALOG"
+        } else if self.procs.iter().any(|p| p.exit.is_none()) {
+            "RUNNING (started)"
+        } else {
+            "EXITED"
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut s = format!("callback (--callback-profile same, on ffprofile/): {}\n", self.verdict());
+        for p in &self.procs {
+            s.push_str(&format!(
+                "  pid {} seen at +{}ms (updater exit at {}): {}\n",
+                p.pid,
+                p.seen_ms,
+                self.updater_exit_ms.map_or("?".to_string(), |ms| format!("+{ms}ms")),
+                match p.exit {
+                    Some((code, ms)) => format!("exited {code} at +{ms}ms"),
+                    None => "still running at the teardown (killed)".to_string(),
+                }
+            ));
+        }
+        for (ms, t) in &self.dialogs {
+            s.push_str(&format!("  dialog at +{ms}ms (closed by the harness): {t}\n"));
+        }
+        s.push_str(&format!("  wait: {}\n", self.settle));
+        s
+    }
+}
+
+/// Watches the updater's direct `firefox.exe` children (the callback; a
+/// headless launcher waits for its browser, so the tree holds) from the
+/// updater's start, on a thread polling every 20 ms: records them, their
+/// exits, and closes any message box they show.
+pub struct CallbackWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shared: std::sync::Arc<std::sync::Mutex<CallbackInfo>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CallbackWatch {
+    pub fn start(updater_pid: u32) -> CallbackWatch {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(CallbackInfo::default()));
+        let start = Instant::now();
+        let (stop2, shared2) = (stop.clone(), shared.clone());
+        let thread = thread::spawn(move || {
+            let mut handles: Vec<(u32, usize)> = Vec::new();
+            let mut closed: Vec<usize> = Vec::new();
+            let mut updater_h =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, updater_pid) } as usize;
+            while !stop2.load(Ordering::Relaxed) {
+                let ms = start.elapsed().as_millis() as u64;
+                if updater_h != 0 {
+                    let mut code = 0u32;
+                    if unsafe { GetExitCodeProcess(updater_h as HANDLE, &mut code) } != 0 && code != 259 {
+                        shared2.lock().unwrap().updater_exit_ms = Some(ms);
+                        unsafe { CloseHandle(updater_h as HANDLE) };
+                        updater_h = 0;
+                    }
+                }
+                for (pid, ppid, name) in process_entries() {
+                    if ppid == updater_pid && name.eq_ignore_ascii_case("firefox.exe") && !handles.iter().any(|(p, _)| *p == pid) {
+                        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+                        handles.push((pid, h as usize));
+                        shared2.lock().unwrap().procs.push(CallbackProc { pid, seen_ms: ms, exit: None });
+                    }
+                }
+                for (pid, h) in &handles {
+                    let mut info = shared2.lock().unwrap();
+                    let Some(p) = info.procs.iter_mut().find(|p| p.pid == *pid) else { continue };
+                    if p.exit.is_some() {
+                        continue;
+                    }
+                    let mut code = 0u32;
+                    if *h != 0 && unsafe { GetExitCodeProcess(*h as HANDLE, &mut code) } != 0 && code != 259 {
+                        p.exit = Some((code as i32, ms));
+                        continue;
+                    }
+                    drop(info);
+                    if let Some((hwnd, t)) = find_dialog(*pid) {
+                        if !closed.contains(&hwnd) {
+                            closed.push(hwnd);
+                            shared2.lock().unwrap().dialogs.push((ms, t));
+                        }
+                        close_dialog(hwnd);
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            for (_, h) in handles {
+                if h != 0 {
+                    unsafe { CloseHandle(h as HANDLE) };
+                }
+            }
+            if updater_h != 0 {
+                unsafe { CloseHandle(updater_h as HANDLE) };
+            }
+        });
+        CallbackWatch { stop, shared, thread: Some(thread) }
+    }
+
+    /// After the updater exited: wait until every callback process exited
+    /// (its message boxes closed by the thread), or none appeared within 3 s
+    /// of this call, or `timeout`. Returns before the harness's teardown.
+    pub fn settle(&self, timeout: Duration) {
+        let t0 = Instant::now();
+        let how = loop {
+            {
+                let info = self.shared.lock().unwrap();
+                if !info.procs.is_empty() && info.procs.iter().all(|p| p.exit.is_some()) {
+                    break format!("every callback process exited ({} ms after the updater's exit)", t0.elapsed().as_millis());
+                }
+                if info.procs.is_empty() && t0.elapsed() >= Duration::from_secs(3) {
+                    break "no callback process seen within 3 s of the updater's exit".to_string();
+                }
+            }
+            if t0.elapsed() >= timeout {
+                break format!("timed out after {} s with a callback still running", timeout.as_secs());
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        self.shared.lock().unwrap().settle = how;
+    }
+
+    pub fn finish(mut self) -> CallbackInfo {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        std::mem::take(&mut *self.shared.lock().unwrap())
+    }
+}
+
+/// Every process: `(pid, parent pid, exe file name)` (one Toolhelp snapshot).
+fn process_entries() -> Vec<(u32, u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
 }
 
 /// Kill `firefox.exe` and `crashreporter.exe` processes whose image path is under `install_dir`.

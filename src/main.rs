@@ -50,6 +50,8 @@ struct Config {
     relaunch: Option<PathBuf>,
     swap_test: bool,
     relaunch_check: bool,
+    /// `--relaunch-visible` (G16, O5): the relaunch without `--headless`.
+    relaunch_visible: bool,
     split_dirty: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
@@ -132,6 +134,7 @@ impl Default for Config {
             relaunch: None,
             swap_test: false,
             relaunch_check: false,
+            relaunch_visible: false,
             split_dirty: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
@@ -207,6 +210,12 @@ OPTIONS:
                           runs on (forwarded as --headless --new-instance --profile,
                           with MOZ_NO_REMOTE=1). separate = <run>/cbprofile;
                           same = the attempt's <run>/ffprofile  [default: separate]
+                          With same, the callback is watched from the updater's
+                          start (G16, O3): the harness waits up to 15 s after the
+                          updater's exit for it to end (before killing a kept
+                          stray), closes and records its message boxes, and
+                          reports DOWNGRADE BLOCK / PROFILE LOCKED / ... (report
+                          and profile-status.txt).
     --scan-logs <PATH>... Scan update.logs for the signature of a stale
                           .moz-backup restored by a rollback (G2), then
                           stop (no download/prepare). PATHs are files, or
@@ -235,6 +244,16 @@ OPTIONS:
                           --allow-downgrade control on a profile copy. Adds
                           -LOCKOUT to the snapshot name. Exit 0 if at least one
                           LOCKOUT was reproduced (instead of one DAMAGED).
+    --relaunch-visible    With --relaunch-check or --relaunch <RUN>: relaunch
+                          without --headless (plus --wait-for-browser, so the
+                          launcher keeps the process tree), i.e. the real UI.
+                          The downgrade window (a Gecko window titled `You've
+                          launched an older version of Firefox`, found by
+                          EnumWindows on the process tree) is recorded (class,
+                          title, UI Automation text) and closed by the harness
+                          (= Exit, never `Create New Profile`): LOCKOUT. A
+                          normal start opens a visible browser window, killed
+                          at the 20 s timeout (STARTED). Do not click anything.
     --split-dirty         In the sweep report and tallies, show an UPDATED-DIRTY
                           attempt whose only residue is updater.exe moved to
                           tobedeleted\\ (the in-place updater's own in-use exe,
@@ -566,6 +585,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 ));
             }
         }
+    }
+    if cfg.relaunch_visible && !cfg.relaunch_check && cfg.relaunch.is_none() {
+        return Err("--relaunch-visible requires --relaunch-check or --relaunch <RUN>".to_string());
     }
     if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
         return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
@@ -959,7 +981,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             std::fs::remove_dir_all(&probe).map_err(|e| format!("clean {}: {e}", probe.display()))?;
         }
         updater::copy_profile(&dir.join("ffprofile"), &probe)?;
-        let r = updater::relaunch_on_profile(&dir.join("install"), &probe, &[], None)?;
+        let r = updater::relaunch_on_profile_ui(&dir.join("install"), &probe, &[], None, cfg.relaunch_visible)?;
         print!("{}", r.render());
         let _ = std::fs::remove_dir_all(&probe);
         return Ok(ExitCode::SUCCESS);
@@ -1726,7 +1748,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             // Relaunch before the snapshot rename, so the install path still
             // matches the stamp's LastPlatformDir.
             if cfg.relaunch_check && ahead {
-                relaunch_check(&run_dir, &mut outcome)?;
+                relaunch_check(&run_dir, &mut outcome, cfg.relaunch_visible)?;
             }
             let mut buf = match &chain_out {
                 Some(c) => format!("{}{}", c.prefix, report(&format!("{run_name} [{}]", c.last_step.replace("step", "step ")), &outcome, cfg.split_dirty)),
@@ -1983,14 +2005,14 @@ fn report_damaged(
 
 /// `--relaunch-check` on `run_dir/install` + `ffprofile/` (before the snapshot
 /// rename), plus the `--allow-downgrade` control on a copy after a LOCKOUT.
-fn relaunch_check(run_dir: &std::path::Path, outcome: &mut updater::Outcome) -> Result<(), String> {
+fn relaunch_check(run_dir: &std::path::Path, outcome: &mut updater::Outcome, visible: bool) -> Result<(), String> {
     let install = run_dir.join("install");
-    let r = updater::relaunch_on_profile(&install, &run_dir.join("ffprofile"), &[], None)?;
+    let r = updater::relaunch_on_profile_ui(&install, &run_dir.join("ffprofile"), &[], None, visible)?;
     if r.verdict == updater::RelaunchVerdict::Lockout {
         let copy = run_dir.join("ffprofile-allow-downgrade");
         updater::remove_tree_retry(&copy)?;
         updater::copy_profile(&run_dir.join("ffprofile"), &copy)?;
-        outcome.relaunch_control = Some(updater::relaunch_on_profile(&install, &copy, &["--allow-downgrade"], None)?);
+        outcome.relaunch_control = Some(updater::relaunch_on_profile_ui(&install, &copy, &["--allow-downgrade"], None, visible)?);
     }
     outcome.relaunch = Some(r);
     Ok(())
@@ -2072,7 +2094,7 @@ fn run_chain(
 
     // 1. Step 1's verdicts and records.
     if cfg.relaunch_check && step1.profile.verdict == profile::ProfileVerdict::Ahead {
-        relaunch_check(run_dir, &mut step1)?;
+        relaunch_check(run_dir, &mut step1, cfg.relaunch_visible)?;
     }
     let mut buf = report(&format!("{run_name} [step 1]"), &step1, cfg.split_dirty);
     let step1_dir = run_dir.join("step1");
@@ -2116,7 +2138,7 @@ fn run_chain(
             // An intermediate step (step 2 of 3): its verdicts and records.
             let prev_no = step_no - 1;
             if cfg.relaunch_check && prev.profile.verdict == profile::ProfileVerdict::Ahead {
-                relaunch_check(run_dir, &mut prev)?;
+                relaunch_check(run_dir, &mut prev, cfg.relaunch_visible)?;
             }
             buf.push_str(&report(&format!("{run_name} [step {prev_no}]"), &prev, cfg.split_dirty));
             let dir = run_dir.join(format!("step{prev_no}"));
@@ -2390,6 +2412,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     if let Some(sc) = &o.scanner {
         let _ = write!(s, "    {}", indent(&sc.render(false), "    "));
     }
+    if let Some(cb) = &o.callback {
+        let _ = write!(s, "    {}", indent(&cb.render(), "    "));
+    }
     let _ = writeln!(s, "    {}", profile_line(o));
     let _ = write!(s, "    {}", indent(&o.log_scan.render(), "    "));
     if let Some(r) = &o.relaunch {
@@ -2452,6 +2477,9 @@ fn profile_status_text(o: &updater::Outcome) -> String {
     }
     if let Some(p) = &o.pause {
         s.push_str(&format!("  {}\n", p.render()));
+    }
+    if let Some(cb) = &o.callback {
+        s.push_str(&format!("  {}", indent(&cb.render(), "  ")));
     }
     if let Some(r) = &o.relaunch {
         s.push_str(&format!("  {}", indent(&r.render(), "  ")));
@@ -2902,6 +2930,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--swap-test" => cfg.swap_test = true,
             "--relaunch-check" => cfg.relaunch_check = true,
+            "--relaunch-visible" => cfg.relaunch_visible = true,
             "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,

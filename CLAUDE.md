@@ -51,6 +51,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at fir
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig  # G13 S7: no callback lock; 156 moves the running exe to tobedeleted\ and restores S (DAMAGED); 152/155 (--hold xul.dll.sig) cannot, S left
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --pause-at firefox.exe --hold-at-trigger firefox.exe.moz-backup  # G13 S7: backup held without FILE_SHARE_DELETE through Finish(OK): firefox.exe.moz-backup left (R2)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -256,7 +258,13 @@ building blocks.
   --profile <run>/cbprofile` (or `ffprofile` with `--callback-profile same`) so
   it never touches the developer's real profiles. Downgrade additions:
   `StampWatch` (when the stray stamped the profile), `relaunch_on_profile()`
-  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED`), `suspend_process()` /
+  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED`; `relaunch_on_profile_ui()`
+  with `--relaunch-visible`: no `--headless`, `--wait-for-browser` so the
+  launcher keeps the tree, the Gecko downgrade window found by
+  `find_moz_windows`, its text via UI Automation, closed = Exit),
+  `CallbackWatch` (`--callback-profile same`: the updater's direct
+  `firefox.exe` children, their message boxes and exits, waited for before
+  the teardown), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
   resume), the `--hold` file handle, and `DraftOplock` (`--pause-at
   commit:FILE` / `--hold-draft`: an RH oplock on `FILE.moz-draft` whose break
