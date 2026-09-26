@@ -15,20 +15,28 @@ pub fn build_agent() -> ureq::Agent {
         .build()
 }
 
+/// Directory holding `version`'s update MARs: `releases/<version>/update/<plat>/en-US`,
+/// or, with `candidates = Some(N)`, the release candidate
+/// `candidates/<version>-candidates/build<N>/update/<plat>/en-US` (published
+/// there days before `releases/`).
+fn update_dir(version: &str, platform: &str, candidates: Option<u32>) -> String {
+    match candidates {
+        None => format!("https://ftp.mozilla.org/pub/firefox/releases/{version}/update/{platform}/en-US"),
+        Some(n) => format!(
+            "https://ftp.mozilla.org/pub/firefox/candidates/{version}-candidates/build{n}/update/{platform}/en-US"
+        ),
+    }
+}
+
 /// e.g. `https://ftp.mozilla.org/pub/firefox/releases/153.0/update/win64/en-US/firefox-152.0.6-153.0.partial.mar`
-pub fn partial_mar_url(from: &str, to: &str, platform: &str) -> String {
-    format!(
-        "https://ftp.mozilla.org/pub/firefox/releases/{to}/update/{platform}/en-US/\
-         firefox-{from}-{to}.partial.mar"
-    )
+/// (`candidates`: see `update_dir`; the partial lives beside the TO complete MAR).
+pub fn partial_mar_url(from: &str, to: &str, platform: &str, candidates: Option<u32>) -> String {
+    format!("{}/firefox-{from}-{to}.partial.mar", update_dir(to, platform, candidates))
 }
 
 /// e.g. `https://ftp.mozilla.org/pub/firefox/releases/152.0.6/update/win64/en-US/firefox-152.0.6.complete.mar`
-pub fn complete_mar_url(version: &str, platform: &str) -> String {
-    format!(
-        "https://ftp.mozilla.org/pub/firefox/releases/{version}/update/{platform}/en-US/\
-         firefox-{version}.complete.mar"
-    )
+pub fn complete_mar_url(version: &str, platform: &str, candidates: Option<u32>) -> String {
+    format!("{}/firefox-{version}.complete.mar", update_dir(version, platform, candidates))
 }
 
 pub fn validate_build_id(s: &str) -> Result<(), String> {

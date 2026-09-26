@@ -21,6 +21,7 @@ cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-lau
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
 cargo run --release -- --no-callback             # omit updater callback args (not the real flow, but can expose different timing)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
+cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --prepare-only  # TO complete + partial from candidates/157.0-candidates/build1/ (G1)
 cargo run --release -- --nightly --version 155.0a1 --from 20260728095222 --to 20260728214328  # nightly builds by build ID
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
 cargo run --release -- --interrupt-test             # kill updater mid-update, verify Firefox starts + updates still apply (bug 2060275)
@@ -108,7 +109,8 @@ building blocks.
   prepare phase (downloads + extraction) to build the reference trees it
   classifies against.
 - **`mozilla.rs`** — release and nightly MAR download URLs (release:
-  version+platform-keyed; nightly: build-ID+version+platform-keyed, directory
+  version+platform-keyed, TO side optionally from
+  `candidates/<to>-candidates/build<N>/` with `--candidates <N>`; nightly: build-ID+version+platform-keyed, directory
   derived from the build ID timestamp) and the `ureq` downloader (writes `.part`
   then renames; skips existing non-empty files).
 - **`mar.rs`** — minimal MAR-format reader. `build_signed_base()` extracts a
@@ -212,6 +214,9 @@ building blocks.
 downloads/                     complete (from + to) + partial MARs
 install-base/firefox-<from>/   pristine signed "from" build (release mode)
 install-base/firefox-<to>/     pristine signed "to" reference build (release mode)
+install-base/firefox-<to>-build<N>/  same, from a release candidate (--candidates N;
+                               its MARs are cached as downloads/firefox-<to>-build<N>.complete.mar
+                               and firefox-<from>-<to>-build<N>.partial.mar)
 install-base/firefox-nightly-<buildid>/  pristine signed nightly build (nightly mode)
 install-base/firefox-*.manifest.tsv   size+sha256 fingerprints of each base (cached)
 work/<run>/                    per-attempt install/ + patch/ + ffprofile/ (stray's

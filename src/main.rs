@@ -51,6 +51,9 @@ struct Config {
     block_draft: Option<String>,
     nightly: bool,
     version: Option<String>,
+    /// `--candidates <N>`: TO complete + partial MARs from
+    /// `candidates/<to>-candidates/build<N>/` instead of `releases/<to>/`.
+    candidates: Option<u32>,
 }
 
 impl Default for Config {
@@ -95,6 +98,7 @@ impl Default for Config {
             block_draft: None,
             nightly: false,
             version: None,
+            candidates: None,
         }
     }
 }
@@ -117,6 +121,11 @@ OPTIONS:
                           (e.g. 20260728214328). Requires --version.
     --version <VER>       Nightly version string (e.g. 155.0a1).
                           Required with --nightly; ignored without.
+    --candidates <N>      Take the TO complete MAR and the partial from the release
+                          candidate candidates/<to>-candidates/build<N>/ instead of
+                          releases/<to>/ (FROM still comes from releases/). Cached
+                          as firefox-<to>-build<N>.* / install-base/firefox-<to>-build<N>/.
+                          Not with --nightly or --tc-partial.
     --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,5000,6000,7000,8000,9000,10000,12000]
                           0 = adaptive: poll update.log and launch at the EXECUTE boundary
     --iterations <N>      Iterations per delay         [default: 2]
@@ -348,21 +357,35 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if cfg.tc_partial {
             return Err("--tc-partial is not supported in nightly mode".to_string());
         }
+        if cfg.candidates.is_some() {
+            return Err("--candidates is not supported in nightly mode".to_string());
+        }
+    }
+    if cfg.candidates.is_some() && cfg.tc_partial {
+        return Err("--candidates cannot be combined with --tc-partial".to_string());
     }
 
     let nv = cfg.version.as_deref();
+
+    // Cache key of everything TO-side (complete + partial MAR, reference base,
+    // manifest): `157.0-build1` with --candidates, so a later `releases/` run
+    // never silently reuses a candidate build (or vice versa).
+    let to_key = match cfg.candidates {
+        Some(n) => format!("{}-build{n}", cfg.to),
+        None => cfg.to.clone(),
+    };
 
     let (from_label, to_label) = if cfg.nightly {
         let v = nv.unwrap();
         (format!("nightly {v} ({})", cfg.from), format!("nightly {v} ({})", cfg.to))
     } else {
-        (cfg.from.clone(), cfg.to.clone())
+        (cfg.from.clone(), to_key.clone())
     };
 
     let from_complete_url = if cfg.nightly {
         mozilla::nightly_complete_mar_url(&cfg.from, nv.unwrap(), &cfg.platform)
     } else {
-        mozilla::complete_mar_url(&cfg.from, &cfg.platform)
+        mozilla::complete_mar_url(&cfg.from, &cfg.platform, None)
     };
     let from_complete_mar = downloads.join(if cfg.nightly {
         format!("firefox-nightly-{}.complete.mar", cfg.from)
@@ -373,12 +396,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let to_complete_url = if cfg.nightly {
         mozilla::nightly_complete_mar_url(&cfg.to, nv.unwrap(), &cfg.platform)
     } else {
-        mozilla::complete_mar_url(&cfg.to, &cfg.platform)
+        mozilla::complete_mar_url(&cfg.to, &cfg.platform, cfg.candidates)
     };
     let to_complete_mar = downloads.join(if cfg.nightly {
         format!("firefox-nightly-{}.complete.mar", cfg.to)
     } else {
-        format!("firefox-{}.complete.mar", cfg.to)
+        format!("firefox-{}.complete.mar", to_key)
     });
 
     let install_base_path = if cfg.nightly {
@@ -389,7 +412,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let to_base = if cfg.nightly {
         install_base_root.join(format!("firefox-nightly-{}", cfg.to))
     } else {
-        install_base_root.join(format!("firefox-{}", cfg.to))
+        install_base_root.join(format!("firefox-{}", to_key))
     };
     let from_manifest_path = if cfg.nightly {
         install_base_root.join(format!("firefox-nightly-{}.manifest.tsv", cfg.from))
@@ -399,7 +422,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let to_manifest_path = if cfg.nightly {
         install_base_root.join(format!("firefox-nightly-{}.manifest.tsv", cfg.to))
     } else {
-        install_base_root.join(format!("firefox-{}.manifest.tsv", cfg.to))
+        install_base_root.join(format!("firefox-{}.manifest.tsv", to_key))
     };
 
     let agent = mozilla::build_agent();
@@ -438,8 +461,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             )
         } else {
             (
-                mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform),
-                format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to),
+                mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform, cfg.candidates),
+                format!("firefox-{}-{}.partial.mar", cfg.from, to_key),
             )
         };
         println!("Partial MAR ({} -> {}):", from_label, to_label);
@@ -593,8 +616,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 )
             } else {
                 (
-                    mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform),
-                    format!("firefox-{}-{}.partial.mar", cfg.from, cfg.to),
+                    mozilla::partial_mar_url(&cfg.from, &cfg.to, &cfg.platform, cfg.candidates),
+                    format!("firefox-{}-{}.partial.mar", cfg.from, to_key),
                 )
             };
             let path = downloads.join(filename);
@@ -1825,6 +1848,13 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
+            "--candidates" => {
+                cfg.candidates = Some(
+                    next_val(&mut args, "--candidates")?
+                        .parse()
+                        .map_err(|_| "bad --candidates (expected a build number, e.g. 1)".to_string())?,
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }

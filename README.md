@@ -30,6 +30,10 @@ Common options:
 # Different version pair
 cargo run --release -- --from 152.0.6 --to 153.0
 
+# TO from a release candidate (candidates/157.0-candidates/build1/) before it
+# reaches releases/; cached as firefox-157.0-build1.* / install-base/firefox-157.0-build1/
+cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1
+
 # Only fetch + extract the assets, then stop
 cargo run --release -- --prepare-only
 
@@ -54,7 +58,9 @@ Run `cargo run --release -- --help` for the full list.
    extract it in-process — parse the MAR index and xz-decompress every entry —
    yielding the exact signed release tree, then write `update-settings.ini`.
 2. **Download the partial MAR** from the releases server, e.g.
-   `https://ftp.mozilla.org/pub/firefox/releases/153.0/update/win64/en-US/firefox-152.0.6-153.0.partial.mar`.
+   `https://ftp.mozilla.org/pub/firefox/releases/153.0/update/win64/en-US/firefox-152.0.6-153.0.partial.mar`
+   (with `--candidates <N>`, the partial and the TO complete MAR come from
+   `candidates/<to>-candidates/build<N>/update/...` instead).
 3. **Build the "to" reference tree.** Download a second complete MAR (the target
    version) and extract it the same way, then fingerprint both trees
    (size + SHA-256 per file, cached to `.manifest.tsv` files). These two
