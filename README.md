@@ -224,6 +224,17 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --c
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1 --relaunch-check
 ```
 
+With `--chain`, `--staged` makes step 2 a staged update (see below; step 1
+stays the killed non-staged one), and `--chain-next <TO>-<TO2>` adds a step 3
+after `--chain same|complete`: the partial to the next version, non-staged,
+with the installed updater, judged like `--chain-mar`'s step 2. The failure
+triggers then apply to step 3; its records go to `<snapshot>\step3\`. This is
+S2 (d), the complete fallback staged and then the next update failing:
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check
+```
+
 ### Staged updates
 
 `--staged` runs a staged update the way Firefox does on Windows: first the

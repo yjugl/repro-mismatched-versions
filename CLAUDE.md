@@ -45,6 +45,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --n
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --iterations 1  # G7 K1: kill the updater in Finish(OK) before xul.dll.moz-backup is deleted: 4 backups left (K2: firefox.exe; `first` with --complete-update)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --iterations 1 --relaunch-check  # G8: K1, TO stamps ffprofile, same partial again with the installed 157 updater: DAMAGED + AHEAD + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1  # G8: step 2 = next-version partial (third reference tree), DRAFT failure
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check  # G9-run S2 (d): staged complete step 2 carries the 4 backups, step 3 DRAFT failure restores them: DAMAGED + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty  # G10: staging into install\updated\ (pid -1), then the replace request (0/replace): UPDATED-DIRTY (only the running updater in tobedeleted\)
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -87,7 +88,11 @@ are step-2 triggers. Step 1's records go to `<snapshot>/step1/`, step 2's to
 `step2/`, both reports to `chain.txt`; the snapshot name/state, top-level
 `patch/` and relaunch are step 2's. `--chain-mar` judges step 2 against
 (TO, TO2) and lists matches-neither files that are at FROM. Chain exit code =
-every chain ran end to end.
+every chain ran end to end. G9-run: `--staged` with `--chain` makes step 2
+staged (`chain_step2(.., staged, ..)` -> `run_staged`), and `--chain-next
+<TO>-<TO2>` (after `--chain same|complete`) adds a non-staged step 3 on the
+TO -> TO2 partial (`ChainCtx.steps`); the triggers then belong to step 3,
+step 2's records (with `stage/`) go to `step2/`, step 3's to `step3/`.
 
 G10: `--staged` (`updater::run_staged`, `StagedInfo`) runs the staging call
 (`3 <patch> <install> <install>\updated first -1`, no callback, cwd
@@ -98,7 +103,7 @@ FROM `updater.exe` as `install\tobedeleted\rep<guid>` (`install.bak` could
 not be deleted), so a success is `UPDATED-DIRTY (only tobedeleted\updater.exe)`
 with `--split-dirty`. Staged sessions (updater source, `sStagedUpdate`) skip
 DRAFT and create no backups (`--block-draft` refused); `--corrupt-source`
-fails staging in EXECUTE (`failed: 4`, no replace). Not with `--chain` yet.
+fails staging in EXECUTE (`failed: 4`, no replace). With `--chain`: step 2.
 
 G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
 a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
@@ -223,7 +228,7 @@ building blocks.
   `launch_during_update` after staging, and `InjectionReport` (failure phase,
   `BackupFate` per planted backup) filled in after the updater exits.
   G7/G8: `KillAtDiscard`/`KillInfo` (`--kill-at-discard`) and
-  `chain_step2()` / `corrupt_installed()` (`--chain` step 2). G10:
+  `chain_step2()` / `corrupt_installed()` (`--chain` steps 2 and 3). G10:
   `run_staged()` / `StagedInfo` (`--staged`).
 
 ### Four non-obvious design decisions (read these before "fixing" them)
@@ -292,7 +297,7 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                --stale-backup/--block-draft/--corrupt-source add stale-backup.txt;
                                every snapshot has environment.txt (G3);
                                --kill-at-discard adds kill-at-discard.txt;
-                               --chain adds step1/ + step2/ (update.log,
+                               --chain adds step1/ + step2/ [+ step3/] (update.log,
                                update.status, profile-status.txt, ...) and chain.txt;
                                --staged adds stage/ (staging update.log/.status) and staged.txt
 work/swap/                     --swap-test tree, profile, swap-test.txt and

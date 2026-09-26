@@ -615,16 +615,20 @@ pub fn launch_during_update(
     Ok(o)
 }
 
-/// `--chain` (G8) step 2: run the tree's own (installed) `updater.exe` on
-/// `mar_file`, in place and non-staged like step 1 (same callback args), with
-/// no stray, on the existing `run_dir/install` (step 1's tree, `ffprofile/`
-/// stamped by TO in between). `patch/` is recreated (step 1's copies must be
-/// saved first). `injections` are the step-2 failure triggers (`--block-draft`,
-/// `--corrupt-source` built against the installed files); `from_manifest` /
-/// `to_manifest` / `expected` are step 2's references.
+/// `--chain` (G8) step 2 (and G9-run's step 3): run the tree's own
+/// (installed) `updater.exe` on `mar_file`, in place and non-staged like step
+/// 1 (same callback args), with no stray, on the existing `run_dir/install`
+/// (step 1's tree, `ffprofile/` stamped by TO in between). `patch/` is
+/// recreated (the previous step's copies must be saved first). `injections`
+/// are this step's failure triggers (`--block-draft`, `--corrupt-source` built
+/// against the installed files); `from_manifest` / `to_manifest` / `expected`
+/// are this step's references. `staged` (`--staged` with `--chain`): staging
+/// then the replace request, as `--staged` (`run_staged`; its staging log in
+/// `run_dir/stage/`).
 pub fn chain_step2(
     run_dir: &Path,
     mar_file: &Path,
+    staged: bool,
     callback: Option<CallbackProfile>,
     injections: &Injections,
     from_manifest: &Manifest,
@@ -652,6 +656,31 @@ pub fn chain_step2(
         fs::write(&path, b"bug1681745-repro --block-draft\r\n")
             .map_err(|e| format!("--block-draft: write {}: {e}", path.display()))?;
         held.push(HeldFile::open(&install_dir, &draft_rel, "--block-draft")?);
+    }
+
+    if staged {
+        let (info, exit, crashreporter_found) = run_staged(
+            &install_dir, &patch_dir, run_dir, &updater, &firefox, callback, held, from_manifest, to_manifest, &[],
+        )?;
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            "<no stray launched (--chain step, --staged)>".to_string(), crashreporter_found,
+            false, false, expected, None,
+        )?;
+        o.staged = Some(info);
+        if !injections.corrupt_sources.is_empty() {
+            apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
+        }
+        if injections.active() {
+            o.injections = Some(injection_report(
+                &install_dir,
+                &run_dir.join("stage").join("update.log"),
+                injections,
+                from_manifest,
+                to_manifest,
+            ));
+        }
+        return Ok(o);
     }
 
     let mut args: Vec<String> = vec![
@@ -685,7 +714,7 @@ pub fn chain_step2(
 
     let mut o = finish_classify(
         from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
-        "<no stray launched (--chain step 2)>".to_string(), crashreporter_found,
+        "<no stray launched (--chain step)>".to_string(), crashreporter_found,
         false, false, expected, None,
     )?;
     if !injections.corrupt_sources.is_empty() {
