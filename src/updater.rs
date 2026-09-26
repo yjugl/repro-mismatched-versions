@@ -56,6 +56,79 @@ pub struct Outcome {
     pub log_scan: crate::logscan::LogScan,
     /// `--kill-at-discard`: where the updater was killed and what it left.
     pub kill: Option<KillInfo>,
+    /// `--staged` (G10): the staging step and the replace request.
+    pub staged: Option<StagedInfo>,
+}
+
+/// `--staged` (G10): a staged update as Firefox runs it on Windows
+/// (`ApplyUpdate` in `toolkit/xre/nsUpdateDriver.cpp`): first the staging
+/// call (`<install>\updater.exe 3 <patch> <install> <install>\updated first -1`,
+/// no callback: the updater copies the install to `updated\` and applies the
+/// MAR there, writing `applied`), then, on the next startup, the replace
+/// request (`... first <pid>/replace <cwd> <firefox.exe> [args]`: `install` ->
+/// `install.bak`, `install.bak\updated` -> `install`, `install.bak` deleted).
+pub struct StagedInfo {
+    pub stage_cmd: String,
+    pub stage_exit: i32,
+    pub stage_status: String,
+    pub stage_ms: u64,
+    /// Verdict on `install\updated\` right after staging (content vs TO).
+    pub staged_verdict: String,
+    /// Files at TO / at FROM / matching neither / missing in `updated\`.
+    pub staged_counts: Option<(usize, usize, usize, usize)>,
+    /// Non-TO files of `updated\` (stale, corrupt, missing), for the report.
+    pub staged_off: Vec<String>,
+    /// `.moz-backup` / `.moz-draft` files in `updated\` after staging.
+    pub staged_backups: Vec<String>,
+    pub staged_drafts: Vec<String>,
+    /// The replace request: (command, exit, update.status, ms). `None` = not
+    /// run (staging did not write `applied`).
+    pub replace: Option<(String, i32, String, u64)>,
+    /// After the replace: `install.bak` (the old install) still present, and
+    /// `install\updated\` still present.
+    pub bak_left: bool,
+    pub updated_left: bool,
+    /// Last `update.log` line of the replace request.
+    pub replace_last_log: Option<String>,
+}
+
+impl StagedInfo {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "staging: exit={} status={} ({} ms)\n  cmd: {}\n",
+            self.stage_exit, self.stage_status, self.stage_ms, self.stage_cmd
+        ));
+        s.push_str(&format!("staged tree (install\\updated\\ after staging): {}", self.staged_verdict));
+        if let Some((to, from, neither, missing)) = self.staged_counts {
+            s.push_str(&format!(" ({to} at TO or unchanged, {from} at FROM, {neither} matching neither, {missing} missing)"));
+        }
+        s.push('\n');
+        for f in &self.staged_off {
+            s.push_str(&format!("  staged NOT-TO : {f}\n"));
+        }
+        for f in &self.staged_backups {
+            s.push_str(&format!("  staged BACKUP : updated\\{f}\n"));
+        }
+        for f in &self.staged_drafts {
+            s.push_str(&format!("  staged DRAFT  : updated\\{f}\n"));
+        }
+        match &self.replace {
+            None => s.push_str("replace request: not run (staging did not write `applied`)\n"),
+            Some((cmd, exit, status, ms)) => {
+                s.push_str(&format!("replace request: exit={exit} status={status} ({ms} ms)\n  cmd: {cmd}\n"));
+                if let Some(l) = &self.replace_last_log {
+                    s.push_str(&format!("  last update.log line: {l}\n"));
+                }
+                s.push_str(&format!(
+                    "  after the swap: install.bak {}, install\\updated\\ {}\n",
+                    if self.bak_left { "LEFT" } else { "removed" },
+                    if self.updated_left { "LEFT" } else { "absent" }
+                ));
+            }
+        }
+        s
+    }
 }
 
 /// `--stale-backup FILE[=SRC]`: a `FILE.moz-backup` planted after staging and
@@ -515,21 +588,25 @@ pub fn launch_during_update(
     no_stray: bool,
     pause: Option<&PauseSpec>,
     kill: Option<&KillAtDiscard>,
+    staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let mut o = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
-        pause, kill, injections, expected,
+        pause, kill, staged, injections, expected,
     )?;
     if !injections.corrupt_sources.is_empty() {
         apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
     }
     if injections.active() {
+        // --staged: the failure triggers act on the staging step, whose log
+        // was saved to stage\ before the replace request overwrote it.
+        let log = if staged { run_dir.join("stage").join("update.log") } else { run_dir.join("patch").join("update.log") };
         o.injections = Some(injection_report(
             &run_dir.join("install"),
-            &run_dir.join("patch").join("update.log"),
+            &log,
             injections,
             from_manifest,
             to_manifest,
@@ -703,6 +780,7 @@ fn launch_during_update_inner(
     no_stray: bool,
     pause: Option<&PauseSpec>,
     kill: Option<&KillAtDiscard>,
+    staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
@@ -781,6 +859,21 @@ fn launch_during_update_inner(
         fs::write(&path, b"bug1681745-repro --block-draft\r\n")
             .map_err(|e| format!("--block-draft: write {}: {e}", path.display()))?;
         held.push(HeldFile::open(&install_dir, &draft_rel, "--block-draft")?);
+    }
+
+    // --- --staged (G10): staging, then the replace request; no stray -------
+    if staged {
+        let ignore: Vec<&str> = if custom_updater.is_some() { vec!["updater-custom.exe"] } else { Vec::new() };
+        let (info, exit, crashreporter_found) = run_staged(
+            &install_dir, &patch_dir, run_dir, &updater, &firefox, callback, held, from_manifest, to_manifest, &ignore,
+        )?;
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            "<no stray launched (--staged)>".to_string(), crashreporter_found,
+            custom_updater.is_some(), force_fail, expected, None,
+        )?;
+        o.staged = Some(info);
+        return Ok(o);
     }
 
     // --- Start the updater ------------------------------------------------
@@ -1285,6 +1378,141 @@ fn launch_during_update_inner(
     Ok(o)
 }
 
+/// `--staged` (G10): run the staging call, save its `update.log` /
+/// `update.status` to `run_dir\stage\`, classify `install\updated\`, and if
+/// staging wrote `applied`, run the replace request (with the callback args,
+/// as Firefox's restart does), then tear down the callback. `held` (the
+/// `--block-draft` handle) is released when staging exits. Both calls run
+/// with `run_dir` as the working directory, not the install (the replace
+/// renames the install directory; the updater also chdirs to System32).
+/// Returns (info, exit code of the last call, crashreporter seen).
+fn run_staged(
+    install_dir: &Path,
+    patch_dir: &Path,
+    run_dir: &Path,
+    updater: &Path,
+    firefox: &Path,
+    callback: Option<CallbackProfile>,
+    held: Vec<HeldFile>,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    ignore: &[&str],
+) -> Result<(StagedInfo, i32, bool), String> {
+    let updated = install_dir.join("updated");
+    let base_args = |pid: &str| -> Vec<String> {
+        vec![
+            "3".to_string(),
+            patch_dir.to_string_lossy().into_owned(),
+            install_dir.to_string_lossy().into_owned(),
+            updated.to_string_lossy().into_owned(),
+            "first".to_string(),
+            pid.to_string(),
+        ]
+    };
+    let cmdline = |args: &[String]| format!("{} {}", updater.display(), args.join(" "));
+    let run = |args: &[String], timeout: Duration| -> Result<(i32, u64), String> {
+        let start = Instant::now();
+        let mut proc = Command::new(updater)
+            .current_dir(run_dir)
+            .args(args)
+            .env("MOZ_NO_REMOTE", "1")
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", updater.display()))?;
+        let exit = wait_with_timeout(&mut proc, timeout).unwrap_or_else(|| {
+            let _ = proc.kill();
+            let _ = proc.wait();
+            -1
+        });
+        Ok((exit, start.elapsed().as_millis() as u64))
+    };
+    let read_status = || {
+        fs::read_to_string(patch_dir.join("update.status"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "<missing>".to_string())
+    };
+
+    // 1. Staging (Firefox: restart = false -> pid "-1", argc 7, no callback).
+    let stage_args = base_args("-1");
+    println!("    staged: staging into install\\updated\\ ...");
+    let (stage_exit, stage_ms) = run(&stage_args, Duration::from_secs(300))?;
+    drop(held);
+    let stage_status = read_status();
+    println!("    staged: staging exit={stage_exit} status={stage_status} ({stage_ms} ms)");
+    let stage_dir = run_dir.join("stage");
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("create {}: {e}", stage_dir.display()))?;
+    for f in ["update.log", "update.status"] {
+        let _ = fs::copy(patch_dir.join(f), stage_dir.join(f));
+    }
+
+    let (staged_verdict, staged_counts, staged_off, staged_backups, staged_drafts) = if updated.is_dir() {
+        let r = from_manifest.classify(to_manifest, &updated, false, ignore)?;
+        let backups = find_backups(&updated)?;
+        let drafts = find_drafts(&updated)?;
+        let verdict = if r.is_clean_updated() && backups.is_empty() && drafts.is_empty() {
+            "STAGED (every file at TO, no residue)"
+        } else if r.is_clean_updated() {
+            "STAGED-DIRTY (every file at TO, with residue)"
+        } else if r.is_clean_rolledback() {
+            "NOT STAGED (every file at FROM)"
+        } else {
+            "STAGED-MIXED (not uniformly TO)"
+        };
+        let mut off: Vec<String> = Vec::new();
+        off.extend(r.stale.iter().map(|f| format!("{f} (at FROM)")));
+        off.extend(r.corrupt.iter().map(|f| format!("{f} (matches neither)")));
+        off.extend(r.destroyed.iter().map(|f| format!("{f} (missing)")));
+        let counts = (r.updated.len() + r.unchanged.len(), r.stale.len(), r.corrupt.len(), r.destroyed.len());
+        (verdict.to_string(), Some(counts), off, backups, drafts)
+    } else {
+        ("install\\updated\\ absent".to_string(), None, Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let mut info = StagedInfo {
+        stage_cmd: cmdline(&stage_args),
+        stage_exit,
+        stage_status: stage_status.clone(),
+        stage_ms,
+        staged_verdict,
+        staged_counts,
+        staged_off,
+        staged_backups,
+        staged_drafts,
+        replace: None,
+        bak_left: false,
+        updated_left: false,
+        replace_last_log: None,
+    };
+    if !stage_status.starts_with("applied") {
+        let crashreporter_found = kill_firefox_in(install_dir);
+        return Ok((info, stage_exit, crashreporter_found));
+    }
+
+    // 2. The replace request (Firefox: restart = true, isStaged = true ->
+    // "<pid>/replace" + callback). The harness is not the caller Firefox, so
+    // the pid part is 0 (NS_tatoi("0/replace") = 0: no wait), like the
+    // non-staged calls' wait-pid 0.
+    let mut replace_args = base_args("0/replace");
+    if let Some(mode) = callback {
+        push_callback_args(&mut replace_args, install_dir, firefox, run_dir, mode)?;
+    }
+    println!("    staged: replace request ...");
+    let (replace_exit, replace_ms) = run(&replace_args, Duration::from_secs(120))?;
+    let replace_status = read_status();
+    println!("    staged: replace exit={replace_exit} status={replace_status} ({replace_ms} ms)");
+    // Let the callback start (as the sweep's post-exit hold), then tear down.
+    thread::sleep(Duration::from_millis(1500));
+    let crashreporter_found = kill_firefox_in(install_dir);
+    cleanup_firefox_registrations(install_dir);
+    thread::sleep(Duration::from_millis(800));
+    let mut bak = install_dir.as_os_str().to_os_string();
+    bak.push(".bak");
+    info.bak_left = Path::new(&bak).exists();
+    info.updated_left = updated.exists();
+    info.replace_last_log = last_nonempty_line(&patch_dir.join("update.log"));
+    info.replace = Some((cmdline(&replace_args), replace_exit, replace_status, replace_ms));
+    Ok((info, replace_exit, crashreporter_found))
+}
+
 /// Tree state from a content report and the residue, plus whether an
 /// `UpdatedDirty` tree's only residue is `tobedeleted\updater.exe`.
 fn derive_tree_state(
@@ -1393,6 +1621,7 @@ fn finish_classify(
         injections: None,
         log_scan,
         kill: None,
+        staged: None,
     })
 }
 

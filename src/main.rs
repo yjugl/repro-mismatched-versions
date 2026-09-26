@@ -83,6 +83,9 @@ struct Config {
     chain: Option<ChainMode>,
     /// `--chain-mar <to>-<to2>`: the `<to>` part (must equal `--to`).
     chain_mar_from: Option<String>,
+    /// `--staged` (G10): a staged update (staging into `install\updated\`,
+    /// then the replace request), no stray.
+    staged: bool,
     nightly: bool,
     version: Option<String>,
     /// `--candidates <N>`: TO complete + partial MARs from
@@ -137,6 +140,7 @@ impl Default for Config {
             kill_at_discard: None,
             chain: None,
             chain_mar_from: None,
+            staged: false,
             nightly: false,
             version: None,
             candidates: None,
@@ -358,6 +362,25 @@ OPTIONS:
                           reference tree (install-base\\firefox-<TO2>\\): step 2's
                           tree against (TO, TO2), files matching neither but at
                           FROM are listed apart. Not with --nightly.
+    --staged              A staged update, as Firefox runs it (no stray): the
+                          staging call `updater.exe 3 <patch> <install>
+                          <install>\\updated first -1` (no callback; copies the
+                          install to updated\\ and applies the MAR there, status
+                          applied), then, if applied, the replace request `...
+                          first 0/replace <install> <install>\\firefox.exe
+                          <callback args>` (install -> install.bak, updated ->
+                          install). Reports the staged tree (updated\\ vs --to,
+                          with its .moz-backup/.moz-draft files) and classifies
+                          the install after the swap. Staging's update.log and
+                          update.status are kept in <snapshot>\\stage\\ (patch\\ is
+                          the replace's), the report in <snapshot>\\staged.txt.
+                          --stale-backup and --corrupt-source act on the staging
+                          step (staged sessions have no DRAFT phase and create
+                          no backups, so not --block-draft). Implies --delays 0;
+                          attempts are named staged-iter<N>. Not with --pause-at,
+                          --kill-at-discard/--chain, --hold, --launch-during,
+                          --lock-test, --interrupt-test, --windbgx or
+                          --simulate-removefile.
     --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -481,6 +504,28 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 return Err(format!(
                     "--kill-at-discard cannot be combined with {flag} (it needs an update that succeeds \
                      up to Finish, and launches no stray)"
+                ));
+            }
+        }
+    }
+    if cfg.staged {
+        for (set, flag) in [
+            (cfg.pause_at.is_some(), "--pause-at"),
+            (cfg.kill_at_discard.is_some(), "--kill-at-discard / --chain"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.windbgx, "--windbgx"),
+            (cfg.hold.is_some(), "--hold"),
+            // Staged sessions skip DRAFT (Draft() returns at once when
+            // sStagedUpdate) and create no backups, so a held draft is inert.
+            (cfg.block_draft.is_some(), "--block-draft (staging has no DRAFT phase; use --corrupt-source)"),
+            (cfg.launch_during.is_some(), "--launch-during"),
+            (cfg.simulate_removefile, "--simulate-removefile"),
+        ] {
+            if set {
+                return Err(format!(
+                    "--staged cannot be combined with {flag} (the staging updater works on a copy \
+                     in install\\updated\\ and no stray is launched)"
                 ));
             }
         }
@@ -1240,9 +1285,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
         hold_draft: cfg.hold_draft,
     });
-    // --pause-at and --kill-at-discard imply --delays 0.
+    // --pause-at, --kill-at-discard and --staged imply --delays 0.
     let delays: Vec<u64> =
-        if pause_spec.is_some() || kill_spec.is_some() { vec![0] } else { cfg.delays_ms.clone() };
+        if pause_spec.is_some() || kill_spec.is_some() || cfg.staged { vec![0] } else { cfg.delays_ms.clone() };
 
     let mar_file = if has_reorder || has_force_fail {
         let mut suffix = String::new();
@@ -1420,6 +1465,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                         format!("kill-{}-iter{iter}", k.label.replace('/', "_")),
                     ),
                 },
+                (None, None) if cfg.staged => ("staged".to_string(), format!("staged-iter{iter}")),
                 (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
                 (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
@@ -1443,6 +1489,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.no_stray,
                 pause_spec.as_ref(),
                 kill_spec.as_ref(),
+                cfg.staged,
                 &injections,
                 &expected,
             )?;
@@ -1509,6 +1556,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             if let Some(inj) = &outcome.injections {
                 let f = step_dir.join("stale-backup.txt");
                 if let Err(e) = std::fs::write(&f, format!("{}{}", inj.render(), outcome.log_scan.render())) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
+            if let Some(st) = &outcome.staged {
+                let f = status_file.with_file_name("staged.txt");
+                let text = format!(
+                    "{}final install: tree={state_suffix} status={} exit={}\n",
+                    st.render(),
+                    outcome.status,
+                    outcome.exit
+                );
+                if let Err(e) = std::fs::write(&f, text) {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
             }
@@ -2022,6 +2081,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     }
     if let Some(k) = &o.kill {
         let _ = write!(s, "    {}", indent(&k.render(), "    "));
+    }
+    if let Some(st) = &o.staged {
+        let _ = write!(s, "    {}", indent(&st.render(), "    "));
     }
     let _ = writeln!(s, "    {}", profile_line(o));
     let _ = write!(s, "    {}", indent(&o.log_scan.render(), "    "));
@@ -2602,6 +2664,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
+            "--staged" => cfg.staged = true,
             "--pause-at" => {
                 let v = next_val(&mut args, "--pause-at")?.replace('\\', "/");
                 cfg.pause_at = Some(if v == "new-binaries" {

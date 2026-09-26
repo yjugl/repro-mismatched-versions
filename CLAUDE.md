@@ -45,6 +45,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --n
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --iterations 1  # G7 K1: kill the updater in Finish(OK) before xul.dll.moz-backup is deleted: 4 backups left (K2: firefox.exe; `first` with --complete-update)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --iterations 1 --relaunch-check  # G8: K1, TO stamps ffprofile, same partial again with the installed 157 updater: DAMAGED + AHEAD + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1  # G8: step 2 = next-version partial (third reference tree), DRAFT failure
+cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty  # G10: staging into install\updated\ (pid -1), then the replace request (0/replace): UPDATED-DIRTY (only the running updater in tobedeleted\)
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -87,6 +88,17 @@ are step-2 triggers. Step 1's records go to `<snapshot>/step1/`, step 2's to
 `patch/` and relaunch are step 2's. `--chain-mar` judges step 2 against
 (TO, TO2) and lists matches-neither files that are at FROM. Chain exit code =
 every chain ran end to end.
+
+G10: `--staged` (`updater::run_staged`, `StagedInfo`) runs the staging call
+(`3 <patch> <install> <install>\updated first -1`, no callback, cwd
+`work/<run>`), saves its log/status to `<snapshot>/stage/`, classifies
+`install\updated\` against TO, then (status `applied` only) the replace
+request (`... first 0/replace` + callback args). The swap leaves the running
+FROM `updater.exe` as `install\tobedeleted\rep<guid>` (`install.bak` could
+not be deleted), so a success is `UPDATED-DIRTY (only tobedeleted\updater.exe)`
+with `--split-dirty`. Staged sessions (updater source, `sStagedUpdate`) skip
+DRAFT and create no backups (`--block-draft` refused); `--corrupt-source`
+fails staging in EXECUTE (`failed: 4`, no replace). Not with `--chain` yet.
 
 G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
 a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
@@ -211,7 +223,8 @@ building blocks.
   `launch_during_update` after staging, and `InjectionReport` (failure phase,
   `BackupFate` per planted backup) filled in after the updater exits.
   G7/G8: `KillAtDiscard`/`KillInfo` (`--kill-at-discard`) and
-  `chain_step2()` / `corrupt_installed()` (`--chain` step 2).
+  `chain_step2()` / `corrupt_installed()` (`--chain` step 2). G10:
+  `run_staged()` / `StagedInfo` (`--staged`).
 
 ### Four non-obvious design decisions (read these before "fixing" them)
 
@@ -280,7 +293,8 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                every snapshot has environment.txt (G3);
                                --kill-at-discard adds kill-at-discard.txt;
                                --chain adds step1/ + step2/ (update.log,
-                               update.status, profile-status.txt, ...) and chain.txt
+                               update.status, profile-status.txt, ...) and chain.txt;
+                               --staged adds stage/ (staging update.log/.status) and staged.txt
 work/swap/                     --swap-test tree, profile, swap-test.txt and
                                environment.txt (also written into work/interrupt*/
                                and the lock-test snapshot)

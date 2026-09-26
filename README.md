@@ -223,3 +223,22 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --c
 # K1, then 157.0b1 -> 157.0b2 with a DRAFT failure
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1 --relaunch-check
 ```
+
+### Staged updates
+
+`--staged` runs a staged update the way Firefox does on Windows: first the
+staging call (`updater.exe 3 <patch> <install> <install>\updated first -1`,
+no callback), which copies the install to `updated\` and applies the MAR
+there (status `applied`), then the replace request (`... first 0/replace
+<install> <install>\firefox.exe <callback args>`), which renames `install` to
+`install.bak`, moves `install.bak\updated` to `install` and deletes
+`install.bak`. The report (and `<snapshot>\staged.txt`) classifies
+`updated\` after staging against the TO tree, lists its `.moz-backup` /
+`.moz-draft` files, and classifies the install after the swap. Staging's
+`update.log` and `update.status` are kept in `<snapshot>\stage\`.
+`--stale-backup` and `--corrupt-source` act on the staging step. Staged
+sessions skip DRAFT and create no backups, so `--block-draft` is refused:
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty
+```
