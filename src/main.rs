@@ -1590,6 +1590,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 results[0] = "FAIL";
                 fail_count += 1;
             }
+            updater::StartupCheck::SpawnFailed(e) => {
+                println!("  FAIL: firefox.exe could not be started: {e}");
+                results[0] = "FAIL";
+                fail_count += 1;
+            }
         }
 
         // Test 2: Partial update recovery
@@ -2710,6 +2715,11 @@ fn report_damaged(
                     updater::StartupCheck::NoExe => {
                         println!("firefox.exe is missing from the tree
   -> cannot start (nothing to launch)");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    updater::StartupCheck::SpawnFailed(e) => {
+                        println!("firefox.exe could not be started: {e}
+  -> cannot start (Windows refused to load it)");
                         return Ok(ExitCode::SUCCESS);
                     }
                 }

@@ -2532,6 +2532,10 @@ pub enum StartupCheck {
     StillRunning,
     /// I2b-run: `firefox.exe` is not in the tree (nothing to launch).
     NoExe,
+    /// I3-run: `firefox.exe` is there but Windows refused to start it (e.g.
+    /// os error 14001, side-by-side configuration, when the CRT DLLs it
+    /// imports are missing from the tree): the error message.
+    SpawnFailed(String),
 }
 
 pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupCheck, String> {
@@ -2541,9 +2545,10 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     }
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(profile_dir)?;
-    let mut proc = firefox_command(&firefox, install_dir, profile_dir)
-        .spawn()
-        .map_err(|e| format!("start firefox.exe: {e}"))?;
+    let mut proc = match firefox_command(&firefox, install_dir, profile_dir).spawn() {
+        Ok(p) => p,
+        Err(e) => return Ok(StartupCheck::SpawnFailed(e.to_string())),
+    };
 
     // A startup error (e.g. "Platform version ... is not compatible" for an
     // exe/xul mismatch) is a blocking MessageBoxW even under --headless: close
