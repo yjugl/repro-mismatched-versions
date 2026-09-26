@@ -329,9 +329,29 @@ pub fn scan_file(path: &Path) -> Result<LogScan, String> {
     Ok(scan_text(&String::from_utf8_lossy(&bytes)))
 }
 
+/// Whether a directory walk of `--scan-logs` picks `p` (case-insensitive): a
+/// name ending with `update.log` (`update.log`, `last-update.log`,
+/// `iter3-update.log`, ...) or `update-elevated.log` (the elevated or
+/// service updater's log as Firefox keeps it: `update-elevated.log`,
+/// `last-update-elevated.log`, `backup-update-elevated.log`), or a `*.log` in a
+/// directory named `UpdateLogs` (the Maintenance Service's secure output,
+/// `<hash>.log`; I4, S3 VM collections).
+fn is_update_log(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()).map(|n| n.to_ascii_lowercase()) else {
+        return false;
+    };
+    if name.ends_with("update.log") || name.ends_with("update-elevated.log") {
+        return true;
+    }
+    name.ends_with(".log")
+        && p.parent()
+            .and_then(|d| d.file_name())
+            .and_then(|d| d.to_str())
+            .is_some_and(|d| d.eq_ignore_ascii_case("UpdateLogs"))
+}
+
 /// Expand `--scan-logs` arguments: files as given, directories searched
-/// recursively for files whose name ends with `update.log` (case-insensitive:
-/// `update.log`, `last-update.log`, `iter3-update.log`, ...). Sorted per directory.
+/// recursively for the update logs `is_update_log` accepts. Sorted per directory.
 pub fn collect_logs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)
@@ -342,11 +362,7 @@ pub fn collect_logs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for p in entries {
             if p.is_dir() {
                 walk(&p, out)?;
-            } else if p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with("update.log"))
-            {
+            } else if is_update_log(&p) {
                 out.push(p);
             }
         }

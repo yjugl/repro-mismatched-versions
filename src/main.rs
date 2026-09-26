@@ -346,7 +346,9 @@ OPTIONS:
     --scan-logs <PATH>... Scan update.logs for the signature of a stale
                           .moz-backup restored by a rollback (G2), then
                           stop (no download/prepare). PATHs are files, or
-                          directories searched recursively for *update.log.
+                          directories searched recursively for *update.log,
+                          *update-elevated.log and UpdateLogs\\*.log (the
+                          service's secure log, S3 VM collections).
                           Flags a `FINISH <ADD|PATCH|REMOVEFILE> FILE` line with no
                           `EXECUTE ... FILE` before it and no `backup_restore:
                           backup file doesn't exist: FILE.moz-backup` before the
