@@ -201,11 +201,31 @@ pub struct TreeReport {
     pub corrupt: Vec<String>,
     pub unchanged: Vec<String>,
     pub destroyed: Vec<String>,
+    /// `--corrupt-source`: files still holding the harness's own injected
+    /// content (FROM with one byte flipped). Reported apart, judged at-FROM.
+    pub injected: Vec<String>,
 }
 
 impl TreeReport {
+    /// Move each `corrupt` file whose content on disk (under `tree`) is its
+    /// injected hash to `injected`. `injected` keys are manifest keys
+    /// (`\`-separated). Returns whether anything moved.
+    pub fn mark_injected(&mut self, tree: &Path, injected: &[(String, FileHash)]) -> Result<bool, String> {
+        let mut moved = false;
+        for (key, want) in injected {
+            let Some(i) = self.corrupt.iter().position(|f| f.eq_ignore_ascii_case(key)) else {
+                continue;
+            };
+            if hash_file(&tree.join(key.replace('\\', "/")))? == *want {
+                self.injected.push(self.corrupt.remove(i));
+                moved = true;
+            }
+        }
+        Ok(moved)
+    }
+
     pub fn is_clean_updated(&self) -> bool {
-        self.stale.is_empty() && self.corrupt.is_empty() && self.destroyed.is_empty()
+        self.stale.is_empty() && self.injected.is_empty() && self.corrupt.is_empty() && self.destroyed.is_empty()
     }
 
     pub fn is_clean_rolledback(&self) -> bool {
@@ -256,6 +276,15 @@ impl TreeReport {
             "sha256 matches the FROM release: not updated (stale).",
             &self.stale,
         );
+        if !self.injected.is_empty() {
+            section(
+                &mut out,
+                "INJECTED (--corrupt-source)",
+                "The harness's own injected content: the FROM file with one byte flipped\n\
+                 before the updater started, left as it was. Judged at-FROM for the tree state.",
+                &self.injected,
+            );
+        }
         section(
             &mut out,
             &format!("AT TARGET VERSION ({to_label})"),

@@ -178,6 +178,12 @@ cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firef
 The report says whether each planted backup was `restored`, `discarded` or
 `left`, also written to `<snapshot>\stale-backup.txt`.
 
+`--corrupt-source FILE` is a more realistic trigger for partial MARs: it flips
+one byte of the installed `patch` target FILE, so the updater's source CRC
+check fails (`failed: 4`), in DRAFT for post-fix updaters and in EXECUTE
+(before FILE's backup) for pre-fix ones. The flipped file is reported as
+`INJECTED` and judged as at-FROM, so a clean rollback stays `ROLLBACK`.
+
 A successful restore logs nothing, so the evidence in `update.log` is an
 absence: a `FINISH <ADD|PATCH|REMOVEFILE> FILE` line with no `EXECUTE` line for
 FILE before it, and no `backup_restore: backup file doesn't exist:

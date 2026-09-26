@@ -89,12 +89,13 @@ pub enum ExeSource {
 }
 
 impl ExeSource {
-    /// `rel` in `updated` -> To, in `stale` -> From, else Unknown.
+    /// `rel` in `updated` -> To, in `stale` or `injected` (`--corrupt-source`,
+    /// judged at-FROM) -> From, else Unknown.
     fn of(report: &TreeReport, rel: &str) -> ExeSource {
         let has = |v: &Vec<String>| v.iter().any(|f| f.eq_ignore_ascii_case(rel));
         if has(&report.updated) {
             ExeSource::To
-        } else if has(&report.stale) {
+        } else if has(&report.stale) || has(&report.injected) {
             ExeSource::From
         } else {
             ExeSource::Unknown

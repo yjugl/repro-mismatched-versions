@@ -51,6 +51,8 @@ struct Config {
     /// `--stale-backup FILE[=SRC]` (repeatable): (install-relative FILE, SRC).
     stale_backups: Vec<(String, Option<PathBuf>)>,
     block_draft: Option<String>,
+    /// `--corrupt-source FILE` (repeatable): install-relative `patch` targets.
+    corrupt_sources: Vec<String>,
     nightly: bool,
     version: Option<String>,
     /// `--candidates <N>`: TO complete + partial MARs from
@@ -101,6 +103,7 @@ impl Default for Config {
             stray_exit: None,
             stale_backups: Vec::new(),
             block_draft: None,
+            corrupt_sources: Vec::new(),
             nightly: false,
             version: None,
             candidates: None,
@@ -270,7 +273,18 @@ OPTIONS:
                           --no-stray --stale-backup
                           firefox.exe=install-base/firefox-152.0.6/firefox.exe
                           --block-draft xul.dll.sig --verify
-    --cleanup             Remove Firefox startup registrations (Run keys +
+    --corrupt-source <FILE>  After staging, flip one byte of the installed
+                          patch target FILE (offset 4096 for a PE image, the
+                          middle otherwise; size unchanged), so the updater's
+                          source CRC check fails (CRC_ERROR, failed: 4): in
+                          DRAFT for post-fix (156+) updaters, in EXECUTE
+                          (before FILE's backup) for pre-fix ones. The
+                          classifier reports that exact content as INJECTED,
+                          judged at-FROM (so a clean rollback is ROLLBACK).
+                          Repeatable. The report (and <snapshot>\\stale-backup.txt)
+                          shows the failure phase and what FILE is now. Not
+                          with --complete-update (no source check).
+    --cleanup           Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
 
@@ -339,12 +353,17 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
         return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
     }
-    if !cfg.stale_backups.is_empty() || cfg.block_draft.is_some() {
+    if !cfg.stale_backups.is_empty() || cfg.block_draft.is_some() || !cfg.corrupt_sources.is_empty() {
         for (set, flag) in [(cfg.lock_test, "--lock-test"), (cfg.interrupt_test, "--interrupt-test"), (cfg.windbgx, "--windbgx")] {
             if set {
-                return Err(format!("--stale-backup / --block-draft cannot be combined with {flag}"));
+                return Err(format!("--stale-backup / --block-draft / --corrupt-source cannot be combined with {flag}"));
             }
         }
+    }
+    if !cfg.corrupt_sources.is_empty() && cfg.complete_update {
+        return Err("--corrupt-source cannot be combined with --complete-update (a complete MAR has no \
+                    `patch` instruction, so no source check)"
+            .to_string());
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
@@ -1033,10 +1052,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             ops.join(", ")
         );
     }
+    let corrupt_sources = build_corrupt_sources(cfg, &manifest, &install_base_path, &from_manifest, &to_manifest)?;
     let injections = updater::Injections {
         stale_backups: &stale_backups,
         block_draft: cfg.block_draft.as_deref(),
+        corrupt_sources: &corrupt_sources,
     };
+    let injected_hashes = injections.injected_hashes();
 
     let pause_spec = cfg.pause_at.clone().map(|at| updater::PauseSpec {
         at,
@@ -1217,6 +1239,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 let install_in_snapshot = snapshot.join("install");
                 let summary_report = from_manifest
                     .classify(&to_manifest, &install_in_snapshot, true, classify_ignore)
+                    .and_then(|mut r| r.mark_injected(&install_in_snapshot, &injected_hashes).map(|_| r))
                     .unwrap_or_else(|e| {
                         buf.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
                         outcome.report.clone()
@@ -1488,6 +1511,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
         for f in &o.report.stale {
             let _ = writeln!(s, "    STALE(from) : {f}");
         }
+        for f in &o.report.injected {
+            let _ = writeln!(s, "    INJECTED    : {f} (--corrupt-source, judged at-FROM)");
+        }
         for f in &o.report.corrupt {
             let _ = writeln!(s, "    CORRUPT     : {f}");
         }
@@ -1695,6 +1721,66 @@ fn build_stale_backups(
             manifest::bytes_to_hex(&hash.sha256)
         );
         out.push(updater::StaleBackup { file: file.clone(), source, bytes, hash });
+    }
+    Ok(out)
+}
+
+/// `--corrupt-source`: offset flipped in FILE. Past the PE headers for a PE
+/// image (`SizeOfHeaders` is 0x400 in Mozilla's binaries), else the middle.
+fn corrupt_offset(bytes: &[u8]) -> u64 {
+    const PE_OFFSET: usize = 0x1000;
+    if bytes.starts_with(b"MZ") && bytes.len() > PE_OFFSET {
+        PE_OFFSET as u64
+    } else {
+        (bytes.len() / 2) as u64
+    }
+}
+
+/// `--corrupt-source`: validate each FILE (a `patch` target of this MAR,
+/// present in FROM) and compute its injected content's hash.
+fn build_corrupt_sources(
+    cfg: &Config,
+    manifest: &str,
+    from_base: &std::path::Path,
+    from_manifest: &manifest::Manifest,
+    to_manifest: &manifest::Manifest,
+) -> Result<Vec<updater::CorruptSource>, String> {
+    let mut out: Vec<updater::CorruptSource> = Vec::new();
+    for file in &cfg.corrupt_sources {
+        let ops = manifest_ops(manifest, file);
+        if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if")) {
+            return Err(format!(
+                "--corrupt-source {file}: must be a patch target in updatev3.manifest (found: {})",
+                if ops.is_empty() { "not a target".to_string() } else { ops.join(", ") }
+            ));
+        }
+        if out.iter().any(|c| c.file == *file) {
+            return Err(format!("--corrupt-source {file}: given twice"));
+        }
+        let path = from_base.join(file.replace('/', "\\"));
+        let mut bytes = std::fs::read(&path).map_err(|e| format!("--corrupt-source {file}: read FROM {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("--corrupt-source {file}: FROM file is empty, no byte to flip"));
+        }
+        let offset = corrupt_offset(&bytes);
+        bytes[offset as usize] ^= 0xFF;
+        let byte = bytes[offset as usize];
+        let hash = manifest::hash_bytes(&bytes);
+        drop(bytes);
+        let key = file.replace('/', "\\");
+        for (m, which) in [(from_manifest, "FROM"), (to_manifest, "TO")] {
+            if m.files.get(&key) == Some(&hash) {
+                return Err(format!("--corrupt-source {file}: the flipped content equals {file}'s {which} content"));
+            }
+        }
+        println!(
+            "--corrupt-source {file}: manifest instruction #{} ({}); flipping the byte at offset {offset} \
+             (injected sha256 {})",
+            manifest_index(manifest, file).unwrap_or(0),
+            ops.join(", "),
+            manifest::bytes_to_hex(&hash.sha256)
+        );
+        out.push(updater::CorruptSource { file: file.clone(), offset, byte, hash });
     }
     Ok(out)
 }
@@ -1928,6 +2014,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.stale_backups.push((file.replace('\\', "/"), src));
             }
             "--block-draft" => cfg.block_draft = Some(next_val(&mut args, "--block-draft")?.replace('\\', "/")),
+            "--corrupt-source" => cfg.corrupt_sources.push(next_val(&mut args, "--corrupt-source")?.replace('\\', "/")),
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
             "--pause-at" => {

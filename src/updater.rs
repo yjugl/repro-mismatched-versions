@@ -71,17 +71,38 @@ pub struct StaleBackup {
 /// so the planted content matches neither reference.
 pub const STALE_BACKUP_MARKER: &[u8] = b"\r\n[bug1681745-repro --stale-backup marker]\r\n";
 
-/// `--stale-backup` and `--block-draft` for one attempt.
+/// `--corrupt-source FILE`: one byte of the installed `patch` target FILE
+/// flipped after staging, so the updater's source check (`LoadSourceFile`:
+/// size OK, CRC mismatch -> `CRC_ERROR`) fails: in DRAFT for post-fix
+/// updaters, in EXECUTE (before FILE's backup) for pre-fix ones.
+pub struct CorruptSource {
+    /// Install-relative, `/`-separated.
+    pub file: String,
+    pub offset: u64,
+    /// The byte written at `offset` (FROM's byte XOR 0xFF).
+    pub byte: u8,
+    /// Hash of FILE's FROM content with that byte flipped.
+    pub hash: crate::manifest::FileHash,
+}
+
+/// `--stale-backup`, `--block-draft` and `--corrupt-source` for one attempt.
 pub struct Injections<'a> {
     pub stale_backups: &'a [StaleBackup],
     /// `--block-draft FILE`: a pre-existing `FILE.moz-draft` held without
     /// `FILE_SHARE_DELETE`, so the post-fix updater's `draft_discard` fails in DRAFT.
     pub block_draft: Option<&'a str>,
+    pub corrupt_sources: &'a [CorruptSource],
 }
 
 impl Injections<'_> {
     fn active(&self) -> bool {
-        !self.stale_backups.is_empty() || self.block_draft.is_some()
+        !self.stale_backups.is_empty() || self.block_draft.is_some() || !self.corrupt_sources.is_empty()
+    }
+
+    /// (manifest key, hash) of every `--corrupt-source` content, for
+    /// `TreeReport::mark_injected`.
+    pub fn injected_hashes(&self) -> Vec<(String, crate::manifest::FileHash)> {
+        self.corrupt_sources.iter().map(|c| (c.file.replace('/', "\\"), c.hash.clone())).collect()
     }
 }
 
@@ -116,6 +137,8 @@ pub struct InjectionReport {
     pub block_draft: Option<String>,
     /// (FILE, source, planted sha256 hex, fate).
     pub stale: Vec<(String, String, String, BackupFate)>,
+    /// `--corrupt-source`: (FILE, flipped offset, injected sha256 hex, what FILE is now).
+    pub corrupt: Vec<(String, u64, String, &'static str)>,
 }
 
 impl InjectionReport {
@@ -136,6 +159,11 @@ impl InjectionReport {
         for (file, source, hex, fate) in &self.stale {
             s.push_str(&format!("stale-backup {file}.moz-backup ({source}, sha256 {hex}): {}\n", fate.label()));
         }
+        for (file, offset, hex, now) in &self.corrupt {
+            s.push_str(&format!(
+                "corrupt-source {file}: byte at offset {offset} flipped before the updater started (sha256 {hex}); now: {now}\n"
+            ));
+        }
         s
     }
 }
@@ -143,7 +171,13 @@ impl InjectionReport {
 use crate::logscan::log_msg;
 
 /// `--stale-backup` / `--block-draft` report, read after the updater exited.
-fn injection_report(install_dir: &Path, update_log: &Path, inj: &Injections) -> InjectionReport {
+fn injection_report(
+    install_dir: &Path,
+    update_log: &Path,
+    inj: &Injections,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+) -> InjectionReport {
     let log = fs::read_to_string(update_log).unwrap_or_default();
     let msgs: Vec<&str> = log.lines().map(log_msg).collect();
     let is_step = |m: &&&str| m.starts_with("DRAFT ") || m.starts_with("EXECUTE ");
@@ -171,12 +205,28 @@ fn injection_report(install_dir: &Path, update_log: &Path, inj: &Injections) -> 
             (sb.file.clone(), sb.source.clone(), crate::manifest::bytes_to_hex(&sb.hash.sha256), fate)
         })
         .collect();
+    let corrupt = inj
+        .corrupt_sources
+        .iter()
+        .map(|c| {
+            let key = c.file.replace('/', "\\");
+            let now = match crate::manifest::hash_file(&install_dir.join(&key)) {
+                Err(_) => "missing",
+                Ok(h) if h == c.hash => "injected (flipped byte still there, judged at-FROM)",
+                Ok(h) if to_manifest.files.get(&key) == Some(&h) => "at TO",
+                Ok(h) if from_manifest.files.get(&key) == Some(&h) => "at FROM (flip undone)",
+                Ok(_) => "matches neither FROM, TO nor the injected content",
+            };
+            (c.file.clone(), c.offset, crate::manifest::bytes_to_hex(&c.hash.sha256), now)
+        })
+        .collect();
     InjectionReport {
         failure_phase,
         draft_lines: msgs.iter().filter(|m| m.starts_with("DRAFT ")).count(),
         execute_lines: msgs.iter().filter(|m| m.starts_with("EXECUTE ")).count(),
         block_draft: inj.block_draft.map(str::to_string),
         stale,
+        corrupt,
     }
 }
 
@@ -375,11 +425,16 @@ pub fn launch_during_update(
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
         pause, injections, expected,
     )?;
+    if !injections.corrupt_sources.is_empty() {
+        apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
+    }
     if injections.active() {
         o.injections = Some(injection_report(
             &run_dir.join("install"),
             &run_dir.join("patch").join("update.log"),
             injections,
+            from_manifest,
+            to_manifest,
         ));
     }
     Ok(o)
@@ -399,6 +454,32 @@ fn plant_stale_backups(install_dir: &Path, stale: &[StaleBackup]) -> Result<(), 
             sb.source,
             sb.bytes.len()
         );
+    }
+    Ok(())
+}
+
+/// Flip each `--corrupt-source` byte in `install_dir` (in place, size kept),
+/// then check the file has the expected injected hash.
+fn plant_corrupt_sources(install_dir: &Path, corrupt: &[CorruptSource]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    for c in corrupt {
+        let path = install_dir.join(c.file.replace('/', "\\"));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("--corrupt-source: open {}: {e}", path.display()))?;
+        f.seek(SeekFrom::Start(c.offset))
+            .and_then(|_| f.write_all(&[c.byte]))
+            .map_err(|e| format!("--corrupt-source: write {}: {e}", path.display()))?;
+        drop(f);
+        if crate::manifest::hash_file(&path)? != c.hash {
+            return Err(format!(
+                "--corrupt-source {}: the installed file does not have the expected injected content \
+                 (the staged tree differs from the FROM base?)",
+                c.file
+            ));
+        }
+        println!("    corrupt-source: flipped the byte at offset {} of {}", c.offset, c.file);
     }
     Ok(())
 }
@@ -490,6 +571,7 @@ fn launch_during_update_inner(
         held.push(HeldFile::open(&install_dir, rel, "--hold")?);
     }
     plant_stale_backups(&install_dir, injections.stale_backups)?;
+    plant_corrupt_sources(&install_dir, injections.corrupt_sources)?;
     if let Some(rel) = injections.block_draft {
         let draft_rel = format!("{rel}.moz-draft");
         let path = install_dir.join(draft_rel.replace('/', "\\"));
@@ -903,6 +985,54 @@ fn launch_during_update_inner(
     Ok(o)
 }
 
+/// Tree state from a content report and the residue, plus whether an
+/// `UpdatedDirty` tree's only residue is `tobedeleted\updater.exe`.
+fn derive_tree_state(
+    report: &TreeReport,
+    backups: &[String],
+    tobedeleted: bool,
+    install_dir: &Path,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+) -> (TreeState, bool) {
+    let tree_state = if report.is_damaged() {
+        TreeState::Damaged
+    } else if report.is_clean_rolledback() {
+        TreeState::RollbackOk
+    } else if backups.is_empty() && !tobedeleted {
+        TreeState::Updated
+    } else {
+        TreeState::UpdatedDirty
+    };
+    let dirt_only_updater = tree_state == TreeState::UpdatedDirty
+        && backups.is_empty()
+        && tobedeleted_is_only_updater(&install_dir.join("tobedeleted"), from_manifest, to_manifest);
+    (tree_state, dirt_only_updater)
+}
+
+/// `--corrupt-source`: move each file still holding its injected content
+/// from matches-neither to `injected` (judged at-FROM), and re-derive the
+/// tree state and the profile verdict from the corrected report.
+fn apply_injected(
+    o: &mut Outcome,
+    injections: &Injections,
+    run_dir: &Path,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    expected: &ExpectedStamps,
+) -> Result<(), String> {
+    let install_dir = run_dir.join("install");
+    if !o.report.mark_injected(&install_dir, &injections.injected_hashes())? {
+        return Ok(());
+    }
+    let (tree_state, dirt_only_updater) =
+        derive_tree_state(&o.report, &o.backups, o.tobedeleted, &install_dir, from_manifest, to_manifest);
+    o.tree_state = tree_state;
+    o.dirt_only_updater = dirt_only_updater;
+    o.profile = ProfileReport::build(&run_dir.join("ffprofile"), &o.report, expected);
+    Ok(())
+}
+
 fn finish_classify(
     from_manifest: &Manifest,
     to_manifest: &Manifest,
@@ -934,18 +1064,8 @@ fn finish_classify(
     let backups = find_backups(install_dir)?;
     let tobedeleted = install_dir.join("tobedeleted").exists();
 
-    let tree_state = if report.is_damaged() {
-        TreeState::Damaged
-    } else if report.is_clean_rolledback() {
-        TreeState::RollbackOk
-    } else if backups.is_empty() && !tobedeleted {
-        TreeState::Updated
-    } else {
-        TreeState::UpdatedDirty
-    };
-    let dirt_only_updater = tree_state == TreeState::UpdatedDirty
-        && backups.is_empty()
-        && tobedeleted_is_only_updater(&install_dir.join("tobedeleted"), from_manifest, to_manifest);
+    let (tree_state, dirt_only_updater) =
+        derive_tree_state(&report, &backups, tobedeleted, install_dir, from_manifest, to_manifest);
 
     let profile = ProfileReport::build(&run_dir.join("ffprofile"), &report, expected);
     let (stamp_elapsed_ms, phase_at_stamp) = match stamp_seen {

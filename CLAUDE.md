@@ -41,6 +41,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 20 --
 cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty  # D4: natural race, pre-fix control
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig --verify  # D7: stale firefox.exe.moz-backup restored by a DRAFT-phase rollback (post-fix): DAMAGED
 cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe --hold xul.dll.sig --verify  # D8: same, pre-fix updater, EXECUTE failure before firefox.exe
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --corrupt-source xul.dll.sig  # G4: source CRC mismatch, fails in DRAFT (EXECUTE pre-fix): ROLLBACK
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -61,6 +62,12 @@ fails in DRAFT (`failed: 62`). The rollback's `Finish` runs `backup_restore`
 for every action, executed or not, so the stale backup replaces FILE. The
 report (and `<snapshot>/stale-backup.txt`) gives the failure phase and each
 planted backup's fate: `restored` / `discarded` / `left`.
+`--corrupt-source FILE` (G4, partials only) flips one byte of the installed
+`patch` target FILE after staging (offset 4096 in a PE image, else the middle),
+a realistic source mismatch: `CRC_ERROR` (`failed: 4`) in DRAFT (post-fix) or
+EXECUTE before FILE's backup (pre-fix). The classifier reports that exact
+content as `injected` (`TreeReport::mark_injected`), judged at-FROM, so a clean
+rollback is `ROLLBACK`, not `DAMAGED`.
 
 G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
 a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
@@ -248,7 +255,7 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                -2, -3, ... when the name is taken), with patch/
                                (update.mar, update.status, update.log) and
                                profile-status.txt; DAMAGED adds install/file-status.txt;
-                               --stale-backup/--block-draft add stale-backup.txt;
+                               --stale-backup/--block-draft/--corrupt-source add stale-backup.txt;
                                every snapshot has environment.txt (G3)
 work/swap/                     --swap-test tree, profile, swap-test.txt and
                                environment.txt (also written into work/interrupt*/
