@@ -54,6 +54,8 @@ pub struct Outcome {
     pub injections: Option<InjectionReport>,
     /// G2: the stale-backup restore signature scan of this attempt's update.log.
     pub log_scan: crate::logscan::LogScan,
+    /// `--kill-at-discard`: where the updater was killed and what it left.
+    pub kill: Option<KillInfo>,
 }
 
 /// `--stale-backup FILE[=SRC]`: a `FILE.moz-backup` planted after staging and
@@ -335,6 +337,101 @@ impl PauseInfo {
     }
 }
 
+/// `--kill-at-discard <FILE|first>` (G7): kill the updater inside
+/// `Finish(OK)`, just before `backup_discard` deletes `FILE.moz-backup`.
+pub struct KillAtDiscard {
+    /// As given on the command line (`first` or FILE).
+    pub label: String,
+    /// Resolved install-relative FILE, `/`-separated.
+    pub file: String,
+    /// Install-relative `.moz-backup` files (`\`-separated, sorted) expected to
+    /// be left: the backups of FILE's action and of every later action in
+    /// forward (`Finish(OK)`) order.
+    pub predicted: Vec<String>,
+}
+
+/// Per-attempt record of a `--kill-at-discard` attempt.
+pub struct KillInfo {
+    pub label: String,
+    pub file: String,
+    /// Milliseconds from updater start to the oplock being granted.
+    pub armed_ms: Option<u64>,
+    /// Last arm failure (retried until granted or the backup is gone).
+    pub arm_error: Option<String>,
+    /// Milliseconds from updater start to the break (= the kill).
+    pub killed_ms: Option<u64>,
+    /// Last update.log line when the oplock broke.
+    pub log_at_kill: Option<String>,
+    /// The updater exited within 10 s of `TerminateProcess`, before the
+    /// oplock handle was closed (so the blocked delete never completed).
+    pub exited_before_release: Option<bool>,
+    /// `FILE.moz-backup` still there right after the oplock handle was closed.
+    pub backup_survived: Option<bool>,
+    /// Last `FINISH` line in update.log (timestamp stripped).
+    pub last_finish: Option<String>,
+    /// `last_finish` is FILE's (so no later `FINISH` ran).
+    pub last_finish_is_file: bool,
+    pub predicted: Vec<String>,
+    /// `.moz-backup` files found after the attempt (`Outcome.backups`).
+    pub left: Vec<String>,
+}
+
+impl KillInfo {
+    /// Multi-line summary (newline-terminated), for the report and `kill-at-discard.txt`.
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "kill-at-discard {} ({}.moz-backup; method: RH oplock on the backup, FILE_READ_ATTRIBUTES + full sharing)\n",
+            self.label, self.file
+        );
+        let ms = |v: Option<u64>| v.map_or("never".to_string(), |ms| format!("+{ms}ms"));
+        s.push_str(&format!("armed: {}", ms(self.armed_ms)));
+        if let Some(e) = &self.arm_error {
+            s.push_str(&format!(" (last arm error: {e})"));
+        }
+        s.push_str(&format!("; killed: {}\n", ms(self.killed_ms)));
+        if self.killed_ms.is_none() {
+            s.push_str("NOT REACHED: the updater exited or timed out before the oplock broke\n");
+        }
+        if let Some(l) = &self.log_at_kill {
+            s.push_str(&format!("update.log at kill: {l}\n"));
+        }
+        let yn = |b: Option<bool>| match b {
+            Some(true) => "yes",
+            Some(false) => "NO",
+            None => "-",
+        };
+        s.push_str(&format!(
+            "updater exited before the oplock was released: {}; {}.moz-backup survived the release: {}\n",
+            yn(self.exited_before_release),
+            self.file,
+            yn(self.backup_survived)
+        ));
+        s.push_str(&format!(
+            "last FINISH line: {} ({})\n",
+            self.last_finish.as_deref().unwrap_or("(none)"),
+            if self.last_finish_is_file { "FILE's: no later FINISH ran" } else { "NOT FILE's" }
+        ));
+        let matches = self.predicted == self.left;
+        s.push_str(&format!(
+            "leftover .moz-backup: {} (predicted {}: {}) -> {}\n",
+            self.left.len(),
+            self.predicted.len(),
+            self.predicted.join(", "),
+            if matches { "as predicted" } else { "MISMATCH" }
+        ));
+        if !matches {
+            s.push_str(&format!("  found: {}\n", self.left.join(", ")));
+        }
+        s
+    }
+}
+
+/// Last `FINISH ...` message of update.log, timestamp stripped.
+fn last_finish_line(update_log: &Path) -> Option<String> {
+    let log = fs::read_to_string(update_log).ok()?;
+    log.lines().map(log_msg).filter(|m| m.starts_with("FINISH ")).last().map(str::to_string)
+}
+
 /// First appearance of the stray's `compatibility.ini`, polled while the
 /// updater runs and through the post-exit hold.
 struct StampWatch<'a> {
@@ -417,13 +514,14 @@ pub fn launch_during_update(
     hold: Option<&str>,
     no_stray: bool,
     pause: Option<&PauseSpec>,
+    kill: Option<&KillAtDiscard>,
     injections: &Injections,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
     let mut o = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
-        pause, injections, expected,
+        pause, kill, injections, expected,
     )?;
     if !injections.corrupt_sources.is_empty() {
         apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
@@ -500,6 +598,7 @@ fn launch_during_update_inner(
     hold: Option<&str>,
     no_stray: bool,
     pause: Option<&PauseSpec>,
+    kill: Option<&KillAtDiscard>,
     injections: &Injections,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
@@ -611,6 +710,103 @@ fn launch_during_update_inner(
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
+
+    // --kill-at-discard (G7): no stray. Arm an oplock on FILE.moz-backup as
+    // soon as its backup_create has run; the first open that breaks it is
+    // backup_discard in Finish(OK). On the break, terminate the updater
+    // without acknowledging (its delete stays blocked until it dies).
+    if let Some(k) = kill {
+        let updater_timeout = Duration::from_secs(120);
+        let mut info = KillInfo {
+            label: k.label.clone(),
+            file: k.file.clone(),
+            armed_ms: None,
+            arm_error: None,
+            killed_ms: None,
+            log_at_kill: None,
+            exited_before_release: None,
+            backup_survived: None,
+            last_finish: None,
+            last_finish_is_file: false,
+            predicted: k.predicted.clone(),
+            left: Vec::new(),
+        };
+        let backup = install_dir.join(format!("{}.moz-backup", k.file.replace('/', "\\")));
+        let mut oplock: Option<DraftOplock> = None;
+        let exit: i32 = loop {
+            match updater_proc.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(-1),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = updater_proc.kill();
+                    return Err(format!("poll updater: {e}"));
+                }
+            }
+            match &oplock {
+                None if backup.exists() => match DraftOplock::arm_backup(&install_dir, &k.file) {
+                    Ok(o) => {
+                        info.armed_ms = Some(start.elapsed().as_millis() as u64);
+                        oplock = Some(o);
+                    }
+                    Err(e) => info.arm_error = Some(e),
+                },
+                Some(o) if o.broken() => {
+                    info.killed_ms = Some(start.elapsed().as_millis() as u64);
+                    let _ = updater_proc.kill();
+                    let code = wait_with_timeout(&mut updater_proc, Duration::from_secs(10));
+                    info.exited_before_release = Some(code.is_some());
+                    info.log_at_kill = last_nonempty_line(&update_log);
+                    break code.unwrap_or(-1);
+                }
+                _ => {}
+            }
+            if start.elapsed() >= updater_timeout {
+                let _ = updater_proc.kill();
+                let _ = updater_proc.wait();
+                break -1;
+            }
+            // Busy-poll (yield only): the window between FILE's backup_create
+            // and its discard can be a few milliseconds.
+            thread::yield_now();
+        };
+        let crashreporter_found = kill_firefox_in(&install_dir);
+        let was_armed = oplock.is_some();
+        drop(oplock);
+        if info.killed_ms.is_some() {
+            info.backup_survived = Some(backup.exists());
+            if info.exited_before_release == Some(false) {
+                let _ = updater_proc.wait();
+            }
+        } else if was_armed {
+            println!("    kill-at-discard: oplock armed but never broken");
+        }
+        println!(
+            "    kill-at-discard {}: {}",
+            k.label,
+            match info.killed_ms {
+                Some(ms) => format!("updater killed at +{ms}ms"),
+                None => "NOT reached".to_string(),
+            }
+        );
+        cleanup_firefox_registrations(&install_dir);
+        thread::sleep(Duration::from_millis(800));
+        info.last_finish = last_finish_line(&update_log);
+        info.last_finish_is_file = info.last_finish.as_deref().is_some_and(|l| {
+            l.split_once(' ')
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .is_some_and(|(_, target)| target.replace('\\', "/") == k.file)
+        });
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            "<no stray launched (--kill-at-discard)>".to_string(), crashreporter_found,
+            custom_updater.is_some(), force_fail, expected, None,
+        )?;
+        let mut left = o.backups.clone();
+        left.sort();
+        info.left = left;
+        o.kill = Some(info);
+        return Ok(o);
+    }
 
     // --no-stray: no Firefox is launched by the harness (the updater callback,
     // if any, still runs). Only the updater and the optional --hold act.
@@ -1092,6 +1288,7 @@ fn finish_classify(
         pause: None,
         injections: None,
         log_scan,
+        kill: None,
     })
 }
 
@@ -1399,7 +1596,8 @@ impl Drop for HeldFile {
     }
 }
 
-/// `--pause-at commit:FILE`: a read+handle-caching oplock on `FILE.moz-draft`,
+/// `--pause-at commit:FILE`: a read+handle-caching oplock on `FILE.moz-draft`
+/// (also used on `FILE.moz-backup` by `--kill-at-discard`, see `arm_backup`),
 /// opened without `FILE_SHARE_DELETE`. The updater's commit rename opens the
 /// draft for DELETE access, which conflicts with this handle, so the filesystem
 /// breaks the handle-caching oplock and blocks the updater's open until the
@@ -1418,23 +1616,51 @@ pub struct DraftOplock {
 
 impl DraftOplock {
     fn arm(install_dir: &Path, file: &str) -> Result<Self, String> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let o = Self::open_and_request(install_dir, format!("{file}.moz-draft"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .map_err(|e| format!("--pause-at commit:{file}: {e} (a post-fix updater writes the draft in DRAFT)"))?;
+        println!("    pause: RH oplock armed on {} (after DRAFT)", o.rel);
+        Ok(o)
+    }
+
+    /// `--kill-at-discard FILE` (G7): an RH oplock on `FILE.moz-backup`,
+    /// opened with `FILE_READ_ATTRIBUTES` only and full sharing. Attribute-only
+    /// access is not share-checked, so the open succeeds even while the
+    /// updater's callback lock (`DELETE | GENERIC_WRITE`, no `FILE_SHARE_READ`)
+    /// follows `firefox.exe` to `firefox.exe.moz-backup`. `backup_discard`'s
+    /// `DeleteFileW` does not conflict with this handle, but setting the
+    /// delete disposition breaks the handle-caching oplock and blocks until the
+    /// break is acknowledged (checked with a standalone probe in G7, with and
+    /// without a callback-lock-like handle).
+    fn arm_backup(install_dir: &Path, file: &str) -> Result<Self, String> {
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
+        Self::open_and_request(
+            install_dir,
+            format!("{file}.moz-backup"),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// Open install-relative `rel` (overlapped) and request an RH oplock on it.
+    fn open_and_request(install_dir: &Path, rel: String, access: u32, share: u32) -> Result<Self, String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
         use windows_sys::Win32::System::Ioctl::{
             OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
         };
         use windows_sys::Win32::System::Threading::CreateEventW;
-        let rel = format!("{file}.moz-draft");
         let path = install_dir.join(rel.replace('/', "\\"));
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                access,
+                share,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED,
@@ -1442,11 +1668,7 @@ impl DraftOplock {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "--pause-at commit:{file}: open {}: {} (a post-fix updater writes it in DRAFT)",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("open {}: {}", path.display(), std::io::Error::last_os_error()));
         }
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         let mut o = DraftOplock {
@@ -1458,8 +1680,7 @@ impl DraftOplock {
             pending: false,
         };
         o.request(OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE, REQUEST_OPLOCK_INPUT_FLAG_REQUEST)
-            .map_err(|e| format!("--pause-at commit:{file}: oplock request on {}: {e}", o.rel))?;
-        println!("    pause: RH oplock armed on {} (after DRAFT)", o.rel);
+            .map_err(|e| format!("oplock request on {}: {e}", o.rel))?;
         Ok(o)
     }
 
@@ -1540,7 +1761,7 @@ impl Drop for DraftOplock {
             CloseHandle(self.handle);
             CloseHandle(self.event);
         }
-        println!("    pause: {} released", self.rel);
+        println!("    oplock: {} released", self.rel);
     }
 }
 

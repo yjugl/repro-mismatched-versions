@@ -53,6 +53,9 @@ struct Config {
     block_draft: Option<String>,
     /// `--corrupt-source FILE` (repeatable): install-relative `patch` targets.
     corrupt_sources: Vec<String>,
+    /// `--kill-at-discard <FILE|first>` (G7): kill the updater in Finish(OK)
+    /// just before it deletes `FILE.moz-backup`.
+    kill_at_discard: Option<String>,
     nightly: bool,
     version: Option<String>,
     /// `--candidates <N>`: TO complete + partial MARs from
@@ -104,6 +107,7 @@ impl Default for Config {
             stale_backups: Vec::new(),
             block_draft: None,
             corrupt_sources: Vec::new(),
+            kill_at_discard: None,
             nightly: false,
             version: None,
             candidates: None,
@@ -284,6 +288,24 @@ OPTIONS:
                           Repeatable. The report (and <snapshot>\\stale-backup.txt)
                           shows the failure phase and what FILE is now. Not
                           with --complete-update (no source check).
+    --kill-at-discard <FILE|first>  Kill updater.exe inside its final cleanup
+                          (Finish after a successful Execute), just before it
+                          deletes FILE.moz-backup: an RH oplock on the backup is
+                          armed once it exists, and the updater is terminated
+                          when backup_discard breaks it. Works through the
+                          callback lock on firefox.exe.moz-backup. first = the
+                          first backup-creating action (with --complete-update,
+                          the first precomplete REMOVEFILE). Launches no stray;
+                          implies --delays 0; attempts are named
+                          kill-<FILE>-iter<N>. The report (and
+                          <snapshot>\\kill-at-discard.txt) checks that the last
+                          update.log FINISH line is FILE's and compares the
+                          leftover .moz-backup files with the predicted ones
+                          (FILE's and every later action's). E.g. K1:
+                          --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll.
+                          Not with --pause-at, --hold, --block-draft,
+                          --corrupt-source, --launch-during, --lock-test,
+                          --interrupt-test, --windbgx or --simulate-removefile.
     --cleanup           Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -364,6 +386,26 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Err("--corrupt-source cannot be combined with --complete-update (a complete MAR has no \
                     `patch` instruction, so no source check)"
             .to_string());
+    }
+    if cfg.kill_at_discard.is_some() {
+        for (set, flag) in [
+            (cfg.pause_at.is_some(), "--pause-at"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.windbgx, "--windbgx"),
+            (cfg.hold.is_some(), "--hold"),
+            (cfg.block_draft.is_some(), "--block-draft"),
+            (!cfg.corrupt_sources.is_empty(), "--corrupt-source"),
+            (cfg.launch_during.is_some(), "--launch-during"),
+            (cfg.simulate_removefile, "--simulate-removefile"),
+        ] {
+            if set {
+                return Err(format!(
+                    "--kill-at-discard cannot be combined with {flag} (it needs an update that succeeds \
+                     up to Finish, and launches no stray)"
+                ));
+            }
+        }
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
@@ -1060,13 +1102,62 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     };
     let injected_hashes = injections.injected_hashes();
 
+    // --- --kill-at-discard: resolve FILE and predict the leftover backups ---
+    let kill_spec = match &cfg.kill_at_discard {
+        None => None,
+        Some(label) => {
+            let precomplete = if cfg.complete_update {
+                Some(std::fs::read_to_string(install_base_path.join("precomplete")).map_err(|e| {
+                    format!("--kill-at-discard: read the FROM precomplete (complete updates remove its files first): {e}")
+                })?)
+            } else {
+                None
+            };
+            let actions = backup_creating_actions(&manifest, precomplete.as_deref(), &from_manifest);
+            let pos = if label == "first" {
+                (!actions.is_empty()).then_some(0)
+            } else {
+                actions.iter().position(|t| t == label)
+            }
+            .ok_or_else(|| {
+                format!(
+                    "--kill-at-discard {label}: no action of this update creates {label}.moz-backup \
+                     (it must be a patch/add/remove target that exists in the --from tree)"
+                )
+            })?;
+            let file = actions[pos].clone();
+            if cfg.stale_backups.iter().any(|(f, _)| *f == file) {
+                return Err(format!(
+                    "--kill-at-discard {label} cannot be combined with --stale-backup {file} (both use {file}.moz-backup)"
+                ));
+            }
+            let mut predicted: Vec<String> = actions[pos..]
+                .iter()
+                .map(|t| format!("{}.moz-backup", t.replace('/', "\\")))
+                .collect();
+            predicted.sort();
+            predicted.dedup();
+            println!(
+                "--kill-at-discard {label}: {file} = backup-creating action {} of {} (forward Finish order{}); \
+                 predicted leftovers ({}): {}",
+                pos + 1,
+                actions.len(),
+                if cfg.complete_update { ", precomplete REMOVEFILEs first" } else { "" },
+                predicted.len(),
+                predicted.join(", ")
+            );
+            Some(updater::KillAtDiscard { label: label.clone(), file, predicted })
+        }
+    };
+
     let pause_spec = cfg.pause_at.clone().map(|at| updater::PauseSpec {
         at,
         stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
         hold_draft: cfg.hold_draft,
     });
-    // --pause-at implies --delays 0.
-    let delays: Vec<u64> = if pause_spec.is_some() { vec![0] } else { cfg.delays_ms.clone() };
+    // --pause-at and --kill-at-discard imply --delays 0.
+    let delays: Vec<u64> =
+        if pause_spec.is_some() || kill_spec.is_some() { vec![0] } else { cfg.delays_ms.clone() };
 
     let mar_file = if has_reorder || has_force_fail {
         let mut suffix = String::new();
@@ -1156,13 +1247,17 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     for &delay in &delays {
         for iter in 1..=cfg.iterations {
             n += 1;
-            let (delay_label, run_name) = match &pause_spec {
-                Some(p) => (
+            let (delay_label, run_name) = match (&pause_spec, &kill_spec) {
+                (Some(p), _) => (
                     format!("pause-at {} (stray-exit {})", p.at.label(), p.stray_exit.label()),
                     format!("pause-iter{iter}"),
                 ),
-                None if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
-                None => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
+                (None, Some(k)) => (
+                    format!("kill-at-discard {}", k.label),
+                    format!("kill-{}-iter{iter}", k.label.replace('/', "_")),
+                ),
+                (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
+                (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
             let run_dir = work.join(&run_name);
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
@@ -1183,6 +1278,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.hold.as_deref(),
                 cfg.no_stray,
                 pause_spec.as_ref(),
+                kill_spec.as_ref(),
                 &injections,
                 &expected,
             )?;
@@ -1231,6 +1327,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             if let Some(inj) = &outcome.injections {
                 let f = status_file.with_file_name("stale-backup.txt");
                 if let Err(e) = std::fs::write(&f, format!("{}{}", inj.render(), outcome.log_scan.render())) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
+            if let Some(k) = &outcome.kill {
+                let f = status_file.with_file_name("kill-at-discard.txt");
+                let text = format!("{}update.status: {}\n", k.render(), outcome.status);
+                if let Err(e) = std::fs::write(&f, text) {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
             }
@@ -1498,6 +1601,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     }
     if let Some(inj) = &o.injections {
         let _ = write!(s, "    {}", indent(&inj.render(), "    "));
+    }
+    if let Some(k) = &o.kill {
+        let _ = write!(s, "    {}", indent(&k.render(), "    "));
     }
     let _ = writeln!(s, "    {}", profile_line(o));
     let _ = write!(s, "    {}", indent(&o.log_scan.render(), "    "));
@@ -1822,6 +1928,43 @@ fn manifest_index(manifest: &str, file: &str) -> Option<usize> {
         .map(|i| i + 1)
 }
 
+/// G7: targets (`/`-separated) of the actions that create a `.moz-backup` in
+/// a non-staged update, in action-list (= `Finish(OK)`) order: the FROM
+/// `precomplete` REMOVEFILEs first (complete updates, `AddPreCompleteActions`),
+/// then the manifest. Simulates which files exist: `remove`/`patch` back up an
+/// existing file, `add` backs up a file that exists at that point (not one a
+/// precomplete REMOVEFILE already moved away), `add-if-not` skips an existing
+/// file, `rmdir` makes no backup.
+fn backup_creating_actions(manifest: &str, precomplete: Option<&str>, from_manifest: &manifest::Manifest) -> Vec<String> {
+    let mut exists: std::collections::HashSet<String> =
+        from_manifest.files.keys().map(|k| k.replace('\\', "/")).collect();
+    let mut out = Vec::new();
+    for line in precomplete.into_iter().flat_map(str::lines).chain(manifest.lines()) {
+        let Some(target) = manifest_target_file(line) else { continue };
+        let t = target.replace('\\', "/");
+        match line.split_whitespace().next().unwrap_or("") {
+            "remove" => {
+                if exists.remove(&t) {
+                    out.push(t);
+                }
+            }
+            "patch" | "patch-if" => {
+                if exists.contains(&t) {
+                    out.push(t);
+                }
+            }
+            "add" | "add-if" => {
+                if exists.contains(&t) {
+                    out.push(t.clone());
+                }
+                exists.insert(t);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn reorder_manifest(manifest: &str, apply_first: &[String], apply_last: &[String]) -> String {
     let lines: Vec<&str> = manifest.lines().collect();
     let mut preamble: Vec<&str> = Vec::new();
@@ -2015,6 +2158,9 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--block-draft" => cfg.block_draft = Some(next_val(&mut args, "--block-draft")?.replace('\\', "/")),
             "--corrupt-source" => cfg.corrupt_sources.push(next_val(&mut args, "--corrupt-source")?.replace('\\', "/")),
+            "--kill-at-discard" => {
+                cfg.kill_at_discard = Some(next_val(&mut args, "--kill-at-discard")?.replace('\\', "/"))
+            }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
             "--pause-at" => {
