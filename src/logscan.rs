@@ -18,6 +18,19 @@
 //! updater, FILE a running image, G13-run): reported as a failed restore, not
 //! a hit.
 //!
+//! Forward-order swap (H5-run, M13): pre-fix (155 and older) updaters
+//! run `Finish` in manifest order. With a MAR line `remove "FILE.moz-backup"`
+//! ahead of FILE's action, a failure after FILE's action executed makes the
+//! `remove`'s `FINISH REMOVEFILE FILE.moz-backup` rename the stale backup
+//! (moved aside as `FILE.moz-backup.moz-backup`) back over the backup this
+//! run made of FILE, and FILE's own `FINISH` then restores the stale one. Rule:
+//! in a failed session, an executed `FINISH REMOVEFILE FILE.moz-backup` whose
+//! restore worked (no "doesn't exist" line for `FILE.moz-backup.moz-backup`,
+//! no rename failure in its window), followed by an executed `FINISH ... FILE`
+//! whose restore worked too. A hit with `via` set. In reverse order (156+) the
+//! `remove`'s `FINISH` comes after FILE's, which is then restored from this
+//! run's own backup: no hit.
+//!
 //! Staged updates never create or restore backups (`sStagedUpdate`), so a
 //! session whose WORKING DIRECTORY differs from its INSTALLATION DIRECTORY is
 //! skipped. Pure: file reads only.
@@ -49,6 +62,19 @@ pub struct Hit {
     pub finish: String,
     /// The session's failure phase line (see `LogScan::failure`).
     pub failure: Option<String>,
+    /// Forward-order swap hits: the earlier `FINISH REMOVEFILE FILE.moz-backup`
+    /// line (with its line number) that put the stale backup back.
+    pub via: Option<String>,
+}
+
+impl Hit {
+    /// The `FINISH` line, with the swap's `via` line if any.
+    pub fn describe(&self) -> String {
+        match &self.via {
+            Some(v) => format!("{} (forward-order swap, after {v})", self.finish),
+            None => self.finish.clone(),
+        }
+    }
 }
 
 /// Result of scanning one update.log.
@@ -92,7 +118,7 @@ impl LogScan {
                 self.failure.as_deref().unwrap_or("(no ### failed marker)")
             ));
             for h in &self.hits {
-                s.push_str(&format!("  SIGNATURE {}: line {}: {}\n", h.file, h.line_no, h.finish));
+                s.push_str(&format!("  SIGNATURE {}: line {}: {}\n", h.file, h.line_no, h.describe()));
             }
         }
         for h in &self.failed_restores {
@@ -159,6 +185,9 @@ pub fn scan_text(text: &str) -> LogScan {
     let mut last_step: Option<&str> = None;
     let mut session_failure: Option<String> = None;
     let mut pending: Vec<Hit> = Vec::new();
+    // Forward-order swap: FILE -> the `FINISH REMOVEFILE FILE.moz-backup`
+    // line (text, 1-based number) whose restore put the stale backup back.
+    let mut swapped: Vec<(String, String)> = Vec::new();
     if !msgs.is_empty() {
         out.sessions = 1;
     }
@@ -182,6 +211,7 @@ pub fn scan_text(text: &str) -> LogScan {
             }
             seen_session_start = true;
             executed.clear();
+            swapped.clear();
             install_dir = None;
             staged = false;
             last_step = None;
@@ -214,15 +244,33 @@ pub fn scan_text(text: &str) -> LogScan {
         }
         if let Some(f) = action_file(m, "FINISH") {
             out.finish_lines += 1;
-            if staged || executed.contains(f) {
+            if staged {
                 continue;
             }
             let doesnt_exist = format!("backup_restore: backup file doesn't exist: {f}.moz-backup");
             let window: Vec<&str> = msgs[i + 1..].iter().copied().take_while(|n| !n.starts_with("FINISH ")).collect();
+            if executed.contains(f) {
+                // Forward-order swap (H5-run): only in a failed session, where
+                // Finish restores rather than discards.
+                if session_failure.is_none() || window.iter().any(|n| *n == doesnt_exist) || restore_failed(&window, f) {
+                    continue;
+                }
+                let key = f.to_ascii_lowercase();
+                if let Some(pos) = swapped.iter().position(|(b, _)| *b == key) {
+                    let (_, via) = swapped.remove(pos);
+                    pending.push(Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: Some(via) });
+                }
+                if m.starts_with("FINISH REMOVEFILE ") {
+                    if let Some(base) = f.strip_suffix(".moz-backup") {
+                        swapped.push((base.to_ascii_lowercase(), format!("line {}: {m}", i + 1)));
+                    }
+                }
+                continue;
+            }
             if window.iter().any(|n| *n == doesnt_exist) {
                 continue;
             }
-            let hit = Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None };
+            let hit = Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: None };
             if restore_failed(&window, f) {
                 // G13-run: a stale backup was there, but renaming it over FILE
                 // failed (pre-fix updater, FILE a running image): not restored.

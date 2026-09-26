@@ -160,7 +160,12 @@ refinement: a `rename_file` failure for FILE in that window (destination not
 removable and not moved by `remove_on_reboot`, or `FILE.moz-backup` not
 renamable: a pre-fix updater and a running `firefox.exe`) is a *failed*
 restore, listed apart (`LogScan::failed_restores`, `NOTRESTD` in
-`--scan-logs`) and not a hit.
+`--scan-logs`) and not a hit. H5-run addition (M13, forward-order
+swap): in a failed session, an *executed* `FINISH REMOVEFILE FILE.moz-backup`
+whose restore worked, followed by an executed `FINISH ... FILE` whose restore
+worked, is a hit too (`Hit::via` names the `REMOVEFILE` line): a pre-fix
+updater's forward-order `Finish` put the stale backup back over this run's
+backup of FILE and then restored it. Reverse order (156+) cannot match.
 
 I1 (S5, disk full): `--install-root <DIR>` (`updater::set_install_root`,
 `install_path(run_dir)` / `install_parent`) puts an attempt's `install\`

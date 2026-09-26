@@ -2588,7 +2588,7 @@ fn scan_logs(paths: &[PathBuf]) -> Result<ExitCode, String> {
                 log.display(),
                 h.file,
                 h.line_no,
-                h.finish,
+                h.describe(),
                 h.failure.as_deref().unwrap_or("(no ### failed marker in this session)")
             );
         }

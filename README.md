@@ -189,7 +189,12 @@ check fails (`failed: 4`), in DRAFT for post-fix updaters and in EXECUTE
 A successful restore logs nothing, so the evidence in `update.log` is an
 absence: a `FINISH <ADD|PATCH|REMOVEFILE> FILE` line with no `EXECUTE` line for
 FILE before it, and no `backup_restore: backup file doesn't exist:
-FILE.moz-backup` line before the next `FINISH`. Every sweep attempt is checked
+FILE.moz-backup` line before the next `FINISH`. A second form comes from a
+MAR line `remove "FILE.moz-backup"` applied by a 155 or older updater, whose
+rollback runs in manifest order: the `remove`'s `FINISH REMOVEFILE
+FILE.moz-backup` restores the stale backup over the one this run made of
+FILE, then FILE's own (executed) `FINISH` restores it; this is flagged when
+both restores logged no failure. Every sweep attempt is checked
 for this signature (report, `profile-status.txt`, `stale-backup.txt`), and
 `--scan-logs` applies it to any `update.log`, for example one attached to a bug
 report, without downloading anything:
