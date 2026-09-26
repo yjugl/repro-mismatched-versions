@@ -59,6 +59,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expe
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --manifest-variant MG --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe  # H1 shape for H2+: a rewritten MAR applied by an updater that accepts unsigned MARs (complete: --complete-update --manifest-variant MC --custom-updater-inplace)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1  # I1 / S5: install on the 495 MB volume Z:, out of space at xul.dll's draft (failed: 70), ROLLBACK, tree copied back to work/, Z: left empty
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe  # I1: filler sized so space runs out halfway through firefox.exe's draft (refused with the budget if out of reach, e.g. on Z:)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --install-root Y:\i2b --fill-to firefox.exe --fill-slack 768K  # I2b: the 156 partial runs out at firefox.exe's draft (default target: one action early); with --stale-backup S restored
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -205,7 +206,11 @@ staging) when the free space is below the bytes written before FILE.
 (495 MB), `Y:` (1.5 GB). Partials write all their patches
 decompressed first (344 MB for 156.0b5 -> 157.0b1), so on `Z:` a partial
 fails in PREPARE (`failed: 70`, WRITE_ERROR_EXTRACT), a complete in
-`xul.dll`'s DRAFT.
+`xul.dll`'s DRAFT. The budget misses ~0.3-0.5 MB (NTFS metadata), so a
+small FILE needs `--fill-slack <BYTES>` (I2b-run, signed, K/M; `FillSpec.slack`
+added to the free space left). A pre-fix complete rollback can delete
+`firefox.exe` (bug 1661556): `--relaunch-check` then gives `NO-EXE`
+(`RelaunchVerdict::NoExe`) and `--verify` "cannot start" (`StartupCheck::NoExe`).
 
 H1 (phase H, modified MARs): `--manifest-variant MR1|MRA|MG|MC|MCL`
 (`ManifestVariant`, lines generated from the MAR's own manifest; MRA/MG
@@ -341,7 +346,7 @@ building blocks.
   --profile <run>/cbprofile` (or `ffprofile` with `--callback-profile same`) so
   it never touches the developer's real profiles. Downgrade additions:
   `StampWatch` (when the stray stamped the profile), `relaunch_on_profile()`
-  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED`; `relaunch_on_profile_ui()`
+  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED` / `NO-EXE`; `relaunch_on_profile_ui()`
   with `--relaunch-visible`: no `--headless`, `--wait-for-browser` so the
   launcher keeps the tree, the Gecko downgrade window found by
   `find_moz_windows`, its text via UI Automation, closed = Exit),

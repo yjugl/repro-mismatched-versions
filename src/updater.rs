@@ -2530,10 +2530,15 @@ pub enum StartupCheck {
     Exited(i32),
     /// Firefox was still running at timeout and had to be killed.
     StillRunning,
+    /// I2b-run: `firefox.exe` is not in the tree (nothing to launch).
+    NoExe,
 }
 
 pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupCheck, String> {
     let firefox = install_dir.join("firefox.exe");
+    if !firefox.exists() {
+        return Ok(StartupCheck::NoExe);
+    }
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(profile_dir)?;
     let mut proc = firefox_command(&firefox, install_dir, profile_dir)
@@ -2587,6 +2592,9 @@ pub enum RelaunchVerdict {
     Crashed,
     /// Any other exit (exit 0 with the stamp rewritten, or stdout without the message).
     Exited,
+    /// I2b-run: `firefox.exe` is not in the tree (e.g. deleted by a pre-fix
+    /// rollback, bug 1661556), so nothing was launched.
+    NoExe,
 }
 
 impl RelaunchVerdict {
@@ -2596,6 +2604,7 @@ impl RelaunchVerdict {
             RelaunchVerdict::Started => "STARTED",
             RelaunchVerdict::Crashed => "CRASHED",
             RelaunchVerdict::Exited => "EXITED",
+            RelaunchVerdict::NoExe => "NO-EXE",
         }
     }
 }
@@ -2624,6 +2633,15 @@ pub struct Relaunch {
 impl Relaunch {
     pub fn render(&self) -> String {
         let s = |st: &Option<Stamp>| st.as_ref().map(|s| s.to_string()).unwrap_or_else(|| "(none)".into());
+        if self.verdict == RelaunchVerdict::NoExe {
+            return format!(
+                "relaunch: {} (firefox.exe is not in the tree, nothing launched)
+  stamp: {}
+",
+                self.verdict.label(),
+                s(&self.stamp_before)
+            );
+        }
         let exit = self.exit.map(|c| c.to_string()).unwrap_or_else(|| "killed at timeout".into());
         let out = self.stdout.trim();
         let out = if out.is_empty() { "(nothing captured)".to_string() } else { out.replace('\n', "\n      ") };
@@ -2693,6 +2711,22 @@ pub fn relaunch_on_profile_ui(
     let timeout = timeout.unwrap_or(RELAUNCH_TIMEOUT);
     let firefox = install_dir.join("firefox.exe");
     let stamp_before = Stamp::read(profile_dir);
+    if !firefox.exists() {
+        let stamp_after = stamp_before.clone();
+        return Ok(Relaunch {
+            verdict: RelaunchVerdict::NoExe,
+            exit: None,
+            elapsed_ms: 0,
+            stdout: String::new(),
+            dialog: None,
+            stamp_before,
+            stamp_after,
+            crashreporter: false,
+            visible,
+            window: None,
+            windows: Vec::new(),
+        });
+    }
 
     let mut cmd = Command::new(&firefox);
     cmd.current_dir(install_dir)
@@ -3036,6 +3070,8 @@ pub struct FillSpec {
     pub writes_before: Vec<(String, u64)>,
     /// FILE's new (TO) size.
     pub file_size: u64,
+    /// `--fill-slack` (I2b-run): signed bytes added to the free space left.
+    pub slack: i64,
 }
 
 impl FillSpec {
@@ -3051,7 +3087,12 @@ impl FillSpec {
     pub fn filler_for(&self, free: u64, cluster: u64, free_note: &str) -> Result<u64, String> {
         let (before, file_bytes) = self.budget(cluster);
         let target = before + file_bytes / 2;
-        if free < before {
+        let target = if self.slack < 0 {
+            target.saturating_sub(self.slack.unsigned_abs())
+        } else {
+            target + self.slack as u64
+        };
+        if free < before.min(target) {
             return Err(format!(
                 "--fill-to {}: out of reach: {free_note} {} ({free} bytes), but the updater writes {} ({before} \
                  bytes) before {} ({}), so space runs out earlier without any filler (filler size would be -{}). \
@@ -3084,7 +3125,7 @@ impl FillSpec {
             mb(actions),
             self.file,
             mb(round_up(self.file_size, cluster))
-        )
+        ) + &if self.slack != 0 { format!("; --fill-slack {} bytes", self.slack) } else { String::new() }
     }
 }
 

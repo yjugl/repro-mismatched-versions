@@ -226,6 +226,9 @@ struct Config {
     /// `--fill-to <FILE>` (I1): a filler created after staging so that the
     /// install volume runs out of space while the updater writes FILE.
     fill_to: Option<String>,
+    /// `--fill-slack <bytes>` (I2b-run): signed bytes added to the free
+    /// space `--fill-to` leaves (positive: space runs out later).
+    fill_slack: i64,
 }
 
 impl Default for Config {
@@ -295,6 +298,7 @@ impl Default for Config {
             scanner_retry: 0,
             install_root: None,
             fill_to: None,
+            fill_slack: 0,
         }
     }
 }
@@ -704,6 +708,12 @@ OPTIONS:
                           are in the report and <snapshot>\\fill-to.txt; the
                           filler is deleted before the copy back. FILE must be
                           a patch/add target. Not with --staged or --chain.
+    --fill-slack <BYTES>  (I2b-run) With --fill-to: add BYTES (signed; K/M
+                          suffixes, e.g. -512K, 2M) to the free space the
+                          filler leaves, i.e. move the out-of-space point
+                          later (positive) or earlier (negative). For small
+                          targets, where half of FILE is below the metadata
+                          and rounding error of the budget.
     --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -1066,6 +1076,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     }
 
+    if cfg.fill_slack != 0 && cfg.fill_to.is_none() {
+        return Err("--fill-slack requires --fill-to".to_string());
+    }
     if cfg.fill_to.is_some() {
         if cfg.install_root.is_none() {
             return Err("--fill-to requires --install-root (the filler fills the install volume, never the repo's)".to_string());
@@ -1572,6 +1585,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 results[0] = "FAIL";
                 fail_count += 1;
             }
+            updater::StartupCheck::NoExe => {
+                println!("  FAIL: firefox.exe is missing from the tree");
+                results[0] = "FAIL";
+                fail_count += 1;
+            }
         }
 
         // Test 2: Partial update recovery
@@ -1889,7 +1907,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let fill = match &cfg.fill_to {
         None => None,
         Some(f) => {
-            let spec = fill_spec(f, &manifest, &mar_file, &from_manifest, &to_manifest, cfg.callback)?;
+            let mut spec = fill_spec(f, &manifest, &mar_file, &from_manifest, &to_manifest, cfg.callback)?;
+            spec.slack = cfg.fill_slack;
             let dir = updater::install_root().ok_or("--fill-to requires --install-root")?;
             let (free, cluster, volume) = updater::volume_space(dir)?;
             let staging: u64 = from_manifest.files.values().map(|h| updater::round_up(h.size, cluster)).sum();
@@ -2688,6 +2707,11 @@ fn report_damaged(
                         println!("firefox.exe stayed running (started normally) -> no failure from this sample");
                         return Ok(ExitCode::FAILURE);
                     }
+                    updater::StartupCheck::NoExe => {
+                        println!("firefox.exe is missing from the tree
+  -> cannot start (nothing to launch)");
+                        return Ok(ExitCode::SUCCESS);
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -3216,11 +3240,11 @@ fn print_relaunch_tally(
     split_dirty: bool,
 ) {
     use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
-    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, Started};
+    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, NoExe, Started};
     if tally.is_empty() {
         return;
     }
-    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(Exited), None];
+    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(Exited), Some(NoExe), None];
     let states = tally_states(split_dirty);
     let w = states.iter().map(|s| s.len() + " x NOT-AHEAD".len() + 1).max().unwrap_or(0).max(26);
     println!("\n== Tally: tree state x profile verdict x relaunch verdict ({} attempts) ==", tally.len());
@@ -3493,7 +3517,7 @@ fn fill_spec(
         }
         writes.push((target.to_string(), to_size(target).unwrap_or(0)));
     }
-    Ok(updater::FillSpec { file: want, writes_before: writes, file_size })
+    Ok(updater::FillSpec { file: want, writes_before: writes, file_size, slack: 0 })
 }
 
 /// Ops (`patch`, `add`, ...) of every instruction targeting `file` (`/` or `\`).
@@ -3861,6 +3885,10 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--install-root" => cfg.install_root = Some(PathBuf::from(next_val(&mut args, "--install-root")?)),
             "--fill-to" => cfg.fill_to = Some(next_val(&mut args, "--fill-to")?.replace('\\', "/")),
+            "--fill-slack" => {
+                let v = next_val(&mut args, "--fill-slack")?;
+                cfg.fill_slack = parse_signed_bytes(&v).ok_or_else(|| format!("bad --fill-slack: {v} (signed bytes, K/M suffix)"))?;
+            }
             "--scanner-retry" => {
                 let v = next_val(&mut args, "--scanner-retry")?;
                 cfg.scanner_retry = v.parse().map_err(|_| format!("bad --scanner-retry: {v} (milliseconds)"))?;
@@ -3890,6 +3918,22 @@ fn parse_args() -> Result<Option<Config>, String> {
         }
     }
     Ok(Some(cfg))
+}
+
+/// `--fill-slack`: a signed byte count with an optional K/M suffix (1024-based).
+fn parse_signed_bytes(v: &str) -> Option<i64> {
+    let (neg, body) = match v.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, v.strip_prefix('+').unwrap_or(v)),
+    };
+    let (num, mult) = match body.chars().last()?.to_ascii_uppercase() {
+        'K' => (&body[..body.len() - 1], 1024),
+        'M' => (&body[..body.len() - 1], 1024 * 1024),
+        _ => (body, 1),
+    };
+    let n: i64 = num.parse().ok()?;
+    let n = n.checked_mul(mult)?;
+    Some(if neg { -n } else { n })
 }
 
 fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
