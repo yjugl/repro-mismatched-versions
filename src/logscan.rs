@@ -18,6 +18,11 @@
 //! updater, FILE a running image, G13-run): reported as a failed restore, not
 //! a hit.
 //!
+//! An updater with the B1 fix (H7-run) only restores the backups that its
+//! own `backup_create` made, and logs `backup_restore: not restoring a backup
+//! that this run did not create: FILE.moz-backup` for any other: reported as
+//! a refused restore, not a hit.
+//!
 //! Forward-order swap (H5-run, M13): pre-fix (155 and older) updaters
 //! run `Finish` in manifest order. With a MAR line `remove "FILE.moz-backup"`
 //! ahead of FILE's action, a failure after FILE's action executed makes the
@@ -91,6 +96,11 @@ pub struct LogScan {
     /// failed (`rename_file` error in the window): a stale backup was
     /// present but is still there. Not hits.
     pub failed_restores: Vec<Hit>,
+    /// Unexecuted `FINISH` lines whose restore a B1-patched updater refused
+    /// (`backup_restore: not restoring a backup that this run did not
+    /// create: FILE.moz-backup`, H7-run): a stale backup was present and
+    /// stays under its name. Not hits.
+    pub refused_restores: Vec<Hit>,
     pub finish_lines: usize,
     /// Updater sessions (`PATCH DIRECTORY` lines; at least 1 if the log is non-empty).
     pub sessions: usize,
@@ -129,6 +139,12 @@ impl LogScan {
         for h in &self.failed_restores {
             s.push_str(&format!(
                 "  stale backup present, restore FAILED (not a hit) {}: line {}: {}\n",
+                h.file, h.line_no, h.finish
+            ));
+        }
+        for h in &self.refused_restores {
+            s.push_str(&format!(
+                "  stale backup present, restore REFUSED by the updater (B1, not a hit) {}: line {}: {}\n",
                 h.file, h.line_no, h.finish
             ));
         }
@@ -287,6 +303,12 @@ pub fn scan_text(text: &str) -> LogScan {
                 continue;
             }
             let hit = Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: None };
+            let refused = format!("backup_restore: not restoring a backup that this run did not create: {f}.moz-backup");
+            if window.iter().any(|n| *n == refused) {
+                // H7-run: a B1-patched updater left the stale backup alone.
+                out.refused_restores.push(hit);
+                continue;
+            }
             if restore_failed(&window, f) {
                 // G13-run: a stale backup was there, but renaming it over FILE
                 // failed (pre-fix updater, FILE a running image): not restored.

@@ -350,7 +350,9 @@ OPTIONS:
                           staged sessions are skipped. One line per hit
                           (firefox.exe first). A rename_file failure for FILE in
                           that window is a failed restore (NOTRESTD, not a
-                          hit). Exit 0 if any hit, 1 if none.
+                          hit); the B1 fix's 'not restoring a backup that this
+                          run did not create' line is a refused restore
+                          (REFUSED, not a hit). Exit 0 if any hit, 1 if none.
                           The sweep runs the same check on every attempt (report,
                           profile-status.txt, stale-backup.txt).
     --classify <DIR>      Content-classify an existing install tree against the
@@ -2602,6 +2604,15 @@ fn scan_logs(paths: &[PathBuf]) -> Result<ExitCode, String> {
         for h in &r.failed_restores {
             println!(
                 "NOTRESTD {} | {} | line {}: {} | stale backup present, restore failed (not a hit)",
+                log.display(),
+                h.file,
+                h.line_no,
+                h.finish
+            );
+        }
+        for h in &r.refused_restores {
+            println!(
+                "REFUSED  {} | {} | line {}: {} | stale backup present, restore refused by the updater (B1, not a hit)",
                 log.display(),
                 h.file,
                 h.line_no,

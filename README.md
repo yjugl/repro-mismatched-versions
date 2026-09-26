@@ -206,7 +206,10 @@ cargo run --release -- --scan-logs path\to\update.log work
 
 If the rename of the backup over FILE fails in that window (a pre-fix updater
 cannot replace a running `firefox.exe`), the backup was there but is still
-there: that is reported as a failed restore (`NOTRESTD`), not a hit.
+there: that is reported as a failed restore (`NOTRESTD`), not a hit. An
+updater with the B1 fix (H7-run) logs `backup_restore: not restoring a backup
+that this run did not create: FILE.moz-backup` instead: a refused restore
+(`REFUSED`), not a hit either.
 
 ### The callback lock (S7)
 

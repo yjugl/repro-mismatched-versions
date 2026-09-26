@@ -165,7 +165,10 @@ refinement: a `rename_file` failure for FILE in that window (destination not
 removable and not moved by `remove_on_reboot`, or `FILE.moz-backup` not
 renamable: a pre-fix updater and a running `firefox.exe`) is a *failed*
 restore, listed apart (`LogScan::failed_restores`, `NOTRESTD` in
-`--scan-logs`) and not a hit. H5-run addition (M13, forward-order
+`--scan-logs`) and not a hit. H7-run: an updater with the B1 fix logs
+`backup_restore: not restoring a backup that this run did not create:
+FILE.moz-backup` instead of restoring; that is a refused restore
+(`LogScan::refused_restores`, `REFUSED` in `--scan-logs`), not a hit. H5-run addition (M13, forward-order
 swap): in a failed session, an *executed* `FINISH REMOVEFILE FILE.moz-backup`
 whose restore worked, followed by an executed `FINISH ... FILE` whose restore
 worked, is a hit too (`Hit::via` names the `REMOVEFILE` line): a pre-fix
