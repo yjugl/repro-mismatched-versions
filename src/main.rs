@@ -2,6 +2,7 @@
 //! Sweeps launch delays x iterations, classifies each resulting tree by content,
 //! and snapshots every DAMAGED (mixed-version) tree it produces.
 
+mod logscan;
 mod manifest;
 mod mar;
 mod mozilla;
@@ -54,6 +55,9 @@ struct Config {
     /// `--candidates <N>`: TO complete + partial MARs from
     /// `candidates/<to>-candidates/build<N>/` instead of `releases/<to>/`.
     candidates: Option<u32>,
+    /// `--scan-logs <PATH>...`: update.logs (or directories of them) to scan
+    /// for the stale-backup restore signature, without prepare.
+    scan_logs: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -99,6 +103,7 @@ impl Default for Config {
             nightly: false,
             version: None,
             candidates: None,
+            scan_logs: Vec::new(),
         }
     }
 }
@@ -137,6 +142,18 @@ OPTIONS:
                           runs on (forwarded as --headless --new-instance --profile,
                           with MOZ_NO_REMOTE=1). separate = <run>/cbprofile;
                           same = the attempt's <run>/ffprofile  [default: separate]
+    --scan-logs <PATH>... Scan update.logs for the signature of a stale
+                          .moz-backup restored by a rollback (G2), then
+                          stop (no download/prepare). PATHs are files, or
+                          directories searched recursively for *update.log.
+                          Flags a `FINISH <ADD|PATCH|REMOVEFILE> FILE` line with no
+                          `EXECUTE ... FILE` before it and no `backup_restore:
+                          backup file doesn't exist: FILE.moz-backup` before the
+                          next FINISH line (a successful restore logs nothing);
+                          staged sessions are skipped. One line per hit
+                          (firefox.exe first). Exit 0 if any hit, 1 if none.
+                          The sweep runs the same check on every attempt (report,
+                          profile-status.txt, stale-backup.txt).
     --classify <DIR>      Content-classify an existing install tree against the
                           from/to references and print the report, then stop
     --swap-test           Downgrade-lockout positive control, no race (work/swap/):
@@ -290,6 +307,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cfg: &Config) -> Result<ExitCode, String> {
+    if !cfg.scan_logs.is_empty() {
+        return scan_logs(&cfg.scan_logs);
+    }
     if !mozilla::VALID_PLATFORMS.contains(&cfg.platform.as_str()) {
         return Err(format!(
             "this harness is Windows-only (it spawns .exe files); platform must be one of {:?}",
@@ -1155,7 +1175,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
             if let Some(inj) = &outcome.injections {
                 let f = status_file.with_file_name("stale-backup.txt");
-                if let Err(e) = std::fs::write(&f, inj.render()) {
+                if let Err(e) = std::fs::write(&f, format!("{}{}", inj.render(), outcome.log_scan.render())) {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
             }
@@ -1204,6 +1224,44 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// `--scan-logs`: scan every log, print one line per hit; exit 0 if any hit.
+fn scan_logs(paths: &[PathBuf]) -> Result<ExitCode, String> {
+    let logs = logscan::collect_logs(paths)?;
+    if logs.is_empty() {
+        return Err("--scan-logs: no *update.log file found".to_string());
+    }
+    let (mut flagged, mut hits) = (0usize, 0usize);
+    for log in &logs {
+        let r = match logscan::scan_file(log) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("ERROR    {}: {e}", log.display());
+                continue;
+            }
+        };
+        let staged = if r.staged_sessions > 0 { format!(", {} staged session(s) skipped", r.staged_sessions) } else { String::new() };
+        if r.hits.is_empty() {
+            println!("clean    {} ({} FINISH lines{staged})", log.display(), r.finish_lines);
+            continue;
+        }
+        flagged += 1;
+        hits += r.hits.len();
+        for h in &r.hits {
+            println!(
+                "HIT      {} | {} | line {}: {} | failure: {}",
+                log.display(),
+                h.file,
+                h.line_no,
+                h.finish,
+                h.failure.as_deref().unwrap_or("(no ### failed marker in this session)")
+            );
+        }
+    }
+    println!("
+{} log(s) scanned, {flagged} flagged, {hits} hit(s).", logs.len());
+    Ok(if flagged > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 /// DAMAGED summary + optional `--verify`; the sweep's exit code without `--relaunch-check`.
@@ -1386,6 +1444,7 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
         let _ = write!(s, "    {}", indent(&inj.render(), "    "));
     }
     let _ = writeln!(s, "    {}", profile_line(o));
+    let _ = write!(s, "    {}", indent(&o.log_scan.render(), "    "));
     if let Some(r) = &o.relaunch {
         let _ = write!(s, "    {}", indent(&r.render(), "    "));
     }
@@ -1447,6 +1506,7 @@ fn profile_status_text(o: &updater::Outcome) -> String {
     if let Some(r) = &o.relaunch_control {
         s.push_str(&format!("  control --allow-downgrade (profile copy): {}", indent(&r.render(), "  ")));
     }
+    s.push_str(&format!("  {}", indent(&o.log_scan.render(), "  ")));
     s
 }
 
@@ -1733,7 +1793,7 @@ fn insert_force_fail(manifest: &str, target_file: &str, after: bool) -> Result<S
 
 fn parse_args() -> Result<Option<Config>, String> {
     let mut cfg = Config::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -1772,6 +1832,14 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--verify" => cfg.verify = true,
             "--prepare-only" => cfg.prepare_only = true,
+            "--scan-logs" => {
+                while let Some(p) = args.next_if(|a| !a.starts_with("--")) {
+                    cfg.scan_logs.push(PathBuf::from(p));
+                }
+                if cfg.scan_logs.is_empty() {
+                    return Err("--scan-logs requires at least one path".to_string());
+                }
+            }
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): profile verdict of <run-dir>/ffprofile against <run-dir>/install.
             "--profile-status" => {

@@ -42,6 +42,7 @@ cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig --verify  # D7: stale firefox.exe.moz-backup restored by a DRAFT-phase rollback (post-fix): DAMAGED
 cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firefox.exe --hold xul.dll.sig --verify  # D8: same, pre-fix updater, EXECUTE failure before firefox.exe
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
+cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 ```
 
@@ -60,6 +61,14 @@ fails in DRAFT (`failed: 62`). The rollback's `Finish` runs `backup_restore`
 for every action, executed or not, so the stale backup replaces FILE. The
 report (and `<snapshot>/stale-backup.txt`) gives the failure phase and each
 planted backup's fate: `restored` / `discarded` / `left`.
+
+G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
+a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
+no `backup_restore: backup file doesn't exist: FILE.moz-backup` before the
+*next* `FINISH` (not "anywhere after": D7c's later `FINISH REMOVEFILE
+firefox.exe` logs "doesn't exist" after the restore). Checked on every sweep
+attempt (report, `profile-status.txt`, `stale-backup.txt`) and by
+`--scan-logs`; calibrated on the D-phase snapshots (G2).
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
@@ -82,7 +91,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Six modules; `main.rs` orchestrates the pipeline and the others are the
+Seven modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -128,6 +137,13 @@ building blocks.
   cheap; `verify_unchanged` additionally re-hashes the identical-in-both files
   (off in the hot sweep, on when a summary is written so its "verified on disk"
   claim is real).
+- **`logscan.rs`** — pure (file reads only) update.log signature detector
+  for a restored stale `.moz-backup` (G2, rule above): `scan_text` /
+  `scan_file` -> `LogScan` (hits, `firefox.exe` first, and the failure phase),
+  `collect_logs` for `--scan-logs` (files, or directories searched for
+  `*update.log`); staged sessions (WORKING != INSTALLATION DIRECTORY) are
+  skipped, sessions reset at `PATCH DIRECTORY`. Also owns `log_msg`
+  (timestamp strip), used by `updater.rs`. Every `Outcome` carries a `log_scan`.
 - **`profile.rs`** — pure (file reads only) profile verdict. `Stamp` parses
   `<profile>/compatibility.ini` `LastVersion`; `ExpectedStamps` derives the
   FROM/TO stamps from the reference trees' `application.ini`/`platform.ini`;

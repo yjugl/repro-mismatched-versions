@@ -52,6 +52,8 @@ pub struct Outcome {
     pub pause: Option<PauseInfo>,
     /// `--stale-backup` / `--block-draft`: failure phase and planted-backup fates.
     pub injections: Option<InjectionReport>,
+    /// G2: the stale-backup restore signature scan of this attempt's update.log.
+    pub log_scan: crate::logscan::LogScan,
 }
 
 /// `--stale-backup FILE[=SRC]`: a `FILE.moz-backup` planted after staging and
@@ -138,16 +140,7 @@ impl InjectionReport {
     }
 }
 
-/// Strip the `YYYY-MM-DD HH:MM:SS+ZZZZ: ` prefix of an update.log line.
-fn log_msg(line: &str) -> &str {
-    let l = line.trim();
-    if l.starts_with(|c: char| c.is_ascii_digit()) {
-        if let Some((_, m)) = l.split_once(": ") {
-            return m;
-        }
-    }
-    l
-}
+use crate::logscan::log_msg;
 
 /// `--stale-backup` / `--block-draft` report, read after the updater exited.
 fn injection_report(install_dir: &Path, update_log: &Path, inj: &Injections) -> InjectionReport {
@@ -935,6 +928,7 @@ fn finish_classify(
     if let Ok(log) = fs::read(patch_dir.join("update.log")) {
         let _ = fs::write(run_dir.join("update.log"), log);
     }
+    let log_scan = crate::logscan::scan_file(&patch_dir.join("update.log")).unwrap_or_default();
 
     let report = from_manifest.classify(to_manifest, install_dir, false, ignore)?;
     let backups = find_backups(install_dir)?;
@@ -977,6 +971,7 @@ fn finish_classify(
         hold: None,
         pause: None,
         injections: None,
+        log_scan,
     })
 }
 

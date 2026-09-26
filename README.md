@@ -174,3 +174,16 @@ cargo run --release -- --delays 0 --iterations 3 --no-stray --stale-backup firef
 
 The report says whether each planted backup was `restored`, `discarded` or
 `left`, also written to `<snapshot>\stale-backup.txt`.
+
+A successful restore logs nothing, so the evidence in `update.log` is an
+absence: a `FINISH <ADD|PATCH|REMOVEFILE> FILE` line with no `EXECUTE` line for
+FILE before it, and no `backup_restore: backup file doesn't exist:
+FILE.moz-backup` line before the next `FINISH`. Every sweep attempt is checked
+for this signature (report, `profile-status.txt`, `stale-backup.txt`), and
+`--scan-logs` applies it to any `update.log`, for example one attached to a bug
+report, without downloading anything:
+
+```powershell
+# Files, or directories searched recursively for *update.log; exit 0 if any hit
+cargo run --release -- --scan-logs path\to\update.log work
+```
