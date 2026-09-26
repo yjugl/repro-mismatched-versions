@@ -8,6 +8,7 @@ mod manifest;
 mod mar;
 mod mozilla;
 mod profile;
+mod scanner;
 mod updater;
 
 use std::path::PathBuf;
@@ -108,6 +109,9 @@ struct Config {
     /// `--scan-logs <PATH>...`: update.logs (or directories of them) to scan
     /// for the stale-backup restore signature, without prepare.
     scan_logs: Vec<PathBuf>,
+    /// `--scanner <ms>` (G15): hold every file created or renamed in
+    /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
+    scanner: Option<u64>,
 }
 
 impl Default for Config {
@@ -164,6 +168,7 @@ impl Default for Config {
             version: None,
             candidates: None,
             scan_logs: Vec::new(),
+            scanner: None,
         }
     }
 }
@@ -442,6 +447,21 @@ OPTIONS:
                           with --pause-at, --hold, --launch-during,
                           --lock-test, --interrupt-test, --windbgx or
                           --simulate-removefile.
+    --scanner <MS>        A security-software-like scanner (S6): a harness
+                          thread watches install\\ recursively
+                          (ReadDirectoryChangesW) from just before the updater
+                          starts until it exits, opens every created or renamed
+                          file with GENERIC_READ and FILE_SHARE_READ only and
+                          holds it MS milliseconds (several at once). Opens
+                          follow the notification (asynchronous, unlike a
+                          minifilter). The report counts the opens (held /
+                          failed, by Win32 error) and lists the update.log
+                          failure lines naming a file the scanner held during
+                          that line's second; everything in
+                          <snapshot>\\scanner.txt. Works with the stray modes,
+                          --no-stray, --pause-at, --kill-at-discard and the
+                          failure triggers. Not with --staged, --chain,
+                          --lock-test, --interrupt-test or --windbgx.
     --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -660,6 +680,21 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
+    }
+    if cfg.scanner.is_some() {
+        for (set, flag) in [
+            (cfg.staged, "--staged"),
+            (cfg.chain.is_some(), "--chain / --chain-mar"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.windbgx, "--windbgx"),
+        ] {
+            if set {
+                return Err(format!(
+                    "--scanner cannot be combined with {flag} (it watches the one non-staged updater run of a sweep attempt)"
+                ));
+            }
+        }
     }
 
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -1673,6 +1708,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.staged && cfg.chain.is_none(),
                 &injections,
                 &expected,
+                cfg.scanner,
             )?;
             // --chain: step 1 is recorded under step1/, and from here on
             // `outcome` is step 2's (tree state, profile, relaunch, snapshot name).
@@ -1751,6 +1787,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 );
                 if let Err(e) = std::fs::write(&f, text) {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
+            if let Some(sc) = &outcome.scanner {
+                let f = status_file.with_file_name("scanner.txt");
+                if let Err(e) = std::fs::write(&f, sc.render(true)) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}
+", f.display()));
                 }
             }
             if let Some(k) = &outcome.kill {
@@ -2343,6 +2386,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     }
     if let Some(st) = &o.staged {
         let _ = write!(s, "    {}", indent(&st.render(), "    "));
+    }
+    if let Some(sc) = &o.scanner {
+        let _ = write!(s, "    {}", indent(&sc.render(false), "    "));
     }
     let _ = writeln!(s, "    {}", profile_line(o));
     let _ = write!(s, "    {}", indent(&o.log_scan.render(), "    "));
@@ -2954,6 +3000,10 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.hold_at_trigger = Some(next_val(&mut args, "--hold-at-trigger")?.replace('\\', "/"))
             }
             "--stray-before" => cfg.stray_before = true,
+            "--scanner" => {
+                let v = next_val(&mut args, "--scanner")?;
+                cfg.scanner = Some(v.parse().map_err(|_| format!("bad --scanner: {v} (milliseconds)"))?);
+            }
             "--stray-exit" => {
                 cfg.stray_exit = Some(match next_val(&mut args, "--stray-exit")?.as_str() {
                     "kill" => updater::StrayExit::Kill,

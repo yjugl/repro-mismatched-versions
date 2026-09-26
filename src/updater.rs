@@ -60,6 +60,8 @@ pub struct Outcome {
     pub staged: Option<StagedInfo>,
     /// `--stray-before` (G12): the stray started before the updater.
     pub stray_before: Option<StrayBeforeInfo>,
+    /// `--scanner <ms>` (G15): the security-software-like scanner's opens.
+    pub scanner: Option<crate::scanner::ScannerInfo>,
 }
 
 /// `--staged` (G10): a staged update as Firefox runs it on Windows
@@ -753,12 +755,22 @@ pub fn launch_during_update(
     staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
+    scanner: Option<u64>,
 ) -> Result<Outcome, String> {
-    let mut o = launch_during_update_inner(
+    // --scanner (G15): started by the inner function just before the updater,
+    // stopped by the updater's exit; collected here whichever path ran.
+    let mut scan_slot: Option<crate::scanner::Scanner> = None;
+    let r = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
-        stray_before, pause, kill, staged, injections, expected,
-    )?;
+        stray_before, pause, kill, staged, injections, expected, scanner, &mut scan_slot,
+    );
+    let scan = scan_slot.map(|s| s.finish());
+    let mut o = r?;
+    if let Some(mut info) = scan {
+        info.correlate(&run_dir.join("patch").join("update.log"), &run_dir.join("install"));
+        o.scanner = Some(info);
+    }
     if !injections.corrupt_sources.is_empty() {
         apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
     }
@@ -975,6 +987,8 @@ fn launch_during_update_inner(
     staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
+    scanner: Option<u64>,
+    scan_slot: &mut Option<crate::scanner::Scanner>,
 ) -> Result<Outcome, String> {
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
@@ -1128,6 +1142,11 @@ fn launch_during_update_inner(
         *sb_proc = None;
     };
 
+    // --- --scanner (G15): watch install\ from before the updater starts ----
+    if let Some(ms) = scanner {
+        *scan_slot = Some(crate::scanner::Scanner::start(&install_dir, ms)?);
+    }
+
     // --- Start the updater ------------------------------------------------
     let mut updater_args: Vec<String> = vec![
         "3".to_string(),
@@ -1156,6 +1175,9 @@ fn launch_during_update_inner(
             .spawn()
             .map_err(|e| format!("start updater.exe: {e}"))?
     };
+    if let Some(s) = scan_slot.as_ref() {
+        s.set_updater(updater_proc.id());
+    }
 
     let update_log = patch_dir.join("update.log");
     let start = Instant::now();
@@ -1917,6 +1939,7 @@ fn finish_classify(
         kill: None,
         staged: None,
         stray_before: None,
+        scanner: None,
     })
 }
 

@@ -50,6 +50,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --spl
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at firefox.exe --probe-open firefox.exe.moz-backup  # G12/G13 S7: the callback lock blocks any open of firefox.exe.moz-backup (error 32)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig  # G13 S7: no callback lock; 156 moves the running exe to tobedeleted\ and restores S (DAMAGED); 152/155 (--hold xul.dll.sig) cannot, S left
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --pause-at firefox.exe --hold-at-trigger firefox.exe.moz-backup  # G13 S7: backup held without FILE_SHARE_DELETE through Finish(OK): firefox.exe.moz-backup left (R2)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -119,6 +120,19 @@ callback lock fails (10 attempts, "continuing without exclusive access") and
 the stray lives through the update; alone it takes the no-stray path
 (`straybefore-iter<N>`), with `--pause-at` only with a G12 action.
 
+G15 (S6, `scanner.rs`): `--scanner <ms>` starts `scanner::Scanner` (a
+`ReadDirectoryChangesW` thread on `install/`, recursive) just before the
+updater spawn, in `launch_during_update_inner` (so every non-staged path:
+stray modes, `--no-stray`, `--pause-at`, `--kill-at-discard`); it opens each
+created / renamed-to file `GENERIC_READ` + `FILE_SHARE_READ` for `<ms>` and
+stops when the updater process exits. The wrapper collects it
+(`ScannerInfo::correlate` matches update.log failure lines to the handles
+held in that log second) into `Outcome.scanner`: report + `scanner.txt`.
+Not with `--staged`, `--chain`, `--lock-test`, `--interrupt-test`, `--windbgx`.
+Most opens fail with 32 (the updater still has its new files open for
+write); the one that lands, on a `.moz-draft` between its create and
+reopen, fails DRAFT with `failed: 63` (G15).
+
 G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
 a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
 no `backup_restore: backup file doesn't exist: FILE.moz-backup` before the
@@ -153,7 +167,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Eight modules; `main.rs` orchestrates the pipeline and the others are the
+Nine modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -212,6 +226,10 @@ building blocks.
   staging, updater path/sha256/stock-or-custom; each piece "unknown" on
   failure). `main.rs` prints its one-line `summary()` at the start of a run
   and re-probes to write `environment.txt` into every attempt.
+- **`scanner.rs`** — G15 `--scanner <ms>`: `Scanner::start` / `set_updater`
+  / `finish` -> `ScannerInfo` (every open with its Win32 result and hold
+  time, and the update.log failure lines with the scanner handles open in
+  their second).
 - **`profile.rs`** — pure (file reads only) profile verdict. `Stamp` parses
   `<profile>/compatibility.ini` `LastVersion`; `ExpectedStamps` derives the
   FROM/TO stamps from the reference trees' `application.ini`/`platform.ini`;
@@ -314,6 +332,7 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                (update.mar, update.status, update.log) and
                                profile-status.txt; DAMAGED adds install/file-status.txt;
                                --stale-backup/--block-draft/--corrupt-source add stale-backup.txt;
+                               --scanner adds scanner.txt (G15);
                                every snapshot has environment.txt (G3);
                                --kill-at-discard adds kill-at-discard.txt;
                                --chain adds step1/ + step2/ [+ step3/] (update.log,
