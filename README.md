@@ -101,8 +101,11 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT]/  snapshot of every attempt (a -2, -3, ...
                                suffix is added if the name is taken): install/,
                                patch/ (update.mar, update.status, update.log),
                                profiles and profile-status.txt; DAMAGED trees
-                               also get install/file-status.txt
-work/swap/                     --swap-test working tree
+                               also get install/file-status.txt; every
+                               snapshot gets environment.txt (Defender state,
+                               elevation, maintenance service, staging, updater
+                               path/sha256/version)
+work/swap/                     --swap-test working tree (+ environment.txt)
 ```
 
 ## Reproducing the failure manually

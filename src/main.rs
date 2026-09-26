@@ -2,6 +2,7 @@
 //! Sweeps launch delays x iterations, classifies each resulting tree by content,
 //! and snapshots every DAMAGED (mixed-version) tree it produces.
 
+mod env;
 mod logscan;
 mod manifest;
 mod mar;
@@ -617,8 +618,26 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    // --- G3: the environment, printed once and written into every attempt ---
+    let env_src = if cfg.swap_test {
+        env::UpdaterSource::None
+    } else if let Some(ref p) = cfg.custom_updater {
+        env::UpdaterSource::Custom(p.clone())
+    } else {
+        env::UpdaterSource::Stock(install_base_path.join("updater.exe"))
+    };
+    let probe_env = || env::Environment::probe(&env_src, &from_manifest, &to_manifest, &from_label, &to_label);
+    if !cfg.prepare_only {
+        println!("\n{}", probe_env().summary());
+    }
+
     if cfg.swap_test {
-        return swap_test(&work.join("swap"), &install_base_path, &to_base, &expected);
+        let swap = work.join("swap");
+        let code = swap_test(&swap, &install_base_path, &to_base, &expected)?;
+        if let Some(w) = probe_env().write_into(&swap) {
+            print!("{w}");
+        }
+        return Ok(code);
     }
 
     if cfg.prepare_only {
@@ -864,6 +883,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             println!("  Residual .moz-backup files: {}", backups3.len());
         }
 
+        let env_now = probe_env();
+        for d in [&interrupt_dir, &test1_dir, &test2_dir, &test3_dir] {
+            if let Some(w) = env_now.write_into(d) {
+                print!("{w}");
+            }
+        }
+
         println!("\n== Interrupt test summary ==");
         println!("  Test 1 (Firefox startup):  {}", results[0]);
         println!("  Test 2 (Partial update):   {}", results[1]);
@@ -1067,6 +1093,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
             println!("  warning: could not rename to snapshot: {e}");
         }
+        let env_dir = if snapshot.exists() { &snapshot } else { &run_dir };
+        if let Some(w) = probe_env().write_into(env_dir) {
+            print!("{w}");
+        }
         if outcome.tree_state == TreeState::Damaged {
             let install_in_snapshot = snapshot.join("install");
             let summary_report = from_manifest
@@ -1172,6 +1202,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let status_file = if snapshot.exists() { snapshot.join("profile-status.txt") } else { run_dir.join("profile-status.txt") };
             if let Err(e) = std::fs::write(&status_file, profile_status_text(&outcome)) {
                 buf.push_str(&format!("  warning: could not write {}: {e}\n", status_file.display()));
+            }
+            if let Some(w) = probe_env().write_into(status_file.parent().unwrap_or(&run_dir)) {
+                buf.push_str(&w);
             }
             if let Some(inj) = &outcome.injections {
                 let f = status_file.with_file_name("stale-backup.txt");

@@ -91,7 +91,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Seven modules; `main.rs` orchestrates the pipeline and the others are the
+Eight modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -144,6 +144,12 @@ building blocks.
   `*update.log`); staged sessions (WORKING != INSTALLATION DIRECTORY) are
   skipped, sessions reset at `PATCH DIRECTORY`. Also owns `log_msg`
   (timestamp strip), used by `updater.rs`. Every `Outcome` carries a `log_scan`.
+- **`env.rs`** — G3 environment record: `Environment::probe` (one
+  `powershell -NoProfile` call for `Get-MpComputerStatus` + the updater's
+  version resource, `TokenElevation`, `sc.exe query MozillaMaintenance`,
+  staging, updater path/sha256/stock-or-custom; each piece "unknown" on
+  failure). `main.rs` prints its one-line `summary()` at the start of a run
+  and re-probes to write `environment.txt` into every attempt.
 - **`profile.rs`** — pure (file reads only) profile verdict. `Stamp` parses
   `<profile>/compatibility.ini` `LastVersion`; `ExpectedStamps` derives the
   FROM/TO stamps from the reference trees' `application.ini`/`platform.ini`;
@@ -242,8 +248,11 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                -2, -3, ... when the name is taken), with patch/
                                (update.mar, update.status, update.log) and
                                profile-status.txt; DAMAGED adds install/file-status.txt;
-                               --stale-backup/--block-draft add stale-backup.txt
-work/swap/                     --swap-test tree, profile and swap-test.txt
+                               --stale-backup/--block-draft add stale-backup.txt;
+                               every snapshot has environment.txt (G3)
+work/swap/                     --swap-test tree, profile, swap-test.txt and
+                               environment.txt (also written into work/interrupt*/
+                               and the lock-test snapshot)
 work/relaunch-probe/           --relaunch profile copy
 ```
 
