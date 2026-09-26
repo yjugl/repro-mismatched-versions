@@ -196,3 +196,30 @@ report, without downloading anything:
 # Files, or directories searched recursively for *update.log; exit 0 if any hit
 cargo run --release -- --scan-logs path\to\update.log work
 ```
+
+### Killed during cleanup, then a second update (S2)
+
+`--kill-at-discard FILE` kills `updater.exe` inside its final cleanup
+(`Finish` after a successful update), just before it deletes
+`FILE.moz-backup`: an oplock on the backup is broken by that delete, and the
+updater is terminated instead of acknowledging it. The tree is then all at TO
+with the old backups of FILE and every later action left behind (K1 =
+`xul.dll`: four backups; K2 = `firefox.exe`: one; `first` for a complete MAR).
+Report and `<snapshot>\kill-at-discard.txt` compare them with the prediction.
+
+`--chain same|complete` (or `--chain-mar <TO>-<TO2>`) continues from there as a
+user would: the tree's Firefox runs once on the profile (stamping TO), then a
+second update runs with the installed, now TO, updater: the same MAR again,
+the TO complete MAR, or the partial to the next version (judged against a
+third reference tree). `--block-draft` and `--corrupt-source` then apply to
+the second update. Both steps get tree, profile and `--relaunch-check`
+verdicts; `<snapshot>\step1\` and `step2\` keep each step's `update.log`,
+`update.status` and `profile-status.txt`, and `chain.txt` both reports:
+
+```powershell
+# K1, then the same partial again: the retry fails in DRAFT and its rollback
+# restores the four 156 backups next to 157 files (DAMAGED, AHEAD, LOCKOUT)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --iterations 1 --relaunch-check
+# K1, then 157.0b1 -> 157.0b2 with a DRAFT failure
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1 --relaunch-check
+```

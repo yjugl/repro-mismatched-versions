@@ -15,6 +15,27 @@ use std::process::ExitCode;
 
 use updater::TreeState;
 
+/// `--chain` step 2's MAR.
+#[derive(Clone, PartialEq, Eq)]
+enum ChainMode {
+    /// The step-1 MAR again (partial, or complete with --complete-update).
+    Same,
+    /// The TO complete MAR (the complete fallback).
+    Complete,
+    /// `--chain-mar <to>-<to2>`: the partial to the next version TO2.
+    Next(String),
+}
+
+impl ChainMode {
+    fn label(&self) -> &str {
+        match self {
+            ChainMode::Same => "same",
+            ChainMode::Complete => "complete",
+            ChainMode::Next(v) => v,
+        }
+    }
+}
+
 struct Config {
     from: String,
     to: String,
@@ -56,6 +77,12 @@ struct Config {
     /// `--kill-at-discard <FILE|first>` (G7): kill the updater in Finish(OK)
     /// just before it deletes `FILE.moz-backup`.
     kill_at_discard: Option<String>,
+    /// `--chain <same|complete>` / `--chain-mar <to>-<to2>` (G8): after the
+    /// `--kill-at-discard` step, stamp `ffprofile/` with TO and run a second
+    /// update with the installed updater.
+    chain: Option<ChainMode>,
+    /// `--chain-mar <to>-<to2>`: the `<to>` part (must equal `--to`).
+    chain_mar_from: Option<String>,
     nightly: bool,
     version: Option<String>,
     /// `--candidates <N>`: TO complete + partial MARs from
@@ -108,6 +135,8 @@ impl Default for Config {
             block_draft: None,
             corrupt_sources: Vec::new(),
             kill_at_discard: None,
+            chain: None,
+            chain_mar_from: None,
             nightly: false,
             version: None,
             candidates: None,
@@ -306,7 +335,30 @@ OPTIONS:
                           Not with --pause-at, --hold, --block-draft,
                           --corrupt-source, --launch-during, --lock-test,
                           --interrupt-test, --windbgx or --simulate-removefile.
-    --cleanup           Remove Firefox startup registrations (Run keys +
+    --chain <same|complete>  With --kill-at-discard: a two-step chain (S2).
+                          After step 1 (the killed update), the tree's firefox.exe
+                          runs on <run>\\ffprofile until it has the --to stamp (then
+                          killed), and step 2 runs the *installed* updater.exe
+                          (now the --to one; same callback args, no stray) with:
+                          same = the step-1 MAR again; complete = the --to
+                          complete MAR. With --chain, --block-draft and
+                          --corrupt-source apply to step 2 (FILE's installed
+                          content is flipped). Tree, profile and --relaunch-check
+                          verdicts after each step; attempts are named
+                          chain-<step2>-kill-<FILE>-iter<N> and the snapshot state
+                          is step 2's. Step 1's update.log, update.status,
+                          profile-status.txt and kill-at-discard.txt are kept in
+                          <snapshot>\\step1\\, step 2's in <snapshot>\\step2\\ (the
+                          top-level patch\\ is step 2's), both reports in
+                          <snapshot>\\chain.txt. Exit 0 iff every chain ran end to
+                          end. E.g. --from 156.0b5 --to 157.0b1 --kill-at-discard
+                          xul.dll --chain same --iterations 1 --relaunch-check.
+    --chain-mar <TO>-<TO2>  As --chain, with step 2 = the partial TO -> TO2 (e.g.
+                          157.0b1-157.0b2; releases/ only), judged against a third
+                          reference tree (install-base\\firefox-<TO2>\\): step 2's
+                          tree against (TO, TO2), files matching neither but at
+                          FROM are listed apart. Not with --nightly.
+    --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
 
@@ -382,10 +434,35 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
         }
     }
-    if !cfg.corrupt_sources.is_empty() && cfg.complete_update {
-        return Err("--corrupt-source cannot be combined with --complete-update (a complete MAR has no \
-                    `patch` instruction, so no source check)"
-            .to_string());
+    // With --chain, --block-draft / --corrupt-source are step-2 triggers, so
+    // what matters is whether step 2's MAR is complete.
+    let corrupt_mar_complete = match &cfg.chain {
+        None | Some(ChainMode::Same) => cfg.complete_update,
+        Some(ChainMode::Complete) => true,
+        Some(ChainMode::Next(_)) => false,
+    };
+    if !cfg.corrupt_sources.is_empty() && corrupt_mar_complete {
+        return Err(format!(
+            "--corrupt-source cannot be combined with {} (a complete MAR has no `patch` instruction, so no source check)",
+            if cfg.chain.is_some() { "a complete step-2 MAR" } else { "--complete-update" }
+        ));
+    }
+    if let Some(chain) = &cfg.chain {
+        if cfg.kill_at_discard.is_none() {
+            return Err("--chain / --chain-mar require --kill-at-discard (step 1 is a killed update)".to_string());
+        }
+        if let ChainMode::Next(_) = chain {
+            if cfg.nightly {
+                return Err("--chain-mar is not supported in nightly mode".to_string());
+            }
+            if cfg.chain_mar_from.as_deref() != Some(cfg.to.as_str()) {
+                return Err(format!(
+                    "--chain-mar {}-...: the first version must be --to ({})",
+                    cfg.chain_mar_from.as_deref().unwrap_or(""),
+                    cfg.to
+                ));
+            }
+        }
     }
     if cfg.kill_at_discard.is_some() {
         for (set, flag) in [
@@ -394,8 +471,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             (cfg.interrupt_test, "--interrupt-test"),
             (cfg.windbgx, "--windbgx"),
             (cfg.hold.is_some(), "--hold"),
-            (cfg.block_draft.is_some(), "--block-draft"),
-            (!cfg.corrupt_sources.is_empty(), "--corrupt-source"),
+            // With --chain these are step 2's triggers.
+            (cfg.block_draft.is_some() && cfg.chain.is_none(), "--block-draft"),
+            (!cfg.corrupt_sources.is_empty() && cfg.chain.is_none(), "--corrupt-source"),
             (cfg.launch_during.is_some(), "--launch-during"),
             (cfg.simulate_removefile, "--simulate-removefile"),
         ] {
@@ -1077,7 +1155,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     // --- --stale-backup / --block-draft: validate and build the planted content ---
     let stale_backups = build_stale_backups(cfg, &manifest, &root, &install_base_path, &from_manifest, &to_manifest)?;
-    if let Some(ref f) = cfg.block_draft {
+    // With --chain, --block-draft / --corrupt-source belong to step 2 (validated
+    // against step 2's MAR by prepare_chain), not to this update.
+    let step1_block_draft = if cfg.chain.is_some() { None } else { cfg.block_draft.as_ref() };
+    if let Some(f) = step1_block_draft {
         let ops = manifest_ops(&manifest, f);
         if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not")) {
             return Err(format!(
@@ -1094,10 +1175,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             ops.join(", ")
         );
     }
-    let corrupt_sources = build_corrupt_sources(cfg, &manifest, &install_base_path, &from_manifest, &to_manifest)?;
+    let corrupt_sources = if cfg.chain.is_some() {
+        Vec::new()
+    } else {
+        build_corrupt_sources(cfg, &manifest, &install_base_path, &from_manifest, &to_manifest)?
+    };
     let injections = updater::Injections {
         stale_backups: &stale_backups,
-        block_draft: cfg.block_draft.as_deref(),
+        block_draft: step1_block_draft.map(String::as_str),
         corrupt_sources: &corrupt_sources,
     };
     let injected_hashes = injections.injected_hashes();
@@ -1179,6 +1264,78 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         mar_file
     };
 
+    // --- --chain: step 2's MAR, references and failure triggers -----------
+    let chain_ctx = match &cfg.chain {
+        None => None,
+        Some(mode) => {
+            let (mar, next) = match mode {
+                ChainMode::Same => (mar_file.clone(), None),
+                ChainMode::Complete => (to_complete_mar.clone(), None),
+                ChainMode::Next(to2) => {
+                    let url = mozilla::partial_mar_url(&cfg.to, to2, &cfg.platform, None);
+                    let partial = downloads.join(format!("firefox-{}-{to2}.partial.mar", cfg.to));
+                    println!("\n--chain-mar: partial MAR ({} -> {to2}, step 2):\n  {url}", cfg.to);
+                    mozilla::download(&agent, &url, &partial)?;
+                    let url = mozilla::complete_mar_url(to2, &cfg.platform, None);
+                    let complete = downloads.join(format!("firefox-{to2}.complete.mar"));
+                    println!("--chain-mar: complete MAR (signed {to2}, third reference tree):\n  {url}");
+                    mozilla::download(&agent, &url, &complete)?;
+                    let base = install_base_root.join(format!("firefox-{to2}"));
+                    mar::build_signed_base(&complete, &base, channel_id)?;
+                    let (version, build_id) = mar::app_version(&base)?;
+                    println!("  --chain-mar base {}: Version={version} BuildID={build_id}", base.display());
+                    if version != app_ver(to2) {
+                        return Err(format!(
+                            "--chain-mar base {} is Version={version}, expected {}; delete it to force re-extraction",
+                            base.display(),
+                            app_ver(to2)
+                        ));
+                    }
+                    let manifest = manifest::Manifest::load_or_build(
+                        &base,
+                        &install_base_root.join(format!("firefox-{to2}.manifest.tsv")),
+                    )?;
+                    let expected = profile::ExpectedStamps::from_trees(&to_base, &base)?;
+                    (partial, Some(ChainNext { manifest, label: to2.clone(), expected }))
+                }
+            };
+            let m2 = mar::read_manifest(&mar)?;
+            if let Some(ref f) = cfg.block_draft {
+                let ops = manifest_ops(&m2, f);
+                if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not")) {
+                    return Err(format!(
+                        "--block-draft {f} (step 2): must be a patch/add target in the step-2 updatev3.manifest (found: {})",
+                        if ops.is_empty() { "not a target".to_string() } else { ops.join(", ") }
+                    ));
+                }
+            }
+            for f in &cfg.corrupt_sources {
+                let ops = manifest_ops(&m2, f);
+                if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if")) {
+                    return Err(format!(
+                        "--corrupt-source {f} (step 2): must be a patch target in the step-2 updatev3.manifest (found: {})",
+                        if ops.is_empty() { "not a target".to_string() } else { ops.join(", ") }
+                    ));
+                }
+            }
+            println!(
+                "--chain {}: step 2 = {} with the installed updater.exe{}{}{}",
+                mode.label(),
+                mar.display(),
+                cfg.block_draft.as_ref().map_or(String::new(), |f| format!(", --block-draft {f}")),
+                if cfg.corrupt_sources.is_empty() { String::new() } else { format!(", --corrupt-source {}", cfg.corrupt_sources.join(",")) },
+                next.as_ref().map_or(String::new(), |n| format!("; judged against ({to_label}, {})", n.label)),
+            );
+            Some(ChainCtx {
+                mode: mode.clone(),
+                mar,
+                next,
+                block_draft: cfg.block_draft.clone(),
+                corrupt_sources: cfg.corrupt_sources.clone(),
+            })
+        }
+    };
+
     // --- Lock test: hold files open directly, no Firefox -----------------
     if cfg.lock_test {
         println!("\n== Lock test: holding dependentlibs.list + DLLs open during update ==");
@@ -1243,6 +1400,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let mut tally: Vec<(&'static str, profile::ProfileVerdict)> = Vec::new();
     let mut relaunch_tally: Vec<(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)> = Vec::new();
     let mut lockout_dirs: Vec<PathBuf> = Vec::new();
+    let mut chain_all_ok = true;
     let mut n = 0u32;
     for &delay in &delays {
         for iter in 1..=cfg.iterations {
@@ -1252,10 +1410,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     format!("pause-at {} (stray-exit {})", p.at.label(), p.stray_exit.label()),
                     format!("pause-iter{iter}"),
                 ),
-                (None, Some(k)) => (
-                    format!("kill-at-discard {}", k.label),
-                    format!("kill-{}-iter{iter}", k.label.replace('/', "_")),
-                ),
+                (None, Some(k)) => match &chain_ctx {
+                    Some(c) => (
+                        format!("kill-at-discard {}, then --chain {}", k.label, c.mode.label()),
+                        format!("chain-{}-kill-{}-iter{iter}", c.mode.label(), k.label.replace('/', "_")),
+                    ),
+                    None => (
+                        format!("kill-at-discard {}", k.label),
+                        format!("kill-{}-iter{iter}", k.label.replace('/', "_")),
+                    ),
+                },
                 (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
                 (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
@@ -1282,21 +1446,28 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 &injections,
                 &expected,
             )?;
+            // --chain: step 1 is recorded under step1/, and from here on
+            // `outcome` is step 2's (tree state, profile, relaunch, snapshot name).
+            let mut chain_out: Option<ChainOut> = None;
+            if let Some(ctx) = &chain_ctx {
+                let (step2, c) = run_chain(
+                    cfg, ctx, &run_dir, &run_name, outcome, &from_manifest, &to_manifest, &expected,
+                    &from_label, &to_label, classify_ignore,
+                )?;
+                chain_all_ok &= c.end_to_end;
+                outcome = step2;
+                chain_out = Some(c);
+            }
             let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
             // Relaunch before the snapshot rename, so the install path still
             // matches the stamp's LastPlatformDir.
             if cfg.relaunch_check && ahead {
-                let install = run_dir.join("install");
-                let r = updater::relaunch_on_profile(&install, &run_dir.join("ffprofile"), &[], None)?;
-                if r.verdict == updater::RelaunchVerdict::Lockout {
-                    let copy = run_dir.join("ffprofile-allow-downgrade");
-                    updater::copy_profile(&run_dir.join("ffprofile"), &copy)?;
-                    outcome.relaunch_control =
-                        Some(updater::relaunch_on_profile(&install, &copy, &["--allow-downgrade"], None)?);
-                }
-                outcome.relaunch = Some(r);
+                relaunch_check(&run_dir, &mut outcome)?;
             }
-            let mut buf = report(&run_name, &outcome, cfg.split_dirty);
+            let mut buf = match &chain_out {
+                Some(c) => format!("{}{}", c.prefix, report(&format!("{run_name} [step 2]"), &outcome, cfg.split_dirty)),
+                None => report(&run_name, &outcome, cfg.split_dirty),
+            };
 
             let state_suffix = match outcome.tree_state {
                 TreeState::Damaged => "DAMAGED",
@@ -1324,8 +1495,19 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             if let Some(w) = probe_env().write_into(status_file.parent().unwrap_or(&run_dir)) {
                 buf.push_str(&w);
             }
+            // --chain: step 2's own records go to step2/ (step 1's are in step1/).
+            let step_dir = match chain_out {
+                Some(_) => status_file.with_file_name("step2"),
+                None => status_file.parent().unwrap_or(&run_dir).to_path_buf(),
+            };
+            if chain_out.is_some() {
+                let f = step_dir.join("profile-status.txt");
+                if let Err(e) = std::fs::write(&f, profile_status_text(&outcome)) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
             if let Some(inj) = &outcome.injections {
-                let f = status_file.with_file_name("stale-backup.txt");
+                let f = step_dir.join("stale-backup.txt");
                 if let Err(e) = std::fs::write(&f, format!("{}{}", inj.render(), outcome.log_scan.render())) {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
@@ -1340,20 +1522,33 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
             if outcome.tree_state == TreeState::Damaged {
                 let install_in_snapshot = snapshot.join("install");
-                let summary_report = from_manifest
-                    .classify(&to_manifest, &install_in_snapshot, true, classify_ignore)
-                    .and_then(|mut r| r.mark_injected(&install_in_snapshot, &injected_hashes).map(|_| r))
+                // --chain-mar: step 2 is judged against (TO, TO2).
+                let (sum_from, sum_to, sum_from_label, sum_to_label) =
+                    match chain_ctx.as_ref().and_then(|c| c.next.as_ref()) {
+                        Some(n) => (&to_manifest, &n.manifest, to_label.as_str(), n.label.as_str()),
+                        None => (&from_manifest, &to_manifest, from_label.as_str(), to_label.as_str()),
+                    };
+                let hashes = chain_out.as_ref().map_or(&injected_hashes, |c| &c.injected);
+                let summary_report = sum_from
+                    .classify(sum_to, &install_in_snapshot, true, classify_ignore)
+                    .and_then(|mut r| r.mark_injected(&install_in_snapshot, hashes).map(|_| r))
                     .unwrap_or_else(|e| {
                         buf.push_str(&format!("  warning: re-classify for summary failed: {e}\n"));
                         outcome.report.clone()
                     });
-                if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), &from_label, &to_label) {
+                if let Err(e) = summary_report.write_summary(&install_in_snapshot.join("file-status.txt"), sum_from_label, sum_to_label) {
                     buf.push_str(&format!("  warning: could not write file-status summary: {e}\n"));
                 }
                 damaged_dirs.push(snapshot.clone());
             }
             if lockout {
-                lockout_dirs.push(if snapshot.exists() { snapshot } else { run_dir.clone() });
+                lockout_dirs.push(if snapshot.exists() { snapshot.clone() } else { run_dir.clone() });
+            }
+            if chain_out.is_some() {
+                let f = status_file.with_file_name("chain.txt");
+                if let Err(e) = std::fs::write(&f, &buf) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
             }
 
             print!("{buf}");
@@ -1369,20 +1564,31 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     // --- 4. Report / verify ----------------------------------------------
     let code = report_damaged(cfg, &work, damaged, &damaged_dirs)?;
-    if !cfg.relaunch_check {
-        return Ok(code);
-    }
-    if lockout_dirs.is_empty() {
+    let lockout_code = if !cfg.relaunch_check {
+        code
+    } else if lockout_dirs.is_empty() {
         println!("\nNo LOCKOUT reproduced this sweep (--relaunch-check).");
-        Ok(ExitCode::FAILURE)
+        ExitCode::FAILURE
     } else {
         println!("\n================ DOWNGRADE LOCKOUT REPRODUCED ================");
         println!("{} attempt(s) left a profile the installed build refuses to open:", lockout_dirs.len());
         for d in &lockout_dirs {
             println!("  {}", d.display());
         }
-        Ok(ExitCode::SUCCESS)
+        ExitCode::SUCCESS
+    };
+    // --chain: the result of step 2 is the finding, not a pass/fail; exit 0
+    // iff every chain ran end to end (step 1 killed at its discard, TO stamped
+    // the profile, the step-2 updater exited on its own).
+    if chain_ctx.is_some() {
+        println!(
+            "\n--chain: {} ran end to end{}",
+            if chain_all_ok { "every attempt" } else { "NOT every attempt" },
+            if chain_all_ok { "" } else { " (see the per-attempt `chain: end to end` lines)" }
+        );
+        return Ok(if chain_all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
+    Ok(lockout_code)
 }
 
 /// `--scan-logs`: scan every log, print one line per hit; exit 0 if any hit.
@@ -1478,6 +1684,218 @@ fn report_damaged(
             println!("\nNo DAMAGED tree in this sweep -- the race is timing-dependent.");
             println!("Re-run, raise --iterations, or adjust --delays to hit it.");
             Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// `--relaunch-check` on `run_dir/install` + `ffprofile/` (before the snapshot
+/// rename), plus the `--allow-downgrade` control on a copy after a LOCKOUT.
+fn relaunch_check(run_dir: &std::path::Path, outcome: &mut updater::Outcome) -> Result<(), String> {
+    let install = run_dir.join("install");
+    let r = updater::relaunch_on_profile(&install, &run_dir.join("ffprofile"), &[], None)?;
+    if r.verdict == updater::RelaunchVerdict::Lockout {
+        let copy = run_dir.join("ffprofile-allow-downgrade");
+        updater::remove_tree_retry(&copy)?;
+        updater::copy_profile(&run_dir.join("ffprofile"), &copy)?;
+        outcome.relaunch_control = Some(updater::relaunch_on_profile(&install, &copy, &["--allow-downgrade"], None)?);
+    }
+    outcome.relaunch = Some(r);
+    Ok(())
+}
+
+/// `--chain-mar`: the third reference tree (TO2).
+struct ChainNext {
+    manifest: manifest::Manifest,
+    label: String,
+    /// (TO, TO2) stamps: step 2's FROM is TO.
+    expected: profile::ExpectedStamps,
+}
+
+/// `--chain` step 2: MAR, references and failure triggers, fixed for the sweep.
+struct ChainCtx {
+    mode: ChainMode,
+    mar: PathBuf,
+    /// `--chain-mar`: step 2 is judged against (TO, TO2) instead of (FROM, TO).
+    next: Option<ChainNext>,
+    block_draft: Option<String>,
+    corrupt_sources: Vec<String>,
+}
+
+/// What `run_chain` hands back besides step 2's `Outcome`.
+struct ChainOut {
+    /// Step 1's report and the chain lines, printed before step 2's report.
+    prefix: String,
+    end_to_end: bool,
+    /// Step 2's `--corrupt-source` hashes (for the DAMAGED summary).
+    injected: Vec<(String, manifest::FileHash)>,
+}
+
+/// `--chain` (G8), after step 1 (`--kill-at-discard`) returned `step1`:
+/// record step 1 under `run_dir/step1/`, launch the tree's firefox.exe on
+/// `ffprofile/` until it has the TO stamp (then kill it, as `--swap-test`
+/// step 1), and run step 2 with the installed updater (`updater::chain_step2`),
+/// recording its update.log/update.status under `run_dir/step2/`. The caller
+/// does step 2's `--relaunch-check`, profile-status.txt and snapshot.
+#[allow(clippy::too_many_arguments)]
+fn run_chain(
+    cfg: &Config,
+    ctx: &ChainCtx,
+    run_dir: &std::path::Path,
+    run_name: &str,
+    mut step1: updater::Outcome,
+    from_manifest: &manifest::Manifest,
+    to_manifest: &manifest::Manifest,
+    expected: &profile::ExpectedStamps,
+    from_label: &str,
+    to_label: &str,
+    classify_ignore: &[&str],
+) -> Result<(updater::Outcome, ChainOut), String> {
+    use std::fmt::Write;
+    use std::time::Duration;
+    let install = run_dir.join("install");
+    let ffprofile = run_dir.join("ffprofile");
+    let patch = run_dir.join("patch");
+
+    // 1. Step 1's verdicts and records.
+    if cfg.relaunch_check && step1.profile.verdict == profile::ProfileVerdict::Ahead {
+        relaunch_check(run_dir, &mut step1)?;
+    }
+    let mut buf = report(&format!("{run_name} [step 1]"), &step1, cfg.split_dirty);
+    let step1_dir = run_dir.join("step1");
+    save_step_records(&patch, &step1_dir, &step1, &mut buf);
+    if step1.tree_state == TreeState::Damaged {
+        match from_manifest.classify(to_manifest, &install, true, classify_ignore) {
+            Ok(r) => {
+                if let Err(e) = r.write_summary(&step1_dir.join("file-status.txt"), from_label, to_label) {
+                    let _ = writeln!(buf, "  warning: step 1 file-status summary: {e}");
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(buf, "  warning: step 1 re-classify: {e}");
+            }
+        }
+    }
+
+    // 2. TO on ffprofile/ until it stamps.
+    println!("    chain: launching the tree's firefox.exe on ffprofile until it stamps {} ...", expected.to.version);
+    let stamped = updater::stamp_profile(&install, &ffprofile, &expected.to, Duration::from_secs(30), Duration::from_secs(3))?;
+    let stamp = profile::Stamp::read(&ffprofile).map_or("(none)".to_string(), |s| s.to_string());
+    let backups_after = updater::find_backups(&install)?.len();
+    let _ = writeln!(
+        buf,
+        "  chain: firefox.exe on ffprofile: {} (stamp now {stamp}); .moz-backup files before/after this launch: {} / {backups_after}",
+        match stamped {
+            Some(ms) => format!("TO stamp after {ms} ms, ran 3 s more, killed"),
+            None => "NO TO stamp within 30 s".to_string(),
+        },
+        step1.backups.len(),
+    );
+
+    // 3. Step 2 with the installed updater.
+    let updater_is = match manifest::hash_file(&install.join("updater.exe")) {
+        Err(_) => "missing".to_string(),
+        Ok(h) if to_manifest.files.get("updater.exe") == Some(&h) => format!("at TO, {to_label}"),
+        Ok(h) if from_manifest.files.get("updater.exe") == Some(&h) => format!("at FROM, {from_label}"),
+        Ok(_) => "matches neither FROM nor TO".to_string(),
+    };
+    let mut corrupt = Vec::new();
+    for f in &ctx.corrupt_sources {
+        corrupt.push(
+            updater::corrupt_installed(&install, f, corrupt_offset)?
+                .ok_or_else(|| format!("--corrupt-source {f} (step 2): missing or empty in the installed tree"))?,
+        );
+    }
+    let inj = updater::Injections { stale_backups: &[], block_draft: ctx.block_draft.as_deref(), corrupt_sources: &corrupt };
+    let (m_from, m_to, exp2) = match &ctx.next {
+        Some(n) => (to_manifest, &n.manifest, n.expected.clone()),
+        None => (from_manifest, to_manifest, expected.clone()),
+    };
+    let _ = writeln!(
+        buf,
+        "  chain step 2: {} ({}) with the installed updater.exe ({updater_is}){}",
+        ctx.mode.label(),
+        ctx.mar.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+        match &ctx.next {
+            Some(n) => format!("; judged against ({to_label}, {})", n.label),
+            None => String::new(),
+        }
+    );
+    println!("    chain step 2: running the installed updater.exe on {} ...", ctx.mar.display());
+    let mut step2 = updater::chain_step2(run_dir, &ctx.mar, cfg.callback.then_some(cfg.callback_profile), &inj, m_from, m_to, &exp2)?;
+    if ctx.next.is_some() {
+        // A third reference: files matching neither TO nor TO2 may be FROM's
+        // (step 1's backups restored by a step-2 rollback).
+        let at_from: Vec<String> = step2
+            .report
+            .corrupt
+            .iter()
+            .filter(|f| {
+                from_manifest.files.get(*f).is_some_and(|h| manifest::hash_file(&install.join(f)).ok().as_ref() == Some(h))
+            })
+            .cloned()
+            .collect();
+        if !at_from.is_empty() {
+            let _ = writeln!(
+                buf,
+                "  chain step 2: {} file(s) matching neither {to_label} nor the next version are at FROM ({from_label}): {}",
+                at_from.len(),
+                at_from.join(", ")
+            );
+            if at_from.iter().any(|f| f.eq_ignore_ascii_case("firefox.exe")) {
+                step2.profile.override_installed(&expected.from.version);
+                let _ = writeln!(buf, "  chain step 2: firefox.exe is FROM's: profile judged against {}", expected.from.version);
+            }
+        }
+    }
+    let step2_dir = run_dir.join("step2");
+    for name in ["update.log", "update.status"] {
+        if let Err(e) = std::fs::create_dir_all(&step2_dir).and_then(|_| std::fs::copy(patch.join(name), step2_dir.join(name))) {
+            let _ = writeln!(buf, "  warning: save step 2 {name}: {e}");
+        }
+    }
+    let killed = step1.kill.as_ref().is_some_and(|k| k.killed_ms.is_some());
+    let end_to_end = killed && stamped.is_some() && step2.exit != -1;
+    let _ = writeln!(
+        buf,
+        "  chain: end to end: {}",
+        if end_to_end {
+            "yes".to_string()
+        } else {
+            format!(
+                "NO (step 1 killed at the discard: {}; TO stamped: {}; step-2 updater exited on its own: {})",
+                killed,
+                stamped.is_some(),
+                step2.exit != -1
+            )
+        }
+    );
+    Ok((step2, ChainOut { prefix: buf, end_to_end, injected: inj.injected_hashes() }))
+}
+
+/// `--chain`: copy step 1's update.log / update.status from `patch` into
+/// `dir` and write its profile-status.txt, kill-at-discard.txt and
+/// stale-backup.txt there (warnings go to `buf`).
+fn save_step_records(patch: &std::path::Path, dir: &std::path::Path, o: &updater::Outcome, buf: &mut String) {
+    use std::fmt::Write;
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        let _ = writeln!(buf, "  warning: create {}: {e}", dir.display());
+        return;
+    }
+    for name in ["update.log", "update.status"] {
+        if let Err(e) = std::fs::copy(patch.join(name), dir.join(name)) {
+            let _ = writeln!(buf, "  warning: save {name} into {}: {e}", dir.display());
+        }
+    }
+    let mut files = vec![("profile-status.txt", profile_status_text(o))];
+    if let Some(k) = &o.kill {
+        files.push(("kill-at-discard.txt", format!("{}update.status: {}\n", k.render(), o.status)));
+    }
+    if let Some(inj) = &o.injections {
+        files.push(("stale-backup.txt", format!("{}{}", inj.render(), o.log_scan.render())));
+    }
+    for (name, text) in files {
+        if let Err(e) = std::fs::write(dir.join(name), text) {
+            let _ = writeln!(buf, "  warning: write {}\\{name}: {e}", dir.display());
         }
     }
 }
@@ -2160,6 +2578,27 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--corrupt-source" => cfg.corrupt_sources.push(next_val(&mut args, "--corrupt-source")?.replace('\\', "/")),
             "--kill-at-discard" => {
                 cfg.kill_at_discard = Some(next_val(&mut args, "--kill-at-discard")?.replace('\\', "/"))
+            }
+            "--chain" => {
+                cfg.chain = Some(match next_val(&mut args, "--chain")?.as_str() {
+                    "same" => ChainMode::Same,
+                    "complete" => ChainMode::Complete,
+                    other => {
+                        return Err(format!(
+                            "bad --chain: {other} (same|complete; for a next-version partial use --chain-mar <to>-<to2>)"
+                        ))
+                    }
+                });
+            }
+            "--chain-mar" => {
+                let v = next_val(&mut args, "--chain-mar")?;
+                // Versions contain no `-`: split at the only one.
+                let (to, to2) = v
+                    .split_once('-')
+                    .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('-'))
+                    .ok_or_else(|| format!("bad --chain-mar: {v} (expected <to>-<to2>, e.g. 157.0b1-157.0b2)"))?;
+                cfg.chain_mar_from = Some(to.to_string());
+                cfg.chain = Some(ChainMode::Next(to2.to_string()));
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,

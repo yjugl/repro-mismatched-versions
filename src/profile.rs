@@ -157,6 +157,18 @@ impl ProfileReport {
         ProfileReport { stamp, source, exe, xul, installed_version, verdict, expected: expected.clone() }
     }
 
+    /// `--chain-mar` step 2: the installed firefox.exe matches neither step-2
+    /// reference but an older tree (step 1's FROM): judge the stamp against
+    /// that `version` instead.
+    pub fn override_installed(&mut self, version: &str) {
+        self.installed_version = version.to_string();
+        self.verdict = match &self.stamp {
+            None => ProfileVerdict::NoStamp,
+            Some(s) if major(&s.version) > major(version) => ProfileVerdict::Ahead,
+            Some(_) => ProfileVerdict::NotAhead,
+        };
+    }
+
     pub fn render(&self) -> String {
         let stamp = self.stamp.as_ref().map_or("(none)".to_string(), |s| s.to_string());
         let unknown = if self.exe == ExeSource::Unknown { " (exe unknown, assuming FROM)" } else { "" };

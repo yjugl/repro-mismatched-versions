@@ -538,6 +538,110 @@ pub fn launch_during_update(
     Ok(o)
 }
 
+/// `--chain` (G8) step 2: run the tree's own (installed) `updater.exe` on
+/// `mar_file`, in place and non-staged like step 1 (same callback args), with
+/// no stray, on the existing `run_dir/install` (step 1's tree, `ffprofile/`
+/// stamped by TO in between). `patch/` is recreated (step 1's copies must be
+/// saved first). `injections` are the step-2 failure triggers (`--block-draft`,
+/// `--corrupt-source` built against the installed files); `from_manifest` /
+/// `to_manifest` / `expected` are step 2's references.
+pub fn chain_step2(
+    run_dir: &Path,
+    mar_file: &Path,
+    callback: Option<CallbackProfile>,
+    injections: &Injections,
+    from_manifest: &Manifest,
+    to_manifest: &Manifest,
+    expected: &ExpectedStamps,
+) -> Result<Outcome, String> {
+    let install_dir = run_dir.join("install");
+    let patch_dir = run_dir.join("patch");
+    remove_tree_retry(&patch_dir)?;
+    fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
+    fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
+    fs::write(patch_dir.join("update.status"), b"pending").map_err(|e| format!("write update.status: {e}"))?;
+    fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
+    let updater = install_dir.join("updater.exe");
+    let firefox = install_dir.join("firefox.exe");
+    if !updater.exists() {
+        return Err(format!("chain step 2: installed updater.exe not found: {}", updater.display()));
+    }
+
+    let mut held: Vec<HeldFile> = Vec::new();
+    plant_corrupt_sources(&install_dir, injections.corrupt_sources)?;
+    if let Some(rel) = injections.block_draft {
+        let draft_rel = format!("{rel}.moz-draft");
+        let path = install_dir.join(draft_rel.replace('/', "\\"));
+        fs::write(&path, b"bug1681745-repro --block-draft\r\n")
+            .map_err(|e| format!("--block-draft: write {}: {e}", path.display()))?;
+        held.push(HeldFile::open(&install_dir, &draft_rel, "--block-draft")?);
+    }
+
+    let mut args: Vec<String> = vec![
+        "3".to_string(),
+        patch_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        install_dir.to_string_lossy().into_owned(),
+        "first".to_string(),
+        "0".to_string(),
+    ];
+    if let Some(mode) = callback {
+        push_callback_args(&mut args, &install_dir, &firefox, run_dir, mode)?;
+    }
+    let mut proc = Command::new(&updater)
+        .current_dir(&install_dir)
+        .args(&args)
+        .env("MOZ_NO_REMOTE", "1")
+        .spawn()
+        .map_err(|e| format!("chain step 2: start installed updater.exe: {e}"))?;
+    let exit = wait_with_timeout(&mut proc, Duration::from_secs(120)).unwrap_or_else(|| {
+        let _ = proc.kill();
+        let _ = proc.wait();
+        -1
+    });
+    drop(held);
+    // Let the callback start (as the sweep's post-exit hold), then tear down.
+    thread::sleep(Duration::from_millis(1500));
+    let crashreporter_found = kill_firefox_in(&install_dir);
+    cleanup_firefox_registrations(&install_dir);
+    thread::sleep(Duration::from_millis(800));
+
+    let mut o = finish_classify(
+        from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+        "<no stray launched (--chain step 2)>".to_string(), crashreporter_found,
+        false, false, expected, None,
+    )?;
+    if !injections.corrupt_sources.is_empty() {
+        apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
+    }
+    if injections.active() {
+        o.injections = Some(injection_report(
+            &install_dir,
+            &patch_dir.join("update.log"),
+            injections,
+            from_manifest,
+            to_manifest,
+        ));
+    }
+    Ok(o)
+}
+
+/// `--chain` step 2 `--corrupt-source FILE`: FILE's *installed* content (after
+/// step 1 and the TO launch) with one byte flipped at `offset` (see
+/// `corrupt_offset` in main.rs). Returns `None` if FILE is missing or empty.
+pub fn corrupt_installed(install_dir: &Path, file: &str, offset_of: impl Fn(&[u8]) -> u64) -> Result<Option<CorruptSource>, String> {
+    let path = install_dir.join(file.replace('/', "\\"));
+    let Ok(mut bytes) = fs::read(&path) else { return Ok(None) };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let offset = offset_of(&bytes);
+    bytes[offset as usize] ^= 0xFF;
+    let byte = bytes[offset as usize];
+    let hash = crate::manifest::hash_bytes(&bytes);
+    Ok(Some(CorruptSource { file: file.to_string(), offset, byte, hash }))
+}
+
 /// Write each `--stale-backup` `FILE.moz-backup` into `install_dir`.
 fn plant_stale_backups(install_dir: &Path, stale: &[StaleBackup]) -> Result<(), String> {
     for sb in stale {
