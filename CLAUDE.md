@@ -54,6 +54,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --pause-at commit:xul.dll --hold-draft --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MR1  # H4 M3: Fe (pure EXECUTE failure at xul.dll, no stray): ROLLBACK, S back under firefox.exe.moz-backup
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --manifest-variant MG --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe  # H1 shape for H2+: a rewritten MAR applied by an updater that accepts unsigned MARs (complete: --complete-update --manifest-variant MC --custom-updater-inplace)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1  # I1 / S5: install on the 495 MB volume Z:, out of space at xul.dll's draft (failed: 70), ROLLBACK, tree copied back to work/, Z: left empty
@@ -70,6 +71,10 @@ binaries, and a start-time `--hold` on a complete update fails in the early
 precomplete REMOVEFILE pass. Instead, `--pause-at commit:FILE` blocks the
 post-fix updater inside FILE's draft commit with an oplock on
 `FILE.moz-draft`, and `--hold-draft` keeps that handle open so the commit fails.
+With `--no-stray` (H4-run, Fe) no stray is launched at the pause and
+any FILE is accepted: `--pause-at commit:xul.dll --hold-draft --no-stray` is
+a pure EXECUTE failure before `firefox.exe` (`failed: 7`; the held
+`xul.dll.moz-draft` is left behind).
 
 D7/D8 (phase F): `--stale-backup FILE[=SRC]` plants `FILE.moz-backup`
 (SRC's bytes, or FILE's FROM content + a marker) before the updater starts;

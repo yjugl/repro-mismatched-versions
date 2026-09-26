@@ -369,12 +369,16 @@ pub struct PauseSpec {
     /// stray, open `install/FILE` without `FILE_SHARE_DELETE` and hold it
     /// until the updater exits.
     pub hold_at_trigger: Option<String>,
+    /// `--no-stray` with `commit:FILE --hold-draft` (H4-run): the pause is a
+    /// pure EXECUTE-failure injection, no stray is launched.
+    pub no_stray: bool,
 }
 
 impl PauseSpec {
-    /// A stray is launched at the pause unless a G12 action replaces it.
+    /// A stray is launched at the pause unless a G12 action replaces it or
+    /// `--no-stray` is given (`commit:FILE --hold-draft` only).
     pub fn launches_stray(&self) -> bool {
-        self.probe_open.is_none() && self.hold_at_trigger.is_none()
+        !self.no_stray && self.probe_open.is_none() && self.hold_at_trigger.is_none()
     }
 }
 
@@ -1488,7 +1492,7 @@ fn launch_during_update_inner(
 
             if !spec.launches_stray() {
                 // 3'. G12: --probe-open / --hold-at-trigger (done at the trigger,
-                // above) replace the stray.
+                // above) replace the stray; with --no-stray (H4-run) there is none.
             } else {
                 // 3. Launch the stray; wait up to 20 s for its stamp.
                 let mut ff = match firefox_command(&firefox, &install_dir, &profile_dir).spawn() {

@@ -476,14 +476,18 @@ OPTIONS:
                           pause-iter<N>. With new-binaries, a --hold FILE must
                           come after both binaries in updatev3.manifest. Not
                           with --windbgx or --lock-test, nor with --no-stray
-                          unless --probe-open / --hold-at-trigger is given.
+                          unless --probe-open / --hold-at-trigger is given
+                          or it is commit:FILE --hold-draft (no stray: a pure
+                          EXECUTE failure at FILE, any FILE, e.g. xul.dll).
     --stray-exit <kill|keep>  With --pause-at: kill the stray before resuming
                           the updater, or leave it running  [default: keep]
     --hold-draft          With --pause-at commit:FILE: on resume, keep the
                           draft's handle (no FILE_SHARE_DELETE) open until the
                           updater exits, so FILE's commit rename fails
                           (failed: 7) and the updater rolls back after the
-                          stray stamped. FILE must come after both binaries.
+                          stray stamped. FILE must come after both binaries
+                          (any FILE with --no-stray: no stray, e.g. commit:
+                          xul.dll = an EXECUTE failure before firefox.exe).
                           Partials from 155 on end with firefox.exe, so for a
                           failure after it use --complete-update, e.g.
                           --complete-update --pause-at commit:browser/omni.ja
@@ -825,6 +829,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     // G12: --probe-open / --hold-at-trigger replace the stray at the pause.
     let pause_action = cfg.probe_open.is_some() || cfg.hold_at_trigger.is_some();
+    // H4-run: --pause-at commit:FILE --hold-draft --no-stray is a pure
+    // EXECUTE-failure injection (Fe), with no stray at the pause.
+    let pure_hold = cfg.no_stray && cfg.hold_draft && matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_)));
     if pause_action && cfg.pause_at.is_none() {
         return Err("--probe-open / --hold-at-trigger require --pause-at (they act at the pause)".to_string());
     }
@@ -832,14 +839,20 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         for (set, flag) in [
             (cfg.windbgx, "--windbgx"),
             (cfg.lock_test, "--lock-test"),
-            (cfg.no_stray && !pause_action, "--no-stray (unless --probe-open / --hold-at-trigger replace the stray)"),
+            (
+                cfg.no_stray && !pause_action && !pure_hold,
+                "--no-stray (unless --probe-open / --hold-at-trigger replace the stray, or commit:FILE --hold-draft)",
+            ),
         ] {
             if set {
                 return Err(format!("--pause-at cannot be combined with {flag}"));
             }
         }
-        if pause_action && cfg.stray_exit.is_some() {
-            return Err("--stray-exit needs a stray at the pause; --probe-open / --hold-at-trigger launch none".to_string());
+        if (pause_action || cfg.no_stray) && cfg.stray_exit.is_some() {
+            return Err(
+                "--stray-exit needs a stray at the pause; --probe-open / --hold-at-trigger / --no-stray launch none"
+                    .to_string(),
+            );
         }
         if cfg.stray_before && !pause_action {
             return Err(
@@ -1806,7 +1819,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 let i = idx(f).ok_or_else(|| {
                     format!("--pause-at commit:{f}: not a target in updatev3.manifest (see the listing above)")
                 })?;
-                if cfg.hold_draft {
+                // With --no-stray (H4-run: a pure EXECUTE failure) no stray stamps, so
+                // any FILE is fine, e.g. commit:xul.dll = an EXECUTE failure before firefox.exe.
+                if cfg.hold_draft && !cfg.no_stray {
                     for b in updater::NEW_BINARIES {
                         if let Some(bi) = idx(b) {
                             if i <= bi {
@@ -1938,6 +1953,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         hold_draft: cfg.hold_draft,
         probe_open: cfg.probe_open.clone(),
         hold_at_trigger: cfg.hold_at_trigger.clone(),
+        no_stray: cfg.no_stray,
     });
     // --pause-at, --kill-at-discard, --staged, --stray-before and
     // --expect-signature-failure imply --delays 0.
@@ -2205,11 +2221,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             let (delay_label, run_name) = match (&pause_spec, &kill_spec) {
                 (Some(p), _) if !p.launches_stray() => (
                     format!(
-                        "pause-at {}{}{}{}",
+                        "pause-at {}{}{}{}{}",
                         p.at.label(),
                         p.probe_open.as_ref().map_or(String::new(), |f| format!(", probe-open {f}")),
                         p.hold_at_trigger.as_ref().map_or(String::new(), |f| format!(", hold-at-trigger {f}")),
-                        if cfg.stray_before { ", stray-before" } else { "" }
+                        if cfg.stray_before { ", stray-before" } else { "" },
+                        if p.no_stray { ", hold-draft, no stray" } else { "" }
                     ),
                     format!("pause-iter{iter}"),
                 ),
