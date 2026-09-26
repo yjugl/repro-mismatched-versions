@@ -131,6 +131,10 @@ stops when the updater process exits. The wrapper collects it
 (`ScannerInfo::correlate` matches update.log failure lines to the handles
 held in that log second) into `Outcome.scanner`: report + `scanner.txt`.
 Not with `--staged`, `--chain`, `--lock-test`, `--interrupt-test`, `--windbgx`.
+G17: `--scanner-share read|rw|rwd` (share mode; `rw` = the updater can still
+write but not rename/delete a held file) and `--scanner-retry <ms>` (retry
+err 32 opens, i.e. scan once the writer closes the file), both in
+`scanner::ScanSpec`.
 Most opens fail with 32 (the updater still has its new files open for
 write); the one that lands, on a `.moz-draft` between its create and
 reopen, fails DRAFT with `failed: 63` (G15).
@@ -228,7 +232,8 @@ building blocks.
   staging, updater path/sha256/stock-or-custom; each piece "unknown" on
   failure). `main.rs` prints its one-line `summary()` at the start of a run
   and re-probes to write `environment.txt` into every attempt.
-- **`scanner.rs`** — G15 `--scanner <ms>`: `Scanner::start` / `set_updater`
+- **`scanner.rs`** — G15 `--scanner <ms>` (G17: `ScanSpec` share mode +
+  err-32 retry): `Scanner::start` / `set_updater`
   / `finish` -> `ScannerInfo` (every open with its Win32 result and hold
   time, and the update.log failure lines with the scanner handles open in
   their second).

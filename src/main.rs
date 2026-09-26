@@ -114,6 +114,10 @@ struct Config {
     /// `--scanner <ms>` (G15): hold every file created or renamed in
     /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
     scanner: Option<u64>,
+    /// `--scanner-share read|rw|rwd` (G17): the scanner's share mode.
+    scanner_share: scanner::Share,
+    /// `--scanner-retry <ms>` (G17): retry sharing violations this long.
+    scanner_retry: u64,
 }
 
 impl Default for Config {
@@ -172,6 +176,8 @@ impl Default for Config {
             candidates: None,
             scan_logs: Vec::new(),
             scanner: None,
+            scanner_share: scanner::Share::Read,
+            scanner_retry: 0,
         }
     }
 }
@@ -481,6 +487,16 @@ OPTIONS:
                           --no-stray, --pause-at, --kill-at-discard and the
                           failure triggers. Not with --staged, --chain,
                           --lock-test, --interrupt-test or --windbgx.
+    --scanner-share <M>   The --scanner share mode (G17): read (default,
+                          FILE_SHARE_READ), rw (+ FILE_SHARE_WRITE: the updater
+                          can still write a held file but not rename or delete
+                          it) or rwd (+ FILE_SHARE_DELETE: a non-conflicting
+                          control).
+    --scanner-retry <MS>  Retry a --scanner open that fails with a sharing
+                          violation (err 32: the writer still has the file
+                          open) about every millisecond for up to MS, so the
+                          file is scanned as soon as the writer closes it (an
+                          on-close scanner). Default 0 (no retry).
     --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -702,6 +718,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if cfg.hold.is_some() && cfg.lock_test {
         return Err("--hold cannot be combined with --lock-test (which holds its own files)".to_string());
+    }
+    if cfg.scanner.is_none() && (cfg.scanner_share != scanner::Share::Read || cfg.scanner_retry > 0) {
+        return Err("--scanner-share / --scanner-retry need --scanner".to_string());
     }
     if cfg.scanner.is_some() {
         for (set, flag) in [
@@ -1730,7 +1749,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.staged && cfg.chain.is_none(),
                 &injections,
                 &expected,
-                cfg.scanner,
+                cfg.scanner.map(|hold_ms| scanner::ScanSpec {
+                    hold_ms,
+                    share: cfg.scanner_share,
+                    retry_ms: cfg.scanner_retry,
+                }),
             )?;
             // --chain: step 1 is recorded under step1/, and from here on
             // `outcome` is step 2's (tree state, profile, relaunch, snapshot name).
@@ -3032,6 +3055,15 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--scanner" => {
                 let v = next_val(&mut args, "--scanner")?;
                 cfg.scanner = Some(v.parse().map_err(|_| format!("bad --scanner: {v} (milliseconds)"))?);
+            }
+            "--scanner-retry" => {
+                let v = next_val(&mut args, "--scanner-retry")?;
+                cfg.scanner_retry = v.parse().map_err(|_| format!("bad --scanner-retry: {v} (milliseconds)"))?;
+            }
+            "--scanner-share" => {
+                let v = next_val(&mut args, "--scanner-share")?;
+                cfg.scanner_share =
+                    scanner::Share::parse(&v).ok_or_else(|| format!("bad --scanner-share: {v} (read|rw|rwd)"))?;
             }
             "--stray-exit" => {
                 cfg.stray_exit = Some(match next_val(&mut args, "--stray-exit")?.as_str() {

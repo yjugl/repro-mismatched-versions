@@ -757,7 +757,7 @@ pub fn launch_during_update(
     staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
-    scanner: Option<u64>,
+    scanner: Option<crate::scanner::ScanSpec>,
 ) -> Result<Outcome, String> {
     // --scanner (G15): started by the inner function just before the updater,
     // stopped by the updater's exit; collected here whichever path ran.
@@ -993,7 +993,7 @@ fn launch_during_update_inner(
     staged: bool,
     injections: &Injections,
     expected: &ExpectedStamps,
-    scanner: Option<u64>,
+    scanner: Option<crate::scanner::ScanSpec>,
     scan_slot: &mut Option<crate::scanner::Scanner>,
     cb_slot: &mut Option<CallbackWatch>,
 ) -> Result<Outcome, String> {
@@ -1150,8 +1150,8 @@ fn launch_during_update_inner(
     };
 
     // --- --scanner (G15): watch install\ from before the updater starts ----
-    if let Some(ms) = scanner {
-        *scan_slot = Some(crate::scanner::Scanner::start(&install_dir, ms)?);
+    if let Some(spec) = scanner {
+        *scan_slot = Some(crate::scanner::Scanner::start(&install_dir, spec)?);
     }
 
     // --- Start the updater ------------------------------------------------

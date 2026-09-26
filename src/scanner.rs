@@ -8,6 +8,15 @@
 //! Unlike a real minifilter scanner the opens are asynchronous (they follow
 //! the change notification by some microseconds to milliseconds), so a file
 //! renamed or deleted right after its creation may already be gone.
+//!
+//! `--scanner-share` (G17) widens the share mode: `rw` adds
+//! `FILE_SHARE_WRITE` (the updater can still write a held file, but not
+//! rename or delete it: the "without FILE_SHARE_DELETE" scanner of S6),
+//! `rwd` adds `FILE_SHARE_DELETE` too (a non-conflicting control).
+//! `--scanner-retry <ms>` (G17) retries an open that fails with a sharing
+//! violation (err 32: the writer still has the file open) every millisecond
+//! or so for up to that long, so the file is scanned once the writer closes
+//! it, as an on-close scanner would.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +26,54 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+
+/// The scanner's `CreateFileW` share mode (`--scanner-share`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Share {
+    /// `FILE_SHARE_READ` (S6, the default).
+    Read,
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+    ReadWrite,
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+    All,
+}
+
+impl Share {
+    pub fn parse(s: &str) -> Option<Share> {
+        match s {
+            "read" | "r" => Some(Share::Read),
+            "rw" => Some(Share::ReadWrite),
+            "rwd" => Some(Share::All),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Share::Read => "FILE_SHARE_READ",
+            Share::ReadWrite => "FILE_SHARE_READ | FILE_SHARE_WRITE",
+            Share::All => "FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE",
+        }
+    }
+
+    fn flags(self) -> u32 {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        match self {
+            Share::Read => FILE_SHARE_READ,
+            Share::ReadWrite => FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Share::All => FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        }
+    }
+}
+
+/// `--scanner <ms>` + `--scanner-share`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanSpec {
+    pub hold_ms: u64,
+    pub share: Share,
+    /// Retry sharing violations for up to this long (0 = no retry).
+    pub retry_ms: u64,
+}
 
 /// One scanner open attempt.
 pub struct ScanOpen {
@@ -30,6 +87,9 @@ pub struct ScanOpen {
     pub error: Option<u32>,
     /// How long the handle was actually held (0 if the open failed).
     pub held_ms: u64,
+    /// `--scanner-retry`: time from the notification to this (final) open
+    /// attempt, when it was retried (0 = first try).
+    pub waited_ms: u64,
     opened: SystemTime,
     closed: SystemTime,
 }
@@ -49,6 +109,8 @@ pub struct FailureLine {
 
 pub struct ScannerInfo {
     pub hold_ms: u64,
+    pub share: Share,
+    pub retry_ms: u64,
     /// The watch could not be (re)armed; the scanner stopped early.
     pub watch_error: Option<String>,
     /// Milliseconds from the scanner start to the updater's start.
@@ -77,14 +139,14 @@ pub struct Scanner {
 impl Scanner {
     /// Start watching `install_dir`; returns once the first
     /// `ReadDirectoryChangesW` is pending (so nothing the updater does is missed).
-    pub fn start(install_dir: &Path, hold_ms: u64) -> Result<Scanner, String> {
+    pub fn start(install_dir: &Path, spec: ScanSpec) -> Result<Scanner, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let proc = Arc::new(AtomicUsize::new(0));
         let updater_start = Arc::new(AtomicU64::new(0));
         let t0 = Instant::now();
         let (tx, rx) = mpsc::channel();
         let (dir, st, pr, us) = (install_dir.to_path_buf(), stop.clone(), proc.clone(), updater_start.clone());
-        let join = thread::spawn(move || watch(dir, Duration::from_millis(hold_ms), st, pr, us, t0, tx));
+        let join = thread::spawn(move || watch(dir, spec, st, pr, us, t0, tx));
         match rx.recv() {
             Ok(Ok(())) => Ok(Scanner { stop, proc, updater_start, t0, join: Some(join) }),
             Ok(Err(e)) => {
@@ -110,6 +172,8 @@ impl Scanner {
         self.stop.store(true, Ordering::SeqCst);
         self.join.take().expect("scanner thread").join().unwrap_or_else(|_| ScannerInfo {
             hold_ms: 0,
+            share: Share::Read,
+            retry_ms: 0,
             watch_error: Some("scanner thread panicked".to_string()),
             updater_start_ms: None,
             stop_ms: 0,
@@ -139,7 +203,7 @@ fn wide(p: &Path) -> Vec<u16> {
 
 fn watch(
     dir: PathBuf,
-    hold: Duration,
+    spec: ScanSpec,
     stop: Arc<AtomicBool>,
     proc: Arc<AtomicUsize>,
     updater_start: Arc<AtomicU64>,
@@ -154,8 +218,11 @@ fn watch(
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+    let hold = Duration::from_millis(spec.hold_ms);
     let mut info = ScannerInfo {
-        hold_ms: hold.as_millis() as u64,
+        hold_ms: spec.hold_ms,
+        share: spec.share,
+        retry_ms: spec.retry_ms,
         watch_error: None,
         updater_start_ms: None,
         stop_ms: 0,
@@ -221,8 +288,43 @@ fn watch(
 
     // (index into info.opens, handle, release time)
     let mut held: Vec<(usize, HANDLE, Instant)> = Vec::new();
+    // --scanner-retry: (rel, action, notification ms, give-up time)
+    let mut retry: Vec<(String, &'static str, u64, Instant)> = Vec::new();
+    let retry_for = Duration::from_millis(spec.retry_ms);
     let mut pending = true;
     loop {
+        // Retry sharing violations (the writer may have closed the file).
+        if !retry.is_empty() {
+            let mut keep = Vec::new();
+            for (rel, action, first_ms, until) in retry.drain(..) {
+                let (h, error) = open_for_scan(&dir.join(&rel), spec.share);
+                if error == Some(32) && Instant::now() < until {
+                    keep.push((rel, action, first_ms, until));
+                    continue;
+                }
+                if error == Some(u32::MAX) {
+                    info.dirs_skipped += 1;
+                    continue;
+                }
+                let at_ms = t0.elapsed().as_millis() as u64;
+                let t = SystemTime::now();
+                info.opens.push(ScanOpen {
+                    rel: rel.replace('\\', "/"),
+                    action,
+                    at_ms,
+                    error,
+                    held_ms: 0,
+                    waited_ms: at_ms - first_ms,
+                    opened: t,
+                    closed: t,
+                });
+                if error.is_none() {
+                    held.push((info.opens.len() - 1, h, Instant::now() + hold));
+                    info.max_concurrent = info.max_concurrent.max(held.len());
+                }
+            }
+            retry = keep;
+        }
         // Release expired handles.
         let now = Instant::now();
         held.retain(|&(i, h, until)| {
@@ -252,7 +354,7 @@ fn watch(
             .map(|&(_, _, until)| until.saturating_duration_since(now).as_millis() as u32)
             .min()
             .unwrap_or(5)
-            .min(5);
+            .min(if retry.is_empty() { 5 } else { 1 });
         if unsafe { WaitForSingleObject(event, timeout) } != WAIT_OBJECT_0 {
             continue;
         }
@@ -282,9 +384,13 @@ fn watch(
             info.events += 1;
             let path = dir.join(&rel);
             let at_ms = t0.elapsed().as_millis() as u64;
-            let (h, error) = open_shared_read(&path);
+            let (h, error) = open_for_scan(&path, spec.share);
             if error == Some(u32::MAX) {
                 info.dirs_skipped += 1;
+                continue;
+            }
+            if error == Some(32) && spec.retry_ms > 0 {
+                retry.push((rel, action, at_ms, Instant::now() + retry_for));
                 continue;
             }
             let t = SystemTime::now();
@@ -294,6 +400,7 @@ fn watch(
                 at_ms,
                 error,
                 held_ms: 0,
+                waited_ms: 0,
                 opened: t,
                 closed: t,
             });
@@ -304,6 +411,20 @@ fn watch(
         }
     }
     info.stop_ms = t0.elapsed().as_millis() as u64;
+    // Retries still pending when the updater exited: recorded as failed.
+    for (rel, action, first_ms, _) in retry.drain(..) {
+        let t = SystemTime::now();
+        info.opens.push(ScanOpen {
+            rel: rel.replace('\\', "/"),
+            action,
+            at_ms: info.stop_ms,
+            error: Some(32),
+            held_ms: 0,
+            waited_ms: info.stop_ms - first_ms,
+            opened: t,
+            closed: t,
+        });
+    }
     for (i, h, _) in held.drain(..) {
         unsafe { CloseHandle(h) };
         let o = &mut info.opens[i];
@@ -360,13 +481,13 @@ fn parse_notifications(buf: &[u32], len: usize) -> Vec<(u32, String)> {
     out
 }
 
-/// `CreateFileW(GENERIC_READ, FILE_SHARE_READ)`. Error `u32::MAX` = a directory
+/// `CreateFileW(GENERIC_READ, <share>)`. Error `u32::MAX` = a directory
 /// (not opened).
-fn open_shared_read(path: &Path) -> (HANDLE, Option<u32>) {
+fn open_for_scan(path: &Path, share: Share) -> (HANDLE, Option<u32>) {
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES,
+        OPEN_EXISTING,
     };
     let w = wide(path);
     let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
@@ -377,7 +498,7 @@ fn open_shared_read(path: &Path) -> (HANDLE, Option<u32>) {
         CreateFileW(
             w.as_ptr(),
             GENERIC_READ,
-            FILE_SHARE_READ,
+            share.flags(),
             std::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
@@ -477,9 +598,19 @@ impl ScannerInfo {
             format!(": {}", errs.iter().map(|(e, n)| format!("err {e} x{n}")).collect::<Vec<_>>().join(", "))
         };
         let mut s = format!(
-            "scanner ({} ms, GENERIC_READ + FILE_SHARE_READ): {} opens ({} held, {} failed{err_txt}), max {} open at once; \
+            "scanner ({} ms, GENERIC_READ + {}{}): {} opens ({} held, {} failed{err_txt}), max {} open at once; \
              {} notifications, {} overflows, {} directories skipped; watched +0..+{} ms (updater started at {}, stopped: {})\n",
             self.hold_ms,
+            self.share.label(),
+            if self.retry_ms > 0 {
+                format!(
+                    ", err 32 retried up to {} ms: {} opened late",
+                    self.retry_ms,
+                    self.opens.iter().filter(|o| o.error.is_none() && o.waited_ms > 0).count()
+                )
+            } else {
+                String::new()
+            },
             self.opens.len(),
             self.held(),
             self.opens.len() - self.held(),
@@ -535,6 +666,7 @@ impl ScannerInfo {
                     o.action,
                     o.rel,
                     match o.error {
+                        None if o.waited_ms > 0 => format!("held {} ms (after {} ms of err 32)", o.held_ms, o.waited_ms),
                         None => format!("held {} ms", o.held_ms),
                         Some(e) => format!("FAILED err {e}"),
                     }

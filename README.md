@@ -229,11 +229,19 @@ follow the change notification, so they are asynchronous, unlike a real
 minifilter scanner. The report counts the opens (held, or failed by Win32
 error) and lists the `update.log` failure lines that name a file the scanner
 held during that line's second; `<snapshot>\scanner.txt` has every open and
-every failure line:
+every failure line.
+
+`--scanner-share rw` adds `FILE_SHARE_WRITE` (the updater can still write a
+held file, but not rename or delete it; `rwd` also adds `FILE_SHARE_DELETE`,
+a non-conflicting control), and `--scanner-retry <MS>` retries an open that
+fails with a sharing violation for up to MS, so each file is scanned as soon
+as the writer closes it, like an on-close scanner:
 
 ```powershell
 # No stray: the scanner is the only thing interfering with the update
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50
+# On-close scanner without FILE_SHARE_DELETE (G17): draft commits fail in EXECUTE
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 1000 --scanner-share rw --scanner-retry 5000
 ```
 
 ### The real UI (S10)
