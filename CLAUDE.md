@@ -46,6 +46,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --i
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --iterations 1 --relaunch-check  # G8: K1, TO stamps ffprofile, same partial again with the installed 157 updater: DAMAGED + AHEAD + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1  # G8: step 2 = next-version partial (third reference tree), DRAFT failure
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check  # G9-run S2 (d): staged complete step 2 carries the 4 backups, step 3 DRAFT failure restores them: DAMAGED + LOCKOUT
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --chain-custom-updater UPDATER_BINARIES_NO_VERIF/157.0/updater.exe --chain-manifest-variant MR1 --iterations 3 --relaunch-check  # H3-run M9: the retry with MR1 still restores the 4 backups (DAMAGED + LOCKOUT); MG: failed: 46 in PREPARE, tree stays 157
 cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty  # G10: staging into install\updated\ (pid -1), then the replace request (0/replace): UPDATED-DIRTY (only the running updater in tobedeleted\)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at firefox.exe --probe-open firefox.exe.moz-backup  # G12/G13 S7: the callback lock blocks any open of firefox.exe.moz-backup (error 32)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig  # G13 S7: no callback lock; 156 moves the running exe to tobedeleted\ and restores S (DAMAGED); 152/155 (--hold xul.dll.sig) cannot, S left
@@ -103,6 +104,11 @@ staged (`chain_step2(.., staged, ..)` -> `run_staged`), and `--chain-next
 <TO>-<TO2>` (after `--chain same|complete`) adds a non-staged step 3 on the
 TO -> TO2 partial (`ChainCtx.steps`); the triggers then belong to step 3,
 step 2's records (with `stage/`) go to `step2/`, step 3's to `step3/`.
+H3-run (M9): `--chain-custom-updater PATH` (step 2 runs PATH as
+`install\updater-custom.exe`, `chain_step2(.., custom_updater)`) and
+`--chain-manifest-variant V` (step 2's genuine MAR edited as
+`--manifest-variant V`, to `work/mars/`, `step2/updatev3.manifest.txt`;
+needs `--chain-custom-updater`); not with `--chain-next` / `--staged`.
 
 G10: `--staged` (`updater::run_staged`, `StagedInfo`) runs the staging call
 (`3 <patch> <install> <install>\updated first -1`, no callback, cwd

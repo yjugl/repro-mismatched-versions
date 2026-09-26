@@ -823,6 +823,7 @@ pub fn chain_step2(
     from_manifest: &Manifest,
     to_manifest: &Manifest,
     expected: &ExpectedStamps,
+    custom_updater: Option<&Path>,
 ) -> Result<Outcome, String> {
     let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
@@ -831,11 +832,20 @@ pub fn chain_step2(
     fs::copy(mar_file, patch_dir.join("update.mar")).map_err(|e| format!("stage update.mar: {e}"))?;
     fs::write(patch_dir.join("update.status"), b"pending").map_err(|e| format!("write update.status: {e}"))?;
     fs::create_dir_all(install_dir.join("updating")).map_err(|e| format!("create updating\\: {e}"))?;
-    let updater = install_dir.join("updater.exe");
     let firefox = install_dir.join("firefox.exe");
-    if !updater.exists() {
-        return Err(format!("chain step 2: installed updater.exe not found: {}", updater.display()));
+    if !install_dir.join("updater.exe").exists() {
+        return Err(format!("chain step 2: installed updater.exe not found: {}", install_dir.display()));
     }
+    // --chain-custom-updater (H3-run): run the given build, as --custom-updater.
+    let updater = match custom_updater {
+        None => install_dir.join("updater.exe"),
+        Some(src) => {
+            let dst = install_dir.join("updater-custom.exe");
+            fs::copy(src, &dst).map_err(|e| format!("copy custom updater to {}: {e}", dst.display()))?;
+            println!("    chain step 2: installed custom updater as updater-custom.exe");
+            dst
+        }
+    };
 
     let mut held: Vec<HeldFile> = Vec::new();
     plant_corrupt_sources(&install_dir, injections.corrupt_sources)?;

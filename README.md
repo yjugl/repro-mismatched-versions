@@ -306,6 +306,17 @@ S2 (d), the complete fallback staged and then the next update failing:
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check
 ```
 
+`--chain-custom-updater <PATH>` runs step 2 with an unsigned-MAR updater
+build (copied in as `updater-custom.exe`) instead of the installed one, and
+`--chain-manifest-variant <V>` gives step 2's (genuine) MAR a
+`--manifest-variant` edit, saved as `<snapshot>\step2\updatev3.manifest.txt`
+(not with `--chain-next` or `--staged`). This is M9, the retry with a
+fixed MAR:
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --chain-custom-updater UPDATER_BINARIES_NO_VERIF/157.0/updater.exe --chain-manifest-variant MR1 --iterations 3 --relaunch-check
+```
+
 ### Staged updates
 
 `--staged` runs a staged update the way Firefox does on Windows: first the

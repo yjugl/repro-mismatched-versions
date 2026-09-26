@@ -196,6 +196,12 @@ struct Config {
     chain_next: Option<String>,
     /// `--chain-next`: the `<to>` part (must equal `--to`).
     chain_next_from: Option<String>,
+    /// `--chain-custom-updater <path>` (H3-run, M9): step 2 runs this build
+    /// (copied in as `updater-custom.exe`) instead of the installed updater.
+    chain_custom_updater: Option<PathBuf>,
+    /// `--chain-manifest-variant <V>` (H3-run, M9): step 2's MAR gets this
+    /// `--manifest-variant` edit (needs `--chain-custom-updater`).
+    chain_manifest_variant: Option<ManifestVariant>,
     /// `--staged` (G10): a staged update (staging into `install\updated\`,
     /// then the replace request), no stray.
     staged: bool,
@@ -277,6 +283,8 @@ impl Default for Config {
             chain_mar_from: None,
             chain_next: None,
             chain_next_from: None,
+            chain_custom_updater: None,
+            chain_manifest_variant: None,
             staged: false,
             nightly: false,
             version: None,
@@ -594,6 +602,18 @@ OPTIONS:
                           3's. E.g. S2 (d): --kill-at-discard xul.dll --chain
                           complete --staged --chain-next 157.0b1-157.0b2
                           --block-draft xul.dll.sig. Not with --chain-mar.
+    --chain-custom-updater <PATH>  With --chain / --chain-mar (not --chain-next,
+                          not --staged): step 2 runs PATH (copied in as
+                          install\\updater-custom.exe, e.g. an unsigned-MAR
+                          build) instead of the installed updater.exe.
+    --chain-manifest-variant <V>  With --chain-custom-updater: step 2's MAR
+                          (the genuine one) gets --manifest-variant V's edit
+                          (MR1/MRA/MG for a partial, MC/MCL for a complete);
+                          saved as <snapshot>\\step2\\updatev3.manifest.txt.
+                          E.g. M9: --kill-at-discard xul.dll --chain same
+                          --chain-custom-updater
+                          UPDATER_BINARIES_NO_VERIF/157.0/updater.exe
+                          --chain-manifest-variant MR1.
     --staged              A staged update, as Firefox runs it (no stray): the
                           staging call `updater.exe 3 <patch> <install>
                           <install>\\updated first -1` (no callback; copies the
@@ -891,6 +911,46 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.chain_next_from.as_deref().unwrap_or(""),
                 cfg.to
             ));
+        }
+    }
+    if cfg.chain_custom_updater.is_some() || cfg.chain_manifest_variant.is_some() {
+        if cfg.chain.is_none() || cfg.chain_next.is_some() {
+            return Err(
+                "--chain-custom-updater / --chain-manifest-variant apply to step 2: they need --chain / --chain-mar \
+                 and not --chain-next"
+                    .to_string(),
+            );
+        }
+        if cfg.chain_manifest_variant.is_some() && cfg.chain_custom_updater.is_none() {
+            return Err(
+                "--chain-manifest-variant requires --chain-custom-updater (the installed updater refuses a \
+                 re-written MAR's signature)"
+                    .to_string(),
+            );
+        }
+        if cfg.staged {
+            return Err("--chain-custom-updater / --chain-manifest-variant: not with --staged".to_string());
+        }
+        if let Some(p) = &cfg.chain_custom_updater {
+            if !p.is_file() {
+                return Err(format!("--chain-custom-updater path does not exist: {}", p.display()));
+            }
+        }
+        let step2_complete = match &cfg.chain {
+            Some(ChainMode::Complete) => true,
+            Some(ChainMode::Same) => cfg.complete_update,
+            _ => false,
+        };
+        if let Some(v) = cfg.chain_manifest_variant {
+            match v {
+                ManifestVariant::Mra | ManifestVariant::Mg if step2_complete => {
+                    return Err(format!("--chain-manifest-variant {}: step 2's MAR is complete (use MC/MCL)", v.label()));
+                }
+                ManifestVariant::Mc | ManifestVariant::Mcl if !step2_complete => {
+                    return Err(format!("--chain-manifest-variant {}: step 2's MAR is a partial", v.label()));
+                }
+                _ => {}
+            }
         }
     }
     if let Some(chain) = &cfg.chain {
@@ -1893,6 +1953,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     };
 
     let mar_rewritten = has_reorder || has_force_fail || has_manifest_edit;
+    let genuine_mar = mar_file.clone();
     let mar_file = if has_manifest_edit {
         // H1: under work/mars/ (downloads/ is the operator's cache), named by
         // the variant and the manifest's hash so each edit gets its own MAR.
@@ -1966,11 +2027,39 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 Ok((partial, ChainNext { manifest, label: to2.to_string(), expected }))
             };
             let (mar, next) = match mode {
+                // --chain-manifest-variant edits the genuine MAR, not step 1's.
+                ChainMode::Same if cfg.chain_manifest_variant.is_some() => (genuine_mar.clone(), None),
                 ChainMode::Same => (mar_file.clone(), None),
                 ChainMode::Complete => (to_complete_mar.clone(), None),
                 ChainMode::Next(to2) => {
                     let (partial, n) = prep_next(to2, "--chain-mar")?;
                     (partial, Some(n))
+                }
+            };
+            // H3-run (M9): step 2's MAR with a --manifest-variant edit.
+            let (mar, manifest_text) = match cfg.chain_manifest_variant {
+                None => (mar, None),
+                Some(v) => {
+                    let mut m = mar::read_manifest(&mar)?;
+                    if let Some((first, last)) = v.reorder() {
+                        m = reorder_manifest(&m, &first, &last);
+                    }
+                    let lines = v.lines(&m);
+                    m = insert_after_type(&m, &lines)?;
+                    let dir = work.join("mars");
+                    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+                    let hash = manifest::bytes_to_hex(&manifest::hash_bytes(m.as_bytes()).sha256);
+                    let out = dir.join(format!(
+                        "{}-{}{}-{}.mar",
+                        mar.file_stem().unwrap().to_string_lossy(),
+                        v.label(),
+                        if v.reorder().is_some() { "-reordered" } else { "" },
+                        &hash[..12]
+                    ));
+                    mar::rewrite_mar_manifest(&mar, &out, &m, &[])?;
+                    println!("\n== --chain-manifest-variant {}: step 2's updatev3.manifest ==\n{m}", v.label());
+                    println!("Step 2's modified MAR: {}", out.display());
+                    (out, Some(m))
                 }
             };
             let mut steps = vec![ChainStep {
@@ -1980,6 +2069,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 staged: cfg.staged,
                 block_draft: None,
                 corrupt_sources: Vec::new(),
+                custom_updater: cfg.chain_custom_updater.clone(),
+                manifest_text,
             }];
             if let Some(to2) = &cfg.chain_next {
                 let (partial, n) = prep_next(to2, "--chain-next")?;
@@ -1990,6 +2081,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     staged: false,
                     block_draft: None,
                     corrupt_sources: Vec::new(),
+                    custom_updater: None,
+                    manifest_text: None,
                 });
             }
             // The failure triggers belong to the last step.
@@ -2018,9 +2111,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
             for (i, st) in steps.iter().enumerate() {
                 println!(
-                    "--chain: step {} = {} with the installed updater.exe{}{}{}{}",
+                    "--chain: step {} = {} with {}{}{}{}{}",
                     i + 2,
                     st.mar.display(),
+                    st.custom_updater.as_ref().map_or("the installed updater.exe".to_string(), |p| format!("{} (as updater-custom.exe)", p.display())),
                     if st.staged { ", staged" } else { "" },
                     st.block_draft.as_ref().map_or(String::new(), |f| format!(", --block-draft {f}")),
                     if st.corrupt_sources.is_empty() { String::new() } else { format!(", --corrupt-source {}", st.corrupt_sources.join(",")) },
@@ -2598,6 +2692,10 @@ struct ChainStep {
     staged: bool,
     block_draft: Option<String>,
     corrupt_sources: Vec<String>,
+    /// `--chain-custom-updater` (step 2 only).
+    custom_updater: Option<PathBuf>,
+    /// `--chain-manifest-variant`: the edited manifest (step 2 only).
+    manifest_text: Option<String>,
 }
 
 /// `--chain`: the steps after step 1 (`steps[0]` = step 2).
@@ -2730,10 +2828,14 @@ fn run_chain(
         };
         let _ = writeln!(
             buf,
-            "  chain step {step_no}: {} ({}{}) with the installed updater.exe ({updater_is}){}",
+            "  chain step {step_no}: {} ({}{}) with {}{}",
             st.label,
             st.mar.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
             if st.staged { ", staged" } else { "" },
+            match &st.custom_updater {
+                None => format!("the installed updater.exe ({updater_is})"),
+                Some(p) => format!("--chain-custom-updater {} as updater-custom.exe (installed updater.exe: {updater_is})", p.display()),
+            },
             match &st.next {
                 Some(n) => format!("; judged against ({to_label}, {})", n.label),
                 None => String::new(),
@@ -2754,7 +2856,7 @@ fn run_chain(
             if st.staged { " (staged)" } else { "" }
         );
         let mut o =
-            updater::chain_step2(run_dir, &st.mar, st.staged, cfg.callback.then_some(cfg.callback_profile), &inj, m_from, m_to, &exp2)?;
+            updater::chain_step2(run_dir, &st.mar, st.staged, cfg.callback.then_some(cfg.callback_profile), &inj, m_from, m_to, &exp2, st.custom_updater.as_deref())?;
         if st.next.is_some() {
             // A third reference: files matching neither TO nor TO2 may be FROM's
             // (step 1's backups restored by a later rollback).
@@ -2789,6 +2891,13 @@ fn run_chain(
     for name in ["update.log", "update.status"] {
         if let Err(e) = std::fs::create_dir_all(&last_dir).and_then(|_| std::fs::copy(patch.join(name), last_dir.join(name))) {
             let _ = writeln!(buf, "  warning: save {last_step} {name}: {e}");
+        }
+    }
+    // H3-run: the edited manifest step 2's MAR carried.
+    if let Some(text) = ctx.steps.first().and_then(|st| st.manifest_text.as_ref()) {
+        let f = run_dir.join("step2").join("updatev3.manifest.txt");
+        if let Err(e) = std::fs::create_dir_all(run_dir.join("step2")).and_then(|_| std::fs::write(&f, text)) {
+            let _ = writeln!(buf, "  warning: write {}: {e}", f.display());
         }
     }
     let end_to_end = killed && stamped.is_some() && exited;
@@ -3674,6 +3783,16 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .ok_or_else(|| format!("bad --chain-next: {v} (expected <to>-<to2>, e.g. 157.0b1-157.0b2)"))?;
                 cfg.chain_next_from = Some(to.to_string());
                 cfg.chain_next = Some(to2.to_string());
+            }
+            "--chain-custom-updater" => {
+                cfg.chain_custom_updater = Some(PathBuf::from(next_val(&mut args, "--chain-custom-updater")?))
+            }
+            "--chain-manifest-variant" => {
+                let v = next_val(&mut args, "--chain-manifest-variant")?;
+                cfg.chain_manifest_variant = Some(
+                    ManifestVariant::parse(&v)
+                        .ok_or_else(|| format!("bad --chain-manifest-variant: {v} (MR1|MRA|MG|MC|MCL)"))?,
+                );
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
