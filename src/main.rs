@@ -214,6 +214,12 @@ struct Config {
     scanner_share: scanner::Share,
     /// `--scanner-retry <ms>` (G17): retry sharing violations this long.
     scanner_retry: u64,
+    /// `--install-root <dir>` (I1): the attempts' install trees go to
+    /// `<dir>\<run>\install` (patch/, profiles and records stay in work/).
+    install_root: Option<PathBuf>,
+    /// `--fill-to <FILE>` (I1): a filler created after staging so that the
+    /// install volume runs out of space while the updater writes FILE.
+    fill_to: Option<String>,
 }
 
 impl Default for Config {
@@ -279,6 +285,8 @@ impl Default for Config {
             scanner: None,
             scanner_share: scanner::Share::Read,
             scanner_retry: 0,
+            install_root: None,
+            fill_to: None,
         }
     }
 }
@@ -632,6 +640,39 @@ OPTIONS:
                           open) about every millisecond for up to MS, so the
                           file is scanned as soon as the writer closes it (an
                           on-close scanner). Default 0 (no retry).
+    --install-root <DIR>  (I1, S5) Put each attempt's install tree in
+                          <DIR>\\<run>\\install instead of work\\<run>\\install
+                          (e.g. a small volume, to run out of space); patch\\,
+                          the profiles and every record stay in work\\<run>\\.
+                          Before the snapshot rename the tree is moved (same
+                          volume) or copied back (another volume) into the
+                          snapshot and <DIR>\\<run>\\ is removed (<DIR> too, at
+                          the end, if this run created it and it is empty).
+                          The report and <snapshot>\\install-root.txt say which.
+                          DIR is created if missing and made absolute; not
+                          inside work\\. Sweep attempts only (every mode, incl.
+                          --staged and --chain); not with --lock-test,
+                          --interrupt-test, --swap-test, --classify,
+                          --profile-status or --relaunch.
+    --fill-to <FILE>      (I1) With --install-root: after staging (and any
+                          planted file), create <DIR>\\<run>\\fill-to.filler
+                          (SetEndOfFile: allocated, like `fsutil file
+                          createnew`) sized so that the install volume runs
+                          out of space halfway through the updater's write of
+                          FILE's new content (its .moz-draft for 156+
+                          updaters, the in-place write or `add` for older
+                          ones). Budget: the callback copy
+                          (firefox.exe.moz-callback), every
+                          updating\\<N>.patch (PREPARE, partials), then the
+                          --to size of each patch/add action before FILE,
+                          each rounded up to the cluster size. Refuses (no
+                          run) if the free space after staging is already
+                          below the bytes written before FILE, printing the
+                          budget (checked before the sweep with an estimate,
+                          and again after staging). The budget and the filler
+                          are in the report and <snapshot>\\fill-to.txt; the
+                          filler is deleted before the copy back. FILE must be
+                          a patch/add target. Not with --staged or --chain.
     --cleanup          Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
@@ -945,10 +986,65 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     }
 
+    if cfg.fill_to.is_some() {
+        if cfg.install_root.is_none() {
+            return Err("--fill-to requires --install-root (the filler fills the install volume, never the repo's)".to_string());
+        }
+        for (set, flag) in [
+            (cfg.staged, "--staged (staging first writes a whole copy of the install to install\\updated\\)"),
+            (cfg.chain.is_some(), "--chain / --chain-mar"),
+        ] {
+            if set {
+                return Err(format!("--fill-to cannot be combined with {flag}"));
+            }
+        }
+    }
+    if cfg.install_root.is_some() {
+        for (set, flag) in [
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.classify.is_some(), "--classify"),
+            (cfg.profile_status.is_some(), "--profile-status"),
+            (cfg.relaunch.is_some(), "--relaunch"),
+        ] {
+            if set {
+                return Err(format!("--install-root cannot be combined with {flag} (it is for the sweep's attempts)"));
+            }
+        }
+    }
+
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let downloads = root.join("downloads");
     let install_base_root = root.join("install-base");
     let work = root.join("work");
+
+    // --- --install-root (I1): absolute and canonical (the updater refuses a
+    // path that canonicalizes differently), outside work\ ---
+    let mut install_root_created = RemoveIfEmpty(None);
+    if let Some(dir) = &cfg.install_root {
+        let abs = if dir.is_absolute() { dir.clone() } else { root.join(dir) };
+        let created = !abs.exists();
+        if created {
+            std::fs::create_dir_all(&abs).map_err(|e| format!("--install-root: create {}: {e}", abs.display()))?;
+        }
+        let canon = std::fs::canonicalize(&abs).map_err(|e| format!("--install-root: {}: {e}", abs.display()))?;
+        let text = canon.to_string_lossy().into_owned();
+        let canon = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        if canon.starts_with(&work) || work.starts_with(&canon) {
+            return Err(format!("--install-root {}: must be outside {} (and not contain it)", canon.display(), work.display()));
+        }
+        let (free, cluster, volume) = updater::volume_space(&canon)?;
+        println!(
+            "--install-root: {} (volume {volume}, {} free, cluster {cluster} bytes)",
+            canon.display(),
+            updater::mb(free)
+        );
+        if created {
+            install_root_created.0 = Some(canon.clone());
+        }
+        updater::set_install_root(canon);
+    }
 
     let channel_id = if cfg.nightly {
         "firefox-mozilla-central"
@@ -1696,10 +1792,35 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     } else {
         build_corrupt_sources(cfg, &manifest, &install_base_path, &from_manifest, &to_manifest)?
     };
+    // --- --fill-to (I1): the space budget, checked against the volume now
+    // (estimate: free space minus the FROM tree), again after staging ---
+    let fill = match &cfg.fill_to {
+        None => None,
+        Some(f) => {
+            let spec = fill_spec(f, &manifest, &mar_file, &from_manifest, &to_manifest, cfg.callback)?;
+            let dir = updater::install_root().ok_or("--fill-to requires --install-root")?;
+            let (free, cluster, volume) = updater::volume_space(dir)?;
+            let staging: u64 = from_manifest.files.values().map(|h| updater::round_up(h.size, cluster)).sum();
+            let note = format!(
+                "on {volume} ({} free now - {} for the FROM tree), free space after staging is about",
+                updater::mb(free),
+                updater::mb(staging)
+            );
+            let filler = spec.filler_for(free.saturating_sub(staging), cluster, &note)?;
+            println!(
+                "--fill-to {f}: manifest instruction #{}; estimated filler {} ({})",
+                manifest_index(&manifest, f).unwrap_or(0),
+                updater::mb(filler),
+                spec.breakdown(cluster)
+            );
+            Some(spec)
+        }
+    };
     let injections = updater::Injections {
         stale_backups: &stale_backups,
         block_draft: step1_block_draft.map(String::as_str),
         corrupt_sources: &corrupt_sources,
+        fill: fill.as_ref(),
     };
     let injected_hashes = injections.injected_hashes();
 
@@ -2089,10 +2210,34 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 if ahead { "-AHEAD" } else { "" },
                 if lockout { "-LOCKOUT" } else { "" }
             )));
+            // --install-root (I1): the tree back into work\<run>\ first.
+            if let Some(fi) = &outcome.fill {
+                buf.push_str(&format!("  {}", indent(&fi.render(), "  ")));
+            }
+            let install_note = match updater::bring_install_home(&run_dir) {
+                Ok(note) => note,
+                Err(e) => Some(format!("  warning: --install-root: could not bring the install back: {e}\n")),
+            };
+            if let Some(note) = &install_note {
+                buf.push_str(note);
+            }
             if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
                 buf.push_str(&format!("  warning: could not rename to snapshot: {e}\n"));
             }
             let status_file = if snapshot.exists() { snapshot.join("profile-status.txt") } else { run_dir.join("profile-status.txt") };
+            if let Some(note) = &install_note {
+                let f = status_file.with_file_name("install-root.txt");
+                if let Err(e) = std::fs::write(&f, note.trim_start()) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
+            if let Some(fi) = &outcome.fill {
+                let f = status_file.with_file_name("fill-to.txt");
+                let text = format!("{}update.status: {}\n{}", fi.render(), outcome.status, outcome.log_scan.render());
+                if let Err(e) = std::fs::write(&f, text) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
+            }
             if let Err(e) = std::fs::write(&status_file, profile_status_text(&outcome)) {
                 buf.push_str(&format!("  warning: could not write {}: {e}\n", status_file.display()));
             }
@@ -2195,6 +2340,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     }
 
+    drop(install_root_created);
     print_tally(&tally, cfg.split_dirty);
     if cfg.relaunch_check {
         print_relaunch_tally(&relaunch_tally, cfg.split_dirty);
@@ -2241,6 +2387,20 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Ok(if chain_all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     Ok(lockout_code)
+}
+
+/// `--install-root` (I1): a root directory this run created is removed when
+/// the run ends (also on an error, e.g. a `--fill-to` refusal) if it is empty.
+struct RemoveIfEmpty(Option<PathBuf>);
+
+impl Drop for RemoveIfEmpty {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            if std::fs::remove_dir(&dir).is_ok() {
+                println!("\n--install-root: removed {} (created by this run, now empty)", dir.display());
+            }
+        }
+    }
 }
 
 /// H1 `--expect-signature-failure` (M0 negative control): did the stock
@@ -2406,7 +2566,7 @@ fn report_damaged(
 /// `--relaunch-check` on `run_dir/install` + `ffprofile/` (before the snapshot
 /// rename), plus the `--allow-downgrade` control on a copy after a LOCKOUT.
 fn relaunch_check(run_dir: &std::path::Path, outcome: &mut updater::Outcome, visible: bool) -> Result<(), String> {
-    let install = run_dir.join("install");
+    let install = updater::install_path(run_dir);
     let r = updater::relaunch_on_profile_ui(&install, &run_dir.join("ffprofile"), &[], None, visible)?;
     if r.verdict == updater::RelaunchVerdict::Lockout {
         let copy = run_dir.join("ffprofile-allow-downgrade");
@@ -2488,7 +2648,7 @@ fn run_chain(
 ) -> Result<(updater::Outcome, ChainOut), String> {
     use std::fmt::Write;
     use std::time::Duration;
-    let install = run_dir.join("install");
+    let install = updater::install_path(run_dir);
     let ffprofile = run_dir.join("ffprofile");
     let patch = run_dir.join("patch");
 
@@ -2563,7 +2723,7 @@ fn run_chain(
                     .ok_or_else(|| format!("--corrupt-source {f} (step {step_no}): missing or empty in the installed tree"))?,
             );
         }
-        let inj = updater::Injections { stale_backups: &[], block_draft: st.block_draft.as_deref(), corrupt_sources: &corrupt };
+        let inj = updater::Injections { stale_backups: &[], block_draft: st.block_draft.as_deref(), corrupt_sources: &corrupt, fill: None };
         let (m_from, m_to, exp2) = match &st.next {
             Some(n) => (to_manifest, &n.manifest, n.expected.clone()),
             None => (from_manifest, to_manifest, expected.clone()),
@@ -3110,6 +3270,80 @@ fn build_corrupt_sources(
     Ok(out)
 }
 
+/// `--fill-to FILE` (I1): what the updater writes on the install volume
+/// before FILE's new content, in order (see `updater::FillSpec`): the
+/// callback copy, every patch file (PREPARE writes them all to
+/// `updating\<N>.patch`, kept until the end), then the --to size of each
+/// patch/add action before FILE's (DRAFT drafts for 156+, EXECUTE writes for
+/// older updaters; the old files stay as backups until Finish either way).
+/// The `-if` conditions are judged on the FROM tree.
+fn fill_spec(
+    file: &str,
+    manifest: &str,
+    mar: &std::path::Path,
+    from: &manifest::Manifest,
+    to: &manifest::Manifest,
+    callback: bool,
+) -> Result<updater::FillSpec, String> {
+    let want = file.replace('\\', "/");
+    let key = |p: &str| p.replace('/', "\\");
+    let in_from = |p: &str| from.files.contains_key(&key(p));
+    let to_size = |p: &str| to.files.get(&key(p)).map(|h| h.size);
+    let ops = manifest_ops(manifest, file);
+    if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not")) {
+        return Err(format!(
+            "--fill-to {file}: must be a patch/add target in updatev3.manifest (found: {})",
+            if ops.is_empty() { "not a target".to_string() } else { ops.join(", ") }
+        ));
+    }
+    let file_size = to_size(&want).ok_or_else(|| format!("--fill-to {file}: not in the --to reference tree"))?;
+    let mut writes: Vec<(String, u64)> = Vec::new();
+    if callback {
+        if let Some(h) = from.files.get("firefox.exe") {
+            writes.push(("firefox.exe.moz-callback".to_string(), h.size));
+        }
+    }
+    let split = |line: &str| -> Option<(String, String)> {
+        let (op, rest) = line.trim().split_once(|c: char| c.is_ascii_whitespace())?;
+        Some((op.to_string(), rest.to_string()))
+    };
+    let mut patches: Vec<String> = Vec::new();
+    for line in manifest.lines() {
+        let Some((op, rest)) = split(line) else { continue };
+        let name = match op.as_str() {
+            "patch" => nth_quoted(&rest, 0),
+            "patch-if" if nth_quoted(&rest, 0).is_some_and(|t| in_from(t)) => nth_quoted(&rest, 1),
+            _ => None,
+        };
+        if let Some(n) = name {
+            patches.push(n.to_string());
+        }
+    }
+    let names: Vec<&str> = patches.iter().map(String::as_str).collect();
+    let sizes = mar::entry_sizes(mar, &names)?;
+    for (i, n) in patches.iter().enumerate() {
+        writes.push((format!("updating\\{i}.patch"), sizes.get(n).copied().unwrap_or(0)));
+    }
+    for line in manifest.lines() {
+        let Some((op, rest)) = split(line) else { continue };
+        let Some(target) = manifest_target_file(line) else { continue };
+        let writes_new = match op.as_str() {
+            "patch" | "add" => true,
+            "patch-if" | "add-if" => nth_quoted(&rest, 0).is_some_and(|t| in_from(t)),
+            "add-if-not" => !in_from(target),
+            _ => false,
+        };
+        if !writes_new {
+            continue;
+        }
+        if target.replace('\\', "/") == want {
+            break;
+        }
+        writes.push((target.to_string(), to_size(target).unwrap_or(0)));
+    }
+    Ok(updater::FillSpec { file: want, writes_before: writes, file_size })
+}
+
 /// Ops (`patch`, `add`, ...) of every instruction targeting `file` (`/` or `\`).
 fn manifest_ops<'a>(manifest: &'a str, file: &str) -> Vec<&'a str> {
     let want = file.replace('\\', "/");
@@ -3463,6 +3697,8 @@ fn parse_args() -> Result<Option<Config>, String> {
                 let v = next_val(&mut args, "--scanner")?;
                 cfg.scanner = Some(v.parse().map_err(|_| format!("bad --scanner: {v} (milliseconds)"))?);
             }
+            "--install-root" => cfg.install_root = Some(PathBuf::from(next_val(&mut args, "--install-root")?)),
+            "--fill-to" => cfg.fill_to = Some(next_val(&mut args, "--fill-to")?.replace('\\', "/")),
             "--scanner-retry" => {
                 let v = next_val(&mut args, "--scanner-retry")?;
                 cfg.scanner_retry = v.parse().map_err(|_| format!("bad --scanner-retry: {v} (milliseconds)"))?;

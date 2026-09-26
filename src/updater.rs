@@ -64,6 +64,8 @@ pub struct Outcome {
     pub scanner: Option<crate::scanner::ScannerInfo>,
     /// `--callback-profile same` (G16, O3): what the updater's callback did.
     pub callback: Option<CallbackInfo>,
+    /// `--fill-to FILE` (I1): the space budget and the filler created.
+    pub fill: Option<FillInfo>,
 }
 
 /// `--staged` (G10): a staged update as Firefox runs it on Windows
@@ -173,6 +175,9 @@ pub struct Injections<'a> {
     /// `FILE_SHARE_DELETE`, so the post-fix updater's `draft_discard` fails in DRAFT.
     pub block_draft: Option<&'a str>,
     pub corrupt_sources: &'a [CorruptSource],
+    /// `--fill-to FILE` (I1): the filler created after staging (not a failure
+    /// trigger of its own for `InjectionReport`).
+    pub fill: Option<&'a FillSpec>,
 }
 
 impl Injections<'_> {
@@ -764,17 +769,21 @@ pub fn launch_during_update(
     let mut scan_slot: Option<crate::scanner::Scanner> = None;
     // --callback-profile same (G16): watched from the updater's start.
     let mut cb_slot: Option<CallbackWatch> = None;
+    // --fill-to (I1): the filler created after staging.
+    let mut fill_slot: Option<FillInfo> = None;
     let r = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
         stray_before, pause, kill, staged, injections, expected, scanner, &mut scan_slot, &mut cb_slot,
+        &mut fill_slot,
     );
     let scan = scan_slot.map(|s| s.finish());
     let cb = cb_slot.map(|w| w.finish());
     let mut o = r?;
     o.callback = cb;
+    o.fill = fill_slot;
     if let Some(mut info) = scan {
-        info.correlate(&run_dir.join("patch").join("update.log"), &run_dir.join("install"));
+        info.correlate(&run_dir.join("patch").join("update.log"), &install_path(run_dir));
         o.scanner = Some(info);
     }
     if !injections.corrupt_sources.is_empty() {
@@ -785,7 +794,7 @@ pub fn launch_during_update(
         // was saved to stage\ before the replace request overwrote it.
         let log = if staged { run_dir.join("stage").join("update.log") } else { run_dir.join("patch").join("update.log") };
         o.injections = Some(injection_report(
-            &run_dir.join("install"),
+            &install_path(run_dir),
             &log,
             injections,
             from_manifest,
@@ -815,7 +824,7 @@ pub fn chain_step2(
     to_manifest: &Manifest,
     expected: &ExpectedStamps,
 ) -> Result<Outcome, String> {
-    let install_dir = run_dir.join("install");
+    let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
     remove_tree_retry(&patch_dir)?;
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
@@ -996,13 +1005,19 @@ fn launch_during_update_inner(
     scanner: Option<crate::scanner::ScanSpec>,
     scan_slot: &mut Option<crate::scanner::Scanner>,
     cb_slot: &mut Option<CallbackWatch>,
+    fill_slot: &mut Option<FillInfo>,
 ) -> Result<Outcome, String> {
-    let install_dir = run_dir.join("install");
+    let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
     let profile_dir = run_dir.join("ffprofile");
 
     if run_dir.exists() {
         fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
+    }
+    // --install-root (I1): a leftover of an aborted attempt of the same name.
+    if install_root().is_some() {
+        remove_tree_retry(&install_parent(run_dir))?;
+        println!("    install-root: install at {}", install_dir.display());
     }
     copy_tree(install_base, &install_dir)?;
 
@@ -1072,6 +1087,13 @@ fn launch_during_update_inner(
         fs::write(&path, b"bug1681745-repro --block-draft\r\n")
             .map_err(|e| format!("--block-draft: write {}: {e}", path.display()))?;
         held.push(HeldFile::open(&install_dir, &draft_rel, "--block-draft")?);
+    }
+    // --fill-to (I1): last, so the free space it measures is after staging
+    // and every planted file.
+    if let Some(spec) = injections.fill {
+        let info = plant_filler(&install_parent(run_dir), spec)?;
+        print!("{}", indent4(&info.render()));
+        *fill_slot = Some(info);
     }
 
     // --- --staged (G10): staging, then the replace request; no stray -------
@@ -1890,7 +1912,7 @@ fn apply_injected(
     to_manifest: &Manifest,
     expected: &ExpectedStamps,
 ) -> Result<(), String> {
-    let install_dir = run_dir.join("install");
+    let install_dir = install_path(run_dir);
     if !o.report.mark_injected(&install_dir, &injections.injected_hashes())? {
         return Ok(());
     }
@@ -1969,6 +1991,7 @@ fn finish_classify(
         stray_before: None,
         scanner: None,
         callback: None,
+        fill: None,
     })
 }
 
@@ -2846,6 +2869,255 @@ pub fn free_snapshot_path(want: &Path) -> PathBuf {
         .map(|i| want.with_file_name(format!("{name}-{i}")))
         .find(|p| !p.exists())
         .expect("unbounded suffix search")
+}
+
+// --- --install-root / --fill-to (I1, S5) -------------------------------------
+
+static INSTALL_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `--install-root <dir>` (I1): set once, before the sweep. `dir` must be
+/// absolute and canonical (the updater's `IsValidFullPath` refuses anything
+/// else, and `PathContainsInvalidLinks` refuses a junction, which is why the
+/// install is not simply linked from `work/`).
+pub fn set_install_root(dir: PathBuf) {
+    let _ = INSTALL_ROOT.set(dir);
+}
+
+pub fn install_root() -> Option<&'static Path> {
+    INSTALL_ROOT.get().map(PathBuf::as_path)
+}
+
+/// The directory holding a run's `install\` (and, `--staged`, the updater's
+/// `install.bak\`): `run_dir`, or `<install-root>\<run name>`.
+pub fn install_parent(run_dir: &Path) -> PathBuf {
+    match (install_root(), run_dir.file_name()) {
+        (Some(root), Some(name)) => root.join(name),
+        _ => run_dir.to_path_buf(),
+    }
+}
+
+/// A sweep attempt's install tree (`<run>\install`, or under `--install-root`).
+pub fn install_path(run_dir: &Path) -> PathBuf {
+    install_parent(run_dir).join("install")
+}
+
+/// The `--fill-to` filler, beside `install\` (never classified, never copied back).
+pub const FILLER_NAME: &str = "fill-to.filler";
+
+/// `--install-root` (I1): delete the `--fill-to` filler, then move (same
+/// volume) or copy and delete (another volume) everything in
+/// `<install-root>\<run>\` into `run_dir`, and remove `<install-root>\<run>\`.
+/// Called before the snapshot rename. Returns the report line.
+pub fn bring_install_home(run_dir: &Path) -> Result<Option<String>, String> {
+    if install_root().is_none() {
+        return Ok(None);
+    }
+    let parent = install_parent(run_dir);
+    if !parent.exists() {
+        return Ok(None);
+    }
+    let filler = parent.join(FILLER_NAME);
+    if filler.exists() {
+        fs::remove_file(&filler).map_err(|e| format!("delete {}: {e}", filler.display()))?;
+    }
+    let mut moved = Vec::new();
+    let mut copied = Vec::new();
+    for entry in fs::read_dir(&parent).map_err(|e| format!("read {}: {e}", parent.display()))? {
+        let entry = entry.map_err(|e| format!("read entry: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let src = entry.path();
+        let dst = run_dir.join(&name);
+        if dst.exists() {
+            return Err(format!("--install-root: {} already exists, not overwriting it", dst.display()));
+        }
+        if fs::rename(&src, &dst).is_ok() {
+            moved.push(name);
+        } else {
+            if src.is_dir() {
+                copy_tree(&src, &dst)?;
+            } else {
+                fs::copy(&src, &dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
+            }
+            copied.push(name);
+        }
+    }
+    remove_tree_retry(&parent)?;
+    let mut how = Vec::new();
+    if !moved.is_empty() {
+        how.push(format!("moved {}", moved.join(", ")));
+    }
+    if !copied.is_empty() {
+        how.push(format!("copied {}", copied.join(", ")));
+    }
+    Ok(Some(format!(
+        "  install-root: {} back from {} (now removed)\n",
+        if how.is_empty() { "nothing".to_string() } else { how.join("; ") },
+        parent.display()
+    )))
+}
+
+/// (free bytes available to the caller, cluster size, volume root) of the
+/// volume holding `path` (which must exist).
+pub fn volume_space(path: &Path) -> Result<(u64, u64, String), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumePathNameW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 512];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(format!("GetVolumePathNameW({}) failed: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    let len = root.iter().position(|&c| c == 0).unwrap_or(root.len());
+    let root_str = String::from_utf16_lossy(&root[..len]);
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } == 0 {
+        return Err(format!("GetDiskFreeSpaceExW({}) failed: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    let (mut spc, mut bps, mut nfc, mut tnc) = (0u32, 0u32, 0u32, 0u32);
+    if unsafe { GetDiskFreeSpaceW(root.as_ptr(), &mut spc, &mut bps, &mut nfc, &mut tnc) } == 0 {
+        return Err(format!("GetDiskFreeSpaceW({root_str}) failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok((avail, (spc as u64 * bps as u64).max(1), root_str))
+}
+
+pub fn round_up(n: u64, cluster: u64) -> u64 {
+    n.div_ceil(cluster) * cluster
+}
+
+pub fn mb(n: u64) -> String {
+    format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+}
+
+/// `--fill-to FILE` (I1): what the updater writes on the install volume
+/// before FILE's new content (built by `fill_spec` in main.rs from the MAR).
+pub struct FillSpec {
+    pub file: String,
+    /// In write order: the callback copy (`firefox.exe.moz-callback`, at
+    /// start), every `updating\N.patch` (PREPARE, partials), then the new
+    /// content of each `patch`/`add` action before FILE's (DRAFT for 156+,
+    /// EXECUTE for older updaters: same order and sizes).
+    pub writes_before: Vec<(String, u64)>,
+    /// FILE's new (TO) size.
+    pub file_size: u64,
+}
+
+impl FillSpec {
+    /// (bytes written before FILE, FILE's bytes), each write rounded up to `cluster`.
+    pub fn budget(&self, cluster: u64) -> (u64, u64) {
+        let before = self.writes_before.iter().map(|(_, n)| round_up(*n, cluster)).sum();
+        (before, round_up(self.file_size, cluster))
+    }
+
+    /// The filler size that leaves space for the writes before FILE plus half
+    /// of FILE, or an error with the budget if `free` is already smaller than
+    /// the writes before FILE (the point is out of reach).
+    pub fn filler_for(&self, free: u64, cluster: u64, free_note: &str) -> Result<u64, String> {
+        let (before, file_bytes) = self.budget(cluster);
+        let target = before + file_bytes / 2;
+        if free < before {
+            return Err(format!(
+                "--fill-to {}: out of reach: {free_note} {} ({free} bytes), but the updater writes {} ({before} \
+                 bytes) before {} ({}), so space runs out earlier without any filler (filler size would be -{}). \
+                 Use a larger volume or an earlier FILE.",
+                self.file,
+                mb(free),
+                mb(before),
+                self.file,
+                self.breakdown(cluster),
+                mb(target - free),
+            ));
+        }
+        Ok(free.saturating_sub(target) / cluster * cluster)
+    }
+
+    pub fn breakdown(&self, cluster: u64) -> String {
+        let sum = |pred: &dyn Fn(&str) -> bool| -> (usize, u64) {
+            let v: Vec<u64> =
+                self.writes_before.iter().filter(|(w, _)| pred(w)).map(|(_, n)| round_up(*n, cluster)).collect();
+            (v.len(), v.iter().sum())
+        };
+        let (n_patches, patches) = sum(&|w| w.starts_with("updating\\"));
+        let (_, callback) = sum(&|w| w.ends_with(".moz-callback"));
+        let (n_actions, actions) = sum(&|w| !w.starts_with("updating\\") && !w.ends_with(".moz-callback"));
+        format!(
+            "{} for {n_patches} patch file(s) in PREPARE, {} callback copy, {} of new content for the \
+             {n_actions} patch/add action(s) before it; {} itself is {}",
+            mb(patches),
+            mb(callback),
+            mb(actions),
+            self.file,
+            mb(round_up(self.file_size, cluster))
+        )
+    }
+}
+
+/// `--fill-to` (I1): the budget as computed after staging, and the filler.
+pub struct FillInfo {
+    pub file: String,
+    pub volume: String,
+    pub cluster: u64,
+    pub free_before: u64,
+    pub bytes_before: u64,
+    pub file_bytes: u64,
+    pub filler: u64,
+    pub free_after: u64,
+    pub breakdown: String,
+}
+
+impl FillInfo {
+    pub fn render(&self) -> String {
+        format!(
+            "fill-to {}: volume {} (cluster {} bytes), free after staging {} ({} bytes)\n  \
+             the updater writes {} before {} ({})\n  \
+             filler {} ({} bytes, {FILLER_NAME} beside install\\), free space left {} ({} bytes): \
+             {} into {}'s {}\n",
+            self.file,
+            self.volume,
+            self.cluster,
+            mb(self.free_before),
+            self.free_before,
+            mb(self.bytes_before),
+            self.file,
+            self.breakdown,
+            mb(self.filler),
+            self.filler,
+            mb(self.free_after),
+            self.free_after,
+            mb(self.free_after.saturating_sub(self.bytes_before)),
+            self.file,
+            mb(self.file_bytes),
+        )
+    }
+}
+
+/// Create the `--fill-to` filler in `dir` (the install's parent) after
+/// staging: `SetEndOfFile` allocates the clusters of a non-sparse NTFS file,
+/// as `fsutil file createnew` does.
+fn plant_filler(dir: &Path, spec: &FillSpec) -> Result<FillInfo, String> {
+    let (free_before, cluster, volume) = volume_space(dir)?;
+    let filler = spec.filler_for(free_before, cluster, "free space after staging is")?;
+    let path = dir.join(FILLER_NAME);
+    let f = fs::File::create(&path).map_err(|e| format!("--fill-to: create {}: {e}", path.display()))?;
+    f.set_len(filler).map_err(|e| format!("--fill-to: extend {} to {filler} bytes: {e}", path.display()))?;
+    drop(f);
+    let (free_after, _, _) = volume_space(dir)?;
+    let (bytes_before, file_bytes) = spec.budget(cluster);
+    Ok(FillInfo {
+        file: spec.file.clone(),
+        volume,
+        cluster,
+        free_before,
+        bytes_before,
+        file_bytes,
+        filler,
+        free_after,
+        breakdown: spec.breakdown(cluster),
+    })
+}
+
+fn indent4(text: &str) -> String {
+    text.lines().map(|l| format!("    {l}\n")).collect()
 }
 
 /// Copy a profile, skipping `parent.lock`, so a control run (e.g.

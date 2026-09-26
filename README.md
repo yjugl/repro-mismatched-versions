@@ -346,3 +346,26 @@ every attempt passes):
 ```powershell
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1
 ```
+
+### Disk full (S5)
+
+`--install-root <DIR>` puts each attempt's install tree in
+`<DIR>\<run>\install` instead of `work\<run>\install`, e.g. on a small
+volume; `patch\`, the profiles and every record stay in `work\<run>\`. The
+updater needs the real path (it refuses one that canonicalizes differently,
+and a junction), so the tree is not linked from `work\`: before the snapshot
+rename it is moved (same volume) or copied back (another volume) into the
+snapshot, and `<DIR>\<run>\` is deleted (`<snapshot>\install-root.txt`).
+`--fill-to <FILE>` then creates a filler beside the install after staging,
+sized from the MAR so that space runs out halfway through the updater's
+write of FILE's new content; it refuses with the space budget if the point
+is out of reach (the updater already writes more than the free space before
+FILE). The operator's small volumes are `Z:` (495 MB) and `Y:` (1.5 GB).
+Note that a partial writes every decompressed patch to `updating\` before
+anything else (344 MB for 156.0b5 -> 157.0b1), so on `Z:` a partial runs out
+of space in PREPARE (`failed: 70`) and a complete one at `xul.dll`'s draft:
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe
+```

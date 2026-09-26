@@ -177,6 +177,29 @@ fn read_index(f: &mut (impl Read + Seek), offset_to_index: u64) -> Result<Vec<En
     Ok(entries)
 }
 
+/// Decompressed size of each named entry of a MAR (`--fill-to`, I1: the
+/// `updating/<N>.patch` files a partial writes in PREPARE). Names not in the
+/// MAR are left out.
+pub fn entry_sizes(mar_path: &Path, names: &[&str]) -> Result<std::collections::BTreeMap<String, u64>, String> {
+    let mut f = File::open(mar_path).map_err(|e| format!("open {}: {e}", mar_path.display()))?;
+    let mut header = [0u8; 8];
+    f.read_exact(&mut header).map_err(|e| format!("read header: {e}"))?;
+    if &header[..4] != b"MAR1" {
+        return Err("not a MAR file (bad magic)".to_string());
+    }
+    let entries = read_index(&mut f, be_u32(&header[4..8]) as u64)?;
+    let mut out = std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| names.contains(&e.name.as_str())) {
+        f.seek(SeekFrom::Start(e.offset)).map_err(|e2| format!("seek to {}: {e2}", e.offset))?;
+        let mut blob = vec![0u8; e.size];
+        f.read_exact(&mut blob).map_err(|e2| format!("read blob for {}: {e2}", e.name))?;
+        let mut decoder = xz2::read::XzDecoder::new(Cursor::new(&blob));
+        let n = io::copy(&mut decoder, &mut io::sink()).map_err(|e2| format!("xz-decompress {}: {e2}", e.name))?;
+        out.insert(e.name.clone(), n);
+    }
+    Ok(out)
+}
+
 /// Read and decompress `updatev3.manifest` from a MAR file.
 pub fn read_manifest(mar_path: &Path) -> Result<String, String> {
     let mut f = File::open(mar_path).map_err(|e| format!("open {}: {e}", mar_path.display()))?;

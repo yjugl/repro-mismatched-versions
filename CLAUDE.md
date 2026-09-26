@@ -55,6 +55,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iteration
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --manifest-variant MG --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe  # H1 shape for H2+: a rewritten MAR applied by an updater that accepts unsigned MARs (complete: --complete-update --manifest-variant MC --custom-updater-inplace)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1  # I1 / S5: install on the 495 MB volume Z:, out of space at xul.dll's draft (failed: 70), ROLLBACK, tree copied back to work/, Z: left empty
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe  # I1: filler sized so space runs out halfway through firefox.exe's draft (refused with the budget if out of reach, e.g. on Z:)
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -153,6 +155,30 @@ removable and not moved by `remove_on_reboot`, or `FILE.moz-backup` not
 renamable: a pre-fix updater and a running `firefox.exe`) is a *failed*
 restore, listed apart (`LogScan::failed_restores`, `NOTRESTD` in
 `--scan-logs`) and not a hit.
+
+I1 (S5, disk full): `--install-root <DIR>` (`updater::set_install_root`,
+`install_path(run_dir)` / `install_parent`) puts an attempt's `install\`
+(and `--staged`'s `install.bak\`) in `<DIR>\<run>\`; `patch\`, profiles and
+records stay in `work\<run>\`. The path must be real and canonical (the
+updater's `IsValidFullPath` / `PathContainsInvalidLinks` refuse a junction),
+so `bring_install_home` moves (same volume) or copies back (other volume) the
+tree before the snapshot rename, deletes `<DIR>\<run>\` (and `<DIR>` at the
+end if the run created it and it is empty: `RemoveIfEmpty`) and records it in
+`install-root.txt`; `--relaunch-check` runs before, on `<DIR>`. Sweep only
+(not `--lock-test`/`--interrupt-test`/`--swap-test`/`--classify`/...).
+`--fill-to FILE` (needs `--install-root`, not `--staged`/`--chain`): after
+staging and planting, `plant_filler` creates `<DIR>\<run>\fill-to.filler`
+(`set_len`) so that the free space = the bytes written before FILE + half of
+FILE (`FillSpec` from `fill_spec` in main.rs: callback copy
+`firefox.exe.moz-callback`, every decompressed `updating\<N>.patch` written in
+PREPARE, then each patch/add action's TO size before FILE, cluster-rounded);
+it refuses with the budget (before the sweep with an estimate, again after
+staging) when the free space is below the bytes written before FILE.
+`fill-to.txt` has the budget. Test volumes: `Z:`
+(495 MB), `Y:` (1.5 GB). Partials write all their patches
+decompressed first (344 MB for 156.0b5 -> 157.0b1), so on `Z:` a partial
+fails in PREPARE (`failed: 70`, WRITE_ERROR_EXTRACT), a complete in
+`xul.dll`'s DRAFT.
 
 H1 (phase H, modified MARs): `--manifest-variant MR1|MRA|MG|MC|MCL`
 (`ManifestVariant`, lines generated from the MAR's own manifest; MRA/MG
@@ -304,7 +330,9 @@ building blocks.
   `BackupFate` per planted backup) filled in after the updater exits.
   G7/G8: `KillAtDiscard`/`KillInfo` (`--kill-at-discard`) and
   `chain_step2()` / `corrupt_installed()` (`--chain` steps 2 and 3). G10:
-  `run_staged()` / `StagedInfo` (`--staged`).
+  `run_staged()` / `StagedInfo` (`--staged`). I1: `install_path()` /
+  `bring_install_home()` (`--install-root`), `FillSpec` / `FillInfo` /
+  `volume_space()` (`--fill-to`).
 
 ### Four non-obvious design decisions (read these before "fixing" them)
 
@@ -371,6 +399,7 @@ work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
                                profile-status.txt; DAMAGED adds install/file-status.txt;
                                --stale-backup/--block-draft/--corrupt-source add stale-backup.txt;
                                --scanner adds scanner.txt (G15);
+                               --install-root adds install-root.txt, --fill-to fill-to.txt (I1);
                                every snapshot has environment.txt (G3);
                                --kill-at-discard adds kill-at-discard.txt;
                                --chain adds step1/ + step2/ [+ step3/] (update.log,
