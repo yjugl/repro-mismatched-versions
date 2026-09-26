@@ -58,6 +58,8 @@ pub struct Outcome {
     pub kill: Option<KillInfo>,
     /// `--staged` (G10): the staging step and the replace request.
     pub staged: Option<StagedInfo>,
+    /// `--stray-before` (G12): the stray started before the updater.
+    pub stray_before: Option<StrayBeforeInfo>,
 }
 
 /// `--staged` (G10): a staged update as Firefox runs it on Windows
@@ -351,6 +353,20 @@ pub struct PauseSpec {
     /// `--hold-draft` (with `commit:FILE` only): on resume, keep the draft's
     /// no-share-delete handle open, so FILE's commit fails (rollback).
     pub hold_draft: bool,
+    /// `--probe-open FILE` (G12): at the pause, instead of launching a stray,
+    /// try a `GENERIC_READ` open with full sharing on `install/FILE`.
+    pub probe_open: Option<String>,
+    /// `--hold-at-trigger FILE` (G12): at the pause, instead of launching a
+    /// stray, open `install/FILE` without `FILE_SHARE_DELETE` and hold it
+    /// until the updater exits.
+    pub hold_at_trigger: Option<String>,
+}
+
+impl PauseSpec {
+    /// A stray is launched at the pause unless a G12 action replaces it.
+    pub fn launches_stray(&self) -> bool {
+        self.probe_open.is_none() && self.hold_at_trigger.is_none()
+    }
 }
 
 /// Per-attempt record of a `--pause-at` attempt.
@@ -375,6 +391,13 @@ pub struct PauseInfo {
     pub suspended_ms: u64,
     /// `commit:FILE`: how the blocked commit was released (`None` = not reached).
     pub commit_release: Option<String>,
+    /// A stray is launched at the pause (false with `--probe-open` /
+    /// `--hold-at-trigger`, which replace it).
+    pub stray_mode: bool,
+    /// `--probe-open FILE`: (FILE, result) of the open tried while suspended.
+    pub probe: Option<(String, String)>,
+    /// `--hold-at-trigger FILE`: (FILE, result) of the open taken while suspended.
+    pub hold_at_trigger: Option<(String, String)>,
 }
 
 impl PauseInfo {
@@ -382,7 +405,8 @@ impl PauseInfo {
     pub fn render(&self) -> String {
         let trigger = match self.trigger_ms {
             Some(ms) => format!("yes (+{ms}ms after updater start)"),
-            None => "NO (updater finished or timed out first; no stray launched)".to_string(),
+            None if self.stray_mode => "NO (updater finished or timed out first; no stray launched)".to_string(),
+            None => "NO (updater finished or timed out first; no probe/hold taken)".to_string(),
         };
         let hash = match (self.hash_retries, self.hash_confirmed) {
             (Some(n), true) => format!("; hashes = TO after {n} retries"),
@@ -393,7 +417,16 @@ impl PauseInfo {
         if let Some(r) = &self.commit_release {
             s.push_str(&format!("\n    commit release: {r}"));
         }
-        if self.trigger_ms.is_some() {
+        if let Some((f, r)) = &self.probe {
+            s.push_str(&format!("\n    probe-open {f} (GENERIC_READ, share read|write|delete, at the trigger): {r}"));
+        }
+        if let Some((f, r)) = &self.hold_at_trigger {
+            s.push_str(&format!("\n    hold-at-trigger {f} (GENERIC_READ, no FILE_SHARE_DELETE, until updater exit): {r}"));
+        }
+        if self.trigger_ms.is_some() && !self.stray_mode {
+            s.push_str(&format!("\n    no stray launched at the pause; suspended {} ms", self.suspended_ms));
+        }
+        if self.trigger_ms.is_some() && self.stray_mode {
             let stamp = match (&self.stamp, self.stamp_ms) {
                 (Some(st), Some(ms)) => format!("yes, {} at +{ms}ms, updater suspended", st.version),
                 _ => "NO (none within 20 s while suspended)".to_string(),
@@ -407,6 +440,134 @@ impl PauseInfo {
             ));
         }
         s
+    }
+}
+
+/// `--stray-before` (G12): a stray launched (on `ffprofile/`) before the
+/// updater starts and kept running through the update. The updater's
+/// callback lock (`CreateFileW(firefox.exe, DELETE | GENERIC_WRITE,
+/// FILE_SHARE_DELETE | FILE_SHARE_WRITE)`, 10 attempts 100 ms apart in
+/// `NS_main`) then fails on the running image and, on a sharing violation,
+/// the updater proceeds without it.
+pub struct StrayBeforeInfo {
+    /// The stray's stamp, and ms from its launch (read before the updater starts).
+    pub stamp: Option<Stamp>,
+    pub stamp_ms: Option<u64>,
+    /// Exit code if the stray exited before the updater started.
+    pub exited_early: Option<i32>,
+    pub alive_at_updater_start: bool,
+    /// Still running when the updater exited (`None` = not checked).
+    pub alive_at_updater_exit: Option<bool>,
+    /// `callback app file open attempt N failed ...` lines in update.log.
+    pub lock_attempts: usize,
+    /// The last such line (message part).
+    pub lock_last: Option<String>,
+    /// Any `callback app file in use` line (the give-up decision).
+    pub lock_in_use: Option<String>,
+}
+
+impl StrayBeforeInfo {
+    pub fn render(&self) -> String {
+        let stamp = match (&self.stamp, self.stamp_ms) {
+            (Some(st), Some(ms)) => format!("{} at +{ms}ms", st.version),
+            _ => "NONE before the updater started".to_string(),
+        };
+        let mut s = format!(
+            "stray-before: stamp {stamp}; alive at updater start: {}{}; alive at updater exit: {}\n",
+            if self.alive_at_updater_start { "yes" } else { "NO" },
+            self.exited_early.map_or(String::new(), |c| format!(" (exited early, code {c})")),
+            match self.alive_at_updater_exit {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "?",
+            }
+        );
+        s.push_str(&format!(
+            "  callback lock: {} failed open attempt(s) in update.log{}\n",
+            self.lock_attempts,
+            if self.lock_attempts == 0 { " (the lock was taken, or no callback)" } else { "" }
+        ));
+        if let Some(l) = &self.lock_last {
+            s.push_str(&format!("    last: {l}\n"));
+        }
+        if let Some(l) = &self.lock_in_use {
+            s.push_str(&format!("    then: {l}\n"));
+        }
+        s
+    }
+}
+
+/// `--stray-before`: the stamp predates the updater; record it as such.
+fn stray_before_seen(watch: &mut StampWatch, info: &Option<StrayBeforeInfo>) {
+    if let Some(ms) = info.as_ref().and_then(|i| i.stamp_ms) {
+        watch.seen = Some((ms, "<before the updater started (--stray-before)>".to_string()));
+    }
+}
+
+/// `--stray-before`: add the callback-lock lines once the updater has exited.
+fn finish_stray_before(info: Option<StrayBeforeInfo>, update_log: &Path) -> Option<StrayBeforeInfo> {
+    info.map(|mut i| {
+        (i.lock_attempts, i.lock_last, i.lock_in_use) = callback_lock_lines(update_log);
+        i
+    })
+}
+
+/// `--stray-before`: the callback-lock lines of update.log.
+fn callback_lock_lines(update_log: &Path) -> (usize, Option<String>, Option<String>) {
+    let text = fs::read_to_string(update_log).unwrap_or_default();
+    let mut n = 0;
+    let mut last = None;
+    let mut in_use = None;
+    for line in text.lines() {
+        let msg = crate::logscan::log_msg(line);
+        if msg.contains("callback app file open attempt") {
+            n += 1;
+            last = Some(msg.trim().to_string());
+        } else if msg.contains("callback app file in use") && in_use.is_none() {
+            in_use = Some(msg.trim().to_string());
+        }
+    }
+    (n, last, in_use)
+}
+
+/// `--probe-open FILE` (G12): `CreateFileW(GENERIC_READ, FILE_SHARE_READ |
+/// FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING)`, closed at once.
+fn probe_open(install_dir: &Path, rel: &str) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let path = install_dir.join(rel.replace('/', "\\"));
+    let existed = path.exists();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut() as _,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() };
+        let name = match code {
+            2 => " ERROR_FILE_NOT_FOUND",
+            5 => " ERROR_ACCESS_DENIED",
+            32 => " ERROR_SHARING_VIOLATION",
+            _ => "",
+        };
+        format!(
+            "FAILED, error {code}{name} ({}){}",
+            std::io::Error::from_raw_os_error(code as i32).to_string().trim(),
+            if existed { "" } else { "; the file did not exist" }
+        )
+    } else {
+        unsafe { CloseHandle(h) };
+        "opened (then closed)".to_string()
     }
 }
 
@@ -586,6 +747,7 @@ pub fn launch_during_update(
     launch_during: Option<&str>,
     hold: Option<&str>,
     no_stray: bool,
+    stray_before: bool,
     pause: Option<&PauseSpec>,
     kill: Option<&KillAtDiscard>,
     staged: bool,
@@ -595,7 +757,7 @@ pub fn launch_during_update(
     let mut o = launch_during_update_inner(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
-        pause, kill, staged, injections, expected,
+        stray_before, pause, kill, staged, injections, expected,
     )?;
     if !injections.corrupt_sources.is_empty() {
         apply_injected(&mut o, injections, run_dir, from_manifest, to_manifest, expected)?;
@@ -807,6 +969,7 @@ fn launch_during_update_inner(
     launch_during: Option<&str>,
     hold: Option<&str>,
     no_stray: bool,
+    stray_before: bool,
     pause: Option<&PauseSpec>,
     kill: Option<&KillAtDiscard>,
     staged: bool,
@@ -904,6 +1067,66 @@ fn launch_during_update_inner(
         o.staged = Some(info);
         return Ok(o);
     }
+
+    // --- --stray-before (G12): a stray running before the updater starts, so
+    // the updater's callback lock on firefox.exe fails (running image). Wait
+    // for its stamp (it is then well past loading firefox.exe), then go on.
+    let mut sb_proc: Option<std::process::Child> = None;
+    let mut sb_info: Option<StrayBeforeInfo> = None;
+    if stray_before {
+        let mut ff = firefox_command(&firefox, &install_dir, &profile_dir)
+            .spawn()
+            .map_err(|e| format!("--stray-before: start firefox.exe: {e}"))?;
+        let t0 = Instant::now();
+        let mut info = StrayBeforeInfo {
+            stamp: None,
+            stamp_ms: None,
+            exited_early: None,
+            alive_at_updater_start: false,
+            alive_at_updater_exit: None,
+            lock_attempts: 0,
+            lock_last: None,
+            lock_in_use: None,
+        };
+        let deadline = t0 + Duration::from_secs(30);
+        loop {
+            if let Some(st) = Stamp::read(&profile_dir) {
+                info.stamp_ms = Some(t0.elapsed().as_millis() as u64);
+                info.stamp = Some(st);
+                break;
+            }
+            if let Ok(Some(status)) = ff.try_wait() {
+                info.exited_early = Some(status.code().unwrap_or(-1));
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(1000));
+        info.alive_at_updater_start = matches!(ff.try_wait(), Ok(None));
+        if let (false, None, Ok(Some(status))) = (info.alive_at_updater_start, info.exited_early, ff.try_wait()) {
+            info.exited_early = Some(status.code().unwrap_or(-1));
+        }
+        println!(
+            "    stray-before: pid {}, stamp {}, alive at updater start: {}",
+            ff.id(),
+            info.stamp.as_ref().map_or("NONE".to_string(), |st| format!("{} at +{}ms", st.version, info.stamp_ms.unwrap_or(0))),
+            if info.alive_at_updater_start { "yes" } else { "NO" }
+        );
+        sb_proc = Some(ff);
+        sb_info = Some(info);
+    }
+    // Teardown for --stray-before, after the updater exited: record, kill.
+    let end_stray_before = |sb_proc: &mut Option<std::process::Child>, sb_info: &mut Option<StrayBeforeInfo>| {
+        if let (Some(ff), Some(info)) = (sb_proc.as_mut(), sb_info.as_mut()) {
+            info.alive_at_updater_exit = Some(matches!(ff.try_wait(), Ok(None)));
+            kill_tree(ff.id());
+            let _ = ff.wait();
+        }
+        *sb_proc = None;
+    };
 
     // --- Start the updater ------------------------------------------------
     let mut updater_args: Vec<String> = vec![
@@ -1036,9 +1259,12 @@ fn launch_during_update_inner(
 
     // --no-stray: no Firefox is launched by the harness (the updater callback,
     // if any, still runs). Only the updater and the optional --hold act.
-    if no_stray {
+    // --stray-before without --pause-at: the same, with the early stray running.
+    // (--no-stray with --pause-at: G12 --probe-open / --hold-at-trigger, below.)
+    if pause.is_none() && (no_stray || stray_before) {
         let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
         let mut watch = StampWatch::new(&profile_dir, &update_log);
+        stray_before_seen(&mut watch, &sb_info);
         let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
             .unwrap_or_else(|| {
                 let _ = updater_proc.kill();
@@ -1046,6 +1272,7 @@ fn launch_during_update_inner(
             });
         drop(held);
         watch.hold(Duration::from_millis(1500));
+        end_stray_before(&mut sb_proc, &mut sb_info);
         let crashreporter_found = kill_firefox_in(&install_dir);
         cleanup_firefox_registrations(&install_dir);
         thread::sleep(Duration::from_millis(800));
@@ -1054,10 +1281,11 @@ fn launch_during_update_inner(
         }
         let mut o = finish_classify(
             from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
-            "<no stray launched (--no-stray)>".to_string(), crashreporter_found,
-            custom_updater.is_some(), force_fail, expected, watch.seen,
+            if stray_before { "<stray launched before the updater (--stray-before)>" } else { "<no stray launched (--no-stray)>" }.to_string(),
+            crashreporter_found, custom_updater.is_some(), force_fail, expected, watch.seen,
         )?;
         o.hold = hold.map(str::to_string);
+        o.stray_before = finish_stray_before(sb_info, &update_log);
         return Ok(o);
     }
 
@@ -1079,6 +1307,9 @@ fn launch_during_update_inner(
             stray_alive_at_resume: false,
             suspended_ms: 0,
             commit_release: None,
+            stray_mode: spec.launches_stray(),
+            probe: None,
+            hold_at_trigger: None,
         };
         let mut oplock: Option<DraftOplock> = None;
         let mut arm_error: Option<String> = None;
@@ -1115,15 +1346,42 @@ fn launch_during_update_inner(
             if start.elapsed() >= updater_timeout {
                 break false;
             }
-            thread::sleep(Duration::from_millis(1));
+            // G12 actions: busy-poll (yield only), as --kill-at-discard does.
+            // For firefox.exe (last in partials from 155 on) the window between
+            // its commit and its backup_discard is a few ms of FINISH lines.
+            if spec.launches_stray() {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
         };
 
         let mut crashreporter_found = false;
         let mut stray: Option<std::process::Child> = None;
         let mut watch = StampWatch::new(&profile_dir, &update_log);
+        stray_before_seen(&mut watch, &sb_info);
         let phase_at_launch;
         if reached {
             info.trigger_ms = Some(start.elapsed().as_millis() as u64);
+            // 1'. G12 actions, right at the trigger and before the suspend call:
+            // the thread-snapshot suspend takes long enough for a post-fix
+            // updater to discard firefox.exe.moz-backup first (observed with
+            // --stray-before: the open found the backup already moved away).
+            if let Some(f) = &spec.probe_open {
+                let r = probe_open(&install_dir, f);
+                println!("    probe-open {f}: {r}");
+                info.probe = Some((f.clone(), r));
+            }
+            if let Some(f) = &spec.hold_at_trigger {
+                let r = match HeldFile::open(&install_dir, f, "--hold-at-trigger") {
+                    Ok(h) => {
+                        held.push(h);
+                        "held".to_string()
+                    }
+                    Err(e) => format!("FAILED: {e}"),
+                };
+                info.hold_at_trigger = Some((f.clone(), r));
+            }
             // 2. Freeze the updater; for new-binaries, confirm by content.
             if let Err(e) = suspend_process(pid) {
                 return fail(&mut updater_proc, e);
@@ -1152,48 +1410,53 @@ fn launch_during_update_inner(
             let suspended_at = Instant::now();
             phase_at_launch = last_nonempty_line(&update_log).unwrap_or_else(|| "<no log yet>".to_string());
 
-            // 3. Launch the stray; wait up to 20 s for its stamp.
-            let mut ff = match firefox_command(&firefox, &install_dir, &profile_dir).spawn() {
-                Ok(ff) => ff,
-                Err(e) => {
-                    let _ = resume_process(pid);
-                    return fail(&mut updater_proc, format!("start stray firefox.exe: {e}"));
-                }
-            };
-            watch = StampWatch::new(&profile_dir, &update_log);
-            let stamp_deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                if let Some(st) = Stamp::read(&profile_dir) {
-                    watch.poll_tagged(" [updater suspended]");
-                    info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
-                    info.stamp = Some(st);
-                    break;
-                }
-                if let Ok(Some(status)) = ff.try_wait() {
-                    info.stray_exited = Some(status.code().unwrap_or(-1));
-                    // A stamp written just before the exit.
+            if !spec.launches_stray() {
+                // 3'. G12: --probe-open / --hold-at-trigger (done at the trigger,
+                // above) replace the stray.
+            } else {
+                // 3. Launch the stray; wait up to 20 s for its stamp.
+                let mut ff = match firefox_command(&firefox, &install_dir, &profile_dir).spawn() {
+                    Ok(ff) => ff,
+                    Err(e) => {
+                        let _ = resume_process(pid);
+                        return fail(&mut updater_proc, format!("start stray firefox.exe: {e}"));
+                    }
+                };
+                watch = StampWatch::new(&profile_dir, &update_log);
+                let stamp_deadline = Instant::now() + Duration::from_secs(20);
+                loop {
                     if let Some(st) = Stamp::read(&profile_dir) {
                         watch.poll_tagged(" [updater suspended]");
                         info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
                         info.stamp = Some(st);
+                        break;
                     }
-                    break;
+                    if let Ok(Some(status)) = ff.try_wait() {
+                        info.stray_exited = Some(status.code().unwrap_or(-1));
+                        // A stamp written just before the exit.
+                        if let Some(st) = Stamp::read(&profile_dir) {
+                            watch.poll_tagged(" [updater suspended]");
+                            info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
+                            info.stamp = Some(st);
+                        }
+                        break;
+                    }
+                    if Instant::now() >= stamp_deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                if Instant::now() >= stamp_deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
 
-            // 4. --stray-exit kill: kill it before the updater resumes.
-            if spec.stray_exit == StrayExit::Kill {
-                kill_tree(ff.id());
-                let _ = ff.wait();
-                crashreporter_found |= kill_firefox_in(&install_dir);
-                thread::sleep(Duration::from_millis(500));
+                // 4. --stray-exit kill: kill it before the updater resumes.
+                if spec.stray_exit == StrayExit::Kill {
+                    kill_tree(ff.id());
+                    let _ = ff.wait();
+                    crashreporter_found |= kill_firefox_in(&install_dir);
+                    thread::sleep(Duration::from_millis(500));
+                }
+                info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
+                stray = Some(ff);
             }
-            info.stray_alive_at_resume = matches!(ff.try_wait(), Ok(None));
-            stray = Some(ff);
 
             // 5. Release the blocked commit (commit:FILE), then resume; only
             // now does the updater timeout start.
@@ -1237,6 +1500,7 @@ fn launch_during_update_inner(
             kill_tree(ff.id());
             let _ = ff.wait();
         }
+        end_stray_before(&mut sb_proc, &mut sb_info);
         crashreporter_found |= kill_firefox_in(&install_dir);
         cleanup_firefox_registrations(&install_dir);
         thread::sleep(Duration::from_millis(800));
@@ -1250,6 +1514,7 @@ fn launch_during_update_inner(
         )?;
         o.hold = hold.map(str::to_string);
         o.pause = Some(info);
+        o.stray_before = finish_stray_before(sb_info, &update_log);
         return Ok(o);
     }
 
@@ -1651,6 +1916,7 @@ fn finish_classify(
         log_scan,
         kill: None,
         staged: None,
+        stray_before: None,
     })
 }
 

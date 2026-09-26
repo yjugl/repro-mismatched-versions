@@ -69,6 +69,15 @@ struct Config {
     no_stray: bool,
     pause_at: Option<updater::PauseAt>,
     stray_exit: Option<updater::StrayExit>,
+    /// `--probe-open FILE` (G12): with `--pause-at`, try a shared read open
+    /// of FILE at the pause instead of launching a stray.
+    probe_open: Option<String>,
+    /// `--hold-at-trigger FILE` (G12): with `--pause-at`, open FILE without
+    /// `FILE_SHARE_DELETE` at the pause and hold it until the updater exits.
+    hold_at_trigger: Option<String>,
+    /// `--stray-before` (G12): launch the stray before the updater starts
+    /// (no callback lock) and keep it running through the update.
+    stray_before: bool,
     /// `--stale-backup FILE[=SRC]` (repeatable): (install-relative FILE, SRC).
     stale_backups: Vec<(String, Option<PathBuf>)>,
     block_draft: Option<String>,
@@ -139,6 +148,9 @@ impl Default for Config {
             no_stray: false,
             pause_at: None,
             stray_exit: None,
+            probe_open: None,
+            hold_at_trigger: None,
+            stray_before: false,
             stale_backups: Vec::new(),
             block_draft: None,
             corrupt_sources: Vec::new(),
@@ -280,7 +292,8 @@ OPTIONS:
                           wrote it. Implies --delays 0; attempts are named
                           pause-iter<N>. With new-binaries, a --hold FILE must
                           come after both binaries in updatev3.manifest. Not
-                          with --windbgx, --lock-test or --no-stray.
+                          with --windbgx or --lock-test, nor with --no-stray
+                          unless --probe-open / --hold-at-trigger is given.
     --stray-exit <kill|keep>  With --pause-at: kill the stray before resuming
                           the updater, or leave it running  [default: keep]
     --hold-draft          With --pause-at commit:FILE: on resume, keep the
@@ -292,6 +305,33 @@ OPTIONS:
                           failure after it use --complete-update, e.g.
                           --complete-update --pause-at commit:browser/omni.ja
                           --hold-draft (156.0b5 -> 157.0b1).
+    --probe-open <FILE>   With --pause-at: at the pause, instead of launching a
+                          stray, try CreateFile(GENERIC_READ, share read|write|
+                          delete) on install-relative FILE (e.g.
+                          firefox.exe.moz-backup, to see the updater's callback
+                          lock), report success or the Win32 error, close it
+                          and resume. No stray (implies --no-stray). Both G12
+                          actions run the instant the trigger is seen, before
+                          the (slower) suspend call.
+    --hold-at-trigger <FILE>  With --pause-at: at the pause, instead of
+                          launching a stray, open install-relative FILE without
+                          FILE_SHARE_DELETE and hold it until the updater exits
+                          (e.g. firefox.exe.moz-backup during Finish(OK)). The
+                          open result is reported. No stray. With a FILE
+                          trigger, the trigger is busy-polled.
+    --stray-before        Launch the stray (on <run>/ffprofile) before the
+                          updater starts, wait for its stamp, and keep it
+                          running until the updater exits: the updater's
+                          callback lock on firefox.exe fails (10 attempts) and
+                          it goes ahead without it. The attempt is otherwise
+                          stray-free (like --no-stray); failure triggers
+                          (--hold, --block-draft, --stale-backup, ...) apply.
+                          With --pause-at only together with --probe-open /
+                          --hold-at-trigger. Implies --delays 0; attempts are
+                          named straybefore-iter<N> (pause-iter<N> with
+                          --pause-at). Not with --no-stray, --staged,
+                          --kill-at-discard, --launch-during or
+                          --callback-profile same.
     --stale-backup <FILE[=SRC]>  Before the updater starts, plant a stale
                           install-relative FILE.moz-backup, as an older failed
                           update leaves behind: a copy of SRC (relative to the
@@ -407,7 +447,8 @@ OPTIONS:
 DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
     --no-stray            Sweep without launching the stray firefox.exe
                           (updater + --hold only): an injected, race-free
-                          failure. Not with --pause-at.
+                          failure. With --pause-at only together with
+                          --probe-open / --hold-at-trigger.
     --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
                           AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
                           against <RUN>/install, then stop. Read-only.
@@ -457,14 +498,52 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if cfg.force_fail_before.is_some() && cfg.force_fail_after.is_some() {
         return Err("--force-fail-before and --force-fail-after are mutually exclusive".to_string());
     }
+    // G12: --probe-open / --hold-at-trigger replace the stray at the pause.
+    let pause_action = cfg.probe_open.is_some() || cfg.hold_at_trigger.is_some();
+    if pause_action && cfg.pause_at.is_none() {
+        return Err("--probe-open / --hold-at-trigger require --pause-at (they act at the pause)".to_string());
+    }
     if cfg.pause_at.is_some() {
-        for (set, flag) in [(cfg.windbgx, "--windbgx"), (cfg.lock_test, "--lock-test"), (cfg.no_stray, "--no-stray")] {
+        for (set, flag) in [
+            (cfg.windbgx, "--windbgx"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.no_stray && !pause_action, "--no-stray (unless --probe-open / --hold-at-trigger replace the stray)"),
+        ] {
             if set {
                 return Err(format!("--pause-at cannot be combined with {flag}"));
             }
         }
+        if pause_action && cfg.stray_exit.is_some() {
+            return Err("--stray-exit needs a stray at the pause; --probe-open / --hold-at-trigger launch none".to_string());
+        }
+        if cfg.stray_before && !pause_action {
+            return Err(
+                "--stray-before with --pause-at needs --probe-open or --hold-at-trigger (no second stray at the pause)"
+                    .to_string(),
+            );
+        }
     } else if cfg.stray_exit.is_some() {
         return Err("--stray-exit requires --pause-at".to_string());
+    }
+    if cfg.stray_before {
+        for (set, flag) in [
+            (cfg.no_stray, "--no-stray"),
+            (cfg.staged, "--staged"),
+            (cfg.kill_at_discard.is_some(), "--kill-at-discard"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.windbgx, "--windbgx"),
+            (cfg.launch_during.is_some(), "--launch-during"),
+            (cfg.simulate_removefile, "--simulate-removefile"),
+            (cfg.callback && cfg.callback_profile == updater::CallbackProfile::Same, "--callback-profile same"),
+        ] {
+            if set {
+                return Err(format!(
+                    "--stray-before cannot be combined with {flag} (it runs one stray, on ffprofile/, from \
+                     before the updater starts to its exit, and no other)"
+                ));
+            }
+        }
     }
     if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
         return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
@@ -1331,10 +1410,15 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         at,
         stray_exit: cfg.stray_exit.unwrap_or(updater::StrayExit::Keep),
         hold_draft: cfg.hold_draft,
+        probe_open: cfg.probe_open.clone(),
+        hold_at_trigger: cfg.hold_at_trigger.clone(),
     });
-    // --pause-at, --kill-at-discard and --staged imply --delays 0.
-    let delays: Vec<u64> =
-        if pause_spec.is_some() || kill_spec.is_some() || cfg.staged { vec![0] } else { cfg.delays_ms.clone() };
+    // --pause-at, --kill-at-discard, --staged and --stray-before imply --delays 0.
+    let delays: Vec<u64> = if pause_spec.is_some() || kill_spec.is_some() || cfg.staged || cfg.stray_before {
+        vec![0]
+    } else {
+        cfg.delays_ms.clone()
+    };
 
     let mar_file = if has_reorder || has_force_fail {
         let mut suffix = String::new();
@@ -1534,6 +1618,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         for iter in 1..=cfg.iterations {
             n += 1;
             let (delay_label, run_name) = match (&pause_spec, &kill_spec) {
+                (Some(p), _) if !p.launches_stray() => (
+                    format!(
+                        "pause-at {}{}{}{}",
+                        p.at.label(),
+                        p.probe_open.as_ref().map_or(String::new(), |f| format!(", probe-open {f}")),
+                        p.hold_at_trigger.as_ref().map_or(String::new(), |f| format!(", hold-at-trigger {f}")),
+                        if cfg.stray_before { ", stray-before" } else { "" }
+                    ),
+                    format!("pause-iter{iter}"),
+                ),
                 (Some(p), _) => (
                     format!("pause-at {} (stray-exit {})", p.at.label(), p.stray_exit.label()),
                     format!("pause-iter{iter}"),
@@ -1549,6 +1643,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     ),
                 },
                 (None, None) if cfg.staged => ("staged".to_string(), format!("staged-iter{iter}")),
+                (None, None) if cfg.stray_before => ("stray-before".to_string(), format!("straybefore-iter{iter}")),
                 (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
                 (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
@@ -1570,6 +1665,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 cfg.launch_during.as_deref(),
                 cfg.hold.as_deref(),
                 cfg.no_stray,
+                cfg.stray_before,
                 pause_spec.as_ref(),
                 kill_spec.as_ref(),
                 cfg.staged && cfg.chain.is_none(),
@@ -2222,6 +2318,9 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     if let Some(f) = &o.hold {
         let _ = writeln!(s, "    hold: {f} (held without FILE_SHARE_DELETE from before updater start to updater exit)");
     }
+    if let Some(sb) = &o.stray_before {
+        let _ = write!(s, "    {}", indent(&sb.render(), "    "));
+    }
     if let Some(p) = &o.pause {
         let _ = writeln!(s, "    {}", p.render());
     }
@@ -2291,6 +2390,9 @@ fn profile_status_text(o: &updater::Outcome) -> String {
         _ => s.push_str("  stamp first seen: (not observed during the attempt)\n"),
     }
     s.push_str(&format!("  update.log at stray launch: {}\n", o.phase_at_launch));
+    if let Some(sb) = &o.stray_before {
+        s.push_str(&format!("  {}", indent(&sb.render(), "  ")));
+    }
     if let Some(p) = &o.pause {
         s.push_str(&format!("  {}\n", p.render()));
     }
@@ -2433,10 +2535,13 @@ fn build_stale_backups(
         }
         // The adaptive / --launch-during and --pause-at <FILE> triggers wait for
         // FILE.moz-backup, which a planted backup satisfies before the updater starts.
-        if !cfg.no_stray {
+        // (G12: the --pause-at FILE trigger also drives --probe-open /
+        // --hold-at-trigger, which may come with --no-stray.)
+        if !cfg.no_stray || cfg.pause_at.is_some() {
             let conflict = match &cfg.pause_at {
                 Some(updater::PauseAt::File(f)) => (f == file).then(|| format!("--pause-at {f}")),
                 Some(_) => None,
+                None if cfg.stray_before => None,
                 None => {
                     let target = cfg.launch_during.as_deref().unwrap_or("dxcompiler.dll");
                     (target == file && cfg.delays_ms.contains(&0))
@@ -2833,6 +2938,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                     updater::PauseAt::File(v)
                 });
             }
+            "--probe-open" => cfg.probe_open = Some(next_val(&mut args, "--probe-open")?.replace('\\', "/")),
+            "--hold-at-trigger" => {
+                cfg.hold_at_trigger = Some(next_val(&mut args, "--hold-at-trigger")?.replace('\\', "/"))
+            }
+            "--stray-before" => cfg.stray_before = true,
             "--stray-exit" => {
                 cfg.stray_exit = Some(match next_val(&mut args, "--stray-exit")?.as_str() {
                     "kill" => updater::StrayExit::Kill,
