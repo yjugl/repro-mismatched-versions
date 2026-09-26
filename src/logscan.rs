@@ -13,6 +13,11 @@
 //! line. The window matters: in D7c, `FINISH ADD firefox.exe` restores and the
 //! later `FINISH REMOVEFILE firefox.exe` then logs "doesn't exist".
 //!
+//! A `rename_file` failure for FILE (or `FILE.moz-backup`) in that window means
+//! the stale backup was there but could not be renamed over FILE (pre-fix
+//! updater, FILE a running image, G13-run): reported as a failed restore, not
+//! a hit.
+//!
 //! Staged updates never create or restore backups (`sStagedUpdate`), so a
 //! session whose WORKING DIRECTORY differs from its INSTALLATION DIRECTORY is
 //! skipped. Pure: file reads only.
@@ -51,6 +56,10 @@ pub struct Hit {
 pub struct LogScan {
     /// Hits, `firefox.exe` first, then in log order.
     pub hits: Vec<Hit>,
+    /// Unexecuted `FINISH` lines whose restore of a stale `FILE.moz-backup`
+    /// failed (`rename_file` error in the window): a stale backup was
+    /// present but is still there. Not hits.
+    pub failed_restores: Vec<Hit>,
     pub finish_lines: usize,
     /// Updater sessions (`PATCH DIRECTORY` lines; at least 1 if the log is non-empty).
     pub sessions: usize,
@@ -86,8 +95,51 @@ impl LogScan {
                 s.push_str(&format!("  SIGNATURE {}: line {}: {}\n", h.file, h.line_no, h.finish));
             }
         }
+        for h in &self.failed_restores {
+            s.push_str(&format!(
+                "  stale backup present, restore FAILED (not a hit) {}: line {}: {}\n",
+                h.file, h.line_no, h.finish
+            ));
+        }
         s
     }
+}
+
+/// Whether the lines after an unexecuted `FINISH FILE` (up to the next
+/// `FINISH`) show `backup_restore(FILE)`'s `rename_file` failing: FILE could
+/// not be removed and was not moved out of the way either (pre-fix updaters
+/// have no `remove_on_reboot` fallback there; post-fix ones log
+/// `remove_on_reboot: file will be removed ...` / `failed to schedule ...`
+/// once the move worked, and `failed to move file out of the way` if not), or
+/// `FILE.moz-backup` itself could not be renamed.
+fn restore_failed(window: &[&str], file: &str) -> bool {
+    let ends = |p: &str, suffix: &str| {
+        let p = p.trim().replace('\\', "/").to_ascii_lowercase();
+        p.ends_with(&format!("/{}", suffix.replace('\\', "/").to_ascii_lowercase()))
+    };
+    let path_of = |msg: &str, prefix: &str| msg.strip_prefix(prefix).map(|p| p.split(", err:").next().unwrap_or(p).to_string());
+    let mut dest_failed = false;
+    for &m in window {
+        if let Some(p) = path_of(m, "rename_file: destination file exists and could not be removed: ") {
+            dest_failed |= ends(&p, file);
+        }
+        if let Some(p) = path_of(m, "remove_on_reboot: failed to move file out of the way: ") {
+            if ends(&p, file) {
+                return true;
+            }
+        }
+        for moved in ["remove_on_reboot: file will be removed on OS reboot: ", "remove_on_reboot: failed to schedule OS reboot removal of file: "] {
+            if path_of(m, moved).is_some_and(|p| ends(&p, file)) {
+                dest_failed = false;
+            }
+        }
+        if let Some(rest) = m.strip_prefix("rename_file: failed to rename file - src: ") {
+            if ends(rest.split(", dst:").next().unwrap_or(rest), &format!("{file}.moz-backup")) {
+                return true;
+            }
+        }
+    }
+    dest_failed
 }
 
 /// `FINISH`/`EXECUTE` action types that go through `backup_finish`.
@@ -166,12 +218,17 @@ pub fn scan_text(text: &str) -> LogScan {
                 continue;
             }
             let doesnt_exist = format!("backup_restore: backup file doesn't exist: {f}.moz-backup");
-            let restored = !msgs[i + 1..]
-                .iter()
-                .take_while(|n| !n.starts_with("FINISH "))
-                .any(|n| *n == doesnt_exist);
-            if restored {
-                pending.push(Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None });
+            let window: Vec<&str> = msgs[i + 1..].iter().copied().take_while(|n| !n.starts_with("FINISH ")).collect();
+            if window.iter().any(|n| *n == doesnt_exist) {
+                continue;
+            }
+            let hit = Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None };
+            if restore_failed(&window, f) {
+                // G13-run: a stale backup was there, but renaming it over FILE
+                // failed (pre-fix updater, FILE a running image): not restored.
+                out.failed_restores.push(hit);
+            } else {
+                pending.push(hit);
             }
         }
     }

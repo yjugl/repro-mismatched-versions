@@ -211,7 +211,9 @@ OPTIONS:
                           backup file doesn't exist: FILE.moz-backup` before the
                           next FINISH line (a successful restore logs nothing);
                           staged sessions are skipped. One line per hit
-                          (firefox.exe first). Exit 0 if any hit, 1 if none.
+                          (firefox.exe first). A rename_file failure for FILE in
+                          that window is a failed restore (NOTRESTD, not a
+                          hit). Exit 0 if any hit, 1 if none.
                           The sweep runs the same check on every attempt (report,
                           profile-status.txt, stale-backup.txt).
     --classify <DIR>      Content-classify an existing install tree against the
@@ -1846,6 +1848,15 @@ fn scan_logs(paths: &[PathBuf]) -> Result<ExitCode, String> {
             }
         };
         let staged = if r.staged_sessions > 0 { format!(", {} staged session(s) skipped", r.staged_sessions) } else { String::new() };
+        for h in &r.failed_restores {
+            println!(
+                "NOTRESTD {} | {} | line {}: {} | stale backup present, restore failed (not a hit)",
+                log.display(),
+                h.file,
+                h.line_no,
+                h.finish
+            );
+        }
         if r.hits.is_empty() {
             println!("clean    {} ({} FINISH lines{staged})", log.display(), r.finish_lines);
             continue;

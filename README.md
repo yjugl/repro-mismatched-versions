@@ -197,6 +197,28 @@ report, without downloading anything:
 cargo run --release -- --scan-logs path\to\update.log work
 ```
 
+If the rename of the backup over FILE fails in that window (a pre-fix updater
+cannot replace a running `firefox.exe`), the backup was there but is still
+there: that is reported as a failed restore (`NOTRESTD`), not a hit.
+
+### The callback lock (S7)
+
+The updater normally holds `firefox.exe` open (renamed with it to
+`firefox.exe.moz-backup`) so nothing else can use it during the update.
+`--probe-open FILE` and `--hold-at-trigger FILE`, with `--pause-at`, act on
+`install\FILE` the moment the pause point is reached, instead of launching a
+stray: the first tries a fully shared read open and reports the result, the
+second holds FILE open without `FILE_SHARE_DELETE` until the updater exits.
+`--stray-before` starts the stray before the updater, so the updater cannot
+take its lock (it gives up after 10 attempts and continues):
+
+```powershell
+# With the lock: the probe gets a sharing violation (error 32)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at firefox.exe --probe-open firefox.exe.moz-backup
+# Without it, a handle on the backup through the final cleanup: the backup is left
+cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --pause-at firefox.exe --hold-at-trigger firefox.exe.moz-backup
+```
+
 ### Killed during cleanup, then a second update (S2)
 
 `--kill-at-discard FILE` kills `updater.exe` inside its final cleanup

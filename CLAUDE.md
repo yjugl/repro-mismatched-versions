@@ -47,6 +47,9 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --c
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1  # G8: step 2 = next-version partial (third reference tree), DRAFT failure
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check  # G9-run S2 (d): staged complete step 2 carries the 4 backups, step 3 DRAFT failure restores them: DAMAGED + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty  # G10: staging into install\updated\ (pid -1), then the replace request (0/replace): UPDATED-DIRTY (only the running updater in tobedeleted\)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at firefox.exe --probe-open firefox.exe.moz-backup  # G12/G13 S7: the callback lock blocks any open of firefox.exe.moz-backup (error 32)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig  # G13 S7: no callback lock; 156 moves the running exe to tobedeleted\ and restores S (DAMAGED); 152/155 (--hold xul.dll.sig) cannot, S left
+cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --pause-at firefox.exe --hold-at-trigger firefox.exe.moz-backup  # G13 S7: backup held without FILE_SHARE_DELETE through Finish(OK): firefox.exe.moz-backup left (R2)
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -105,13 +108,29 @@ with `--split-dirty`. Staged sessions (updater source, `sStagedUpdate`) skip
 DRAFT and create no backups (`--block-draft` refused); `--corrupt-source`
 fails staging in EXECUTE (`failed: 4`, no replace). With `--chain`: step 2.
 
+G12 (S7, callback lock): `--probe-open FILE` / `--hold-at-trigger FILE` need
+`--pause-at` and replace the stray there (so no `--stray-exit`): the first
+tries a full-sharing `GENERIC_READ` open of `install/FILE`, the second opens
+it without `FILE_SHARE_DELETE` and holds it until the updater exits. Both
+run the instant the trigger is seen, *before* the suspend (the `firefox.exe`
+commit -> discard window is < 1 ms). `--stray-before` starts the stray on
+`ffprofile/` before the updater (waits for its stamp), so the updater's
+callback lock fails (10 attempts, "continuing without exclusive access") and
+the stray lives through the update; alone it takes the no-stray path
+(`straybefore-iter<N>`), with `--pause-at` only with a G12 action.
+
 G2 (`logscan.rs`): a successful restore logs nothing, so the log signature is
 a `FINISH <ADD|PATCH|REMOVEFILE> FILE` with no `EXECUTE ... FILE` before it and
 no `backup_restore: backup file doesn't exist: FILE.moz-backup` before the
 *next* `FINISH` (not "anywhere after": D7c's later `FINISH REMOVEFILE
 firefox.exe` logs "doesn't exist" after the restore). Checked on every sweep
 attempt (report, `profile-status.txt`, `stale-backup.txt`) and by
-`--scan-logs`; calibrated on the D-phase snapshots (G2).
+`--scan-logs`; calibrated on the D-phase snapshots (G2). G13-run
+refinement: a `rename_file` failure for FILE in that window (destination not
+removable and not moved by `remove_on_reboot`, or `FILE.moz-backup` not
+renamable: a pre-fix updater and a running `firefox.exe`) is a *failed*
+restore, listed apart (`LogScan::failed_restores`, `NOTRESTD` in
+`--scan-logs`) and not a hit.
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or
