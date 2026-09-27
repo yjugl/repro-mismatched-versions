@@ -3009,19 +3009,27 @@ pub fn remove_tree_retry(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// `fs::rename`, retrying for up to 5 s after killing Firefox processes under
-/// `src` (a leftover process holding a file makes the rename fail with
-/// "Access is denied").
+/// `fs::rename`, retrying for up to 10 s (a leftover process holding a file
+/// makes the rename fail with "Access is denied"). O6: first terminates every
+/// process whose image is under `src` (a kept stray, its content processes,
+/// `crashhelper.exe`, ...) and waits up to 10 s for them to exit, so their
+/// handles are closed before the first attempt; again on each retry.
 pub fn rename_retry(src: &Path, dst: &Path) -> Result<(), String> {
+    let reaped = reap_processes_in(src, Duration::from_secs(10));
+    if !reaped.is_empty() {
+        println!("    rename: waited for {} process(es) under {}: {}", reaped.len(), src.display(), reaped.join(", "));
+    }
     let start = Instant::now();
     loop {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
-            Err(e) if start.elapsed() >= Duration::from_secs(5) => {
-                return Err(format!("rename {} -> {}: {e}", src.display(), dst.display()))
+            Err(e) if start.elapsed() >= Duration::from_secs(10) => {
+                let left = reap_processes_in(src, Duration::from_secs(1));
+                let note = if left.is_empty() { String::new() } else { format!(" (processes under it: {})", left.join(", ")) };
+                return Err(format!("rename {} -> {}: {e}{note}", src.display(), dst.display()));
             }
             Err(_) => {
-                kill_firefox_in(src);
+                reap_processes_in(src, Duration::from_secs(2));
                 thread::sleep(Duration::from_millis(250));
             }
         }
@@ -3479,19 +3487,123 @@ pub fn resume_process(pid: u32) -> Result<usize, String> {
     set_threads_suspended(pid, false)
 }
 
+/// Terminate `pid` and its descendants and wait (bounded, 5 s in all) until
+/// each one has exited: `TerminateProcess` is asynchronous, and a process's
+/// open file handles close only once it is gone (O6).
 fn kill_tree(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let handles: Vec<_> = process_tree(pid).into_iter().filter_map(terminate_pid).collect();
+    wait_exited(handles, Duration::from_secs(5));
+}
 
-    for p in process_tree(pid) {
+/// `TerminateProcess` on `pid`; the handle (`SYNCHRONIZE`) to wait on, if opened.
+fn terminate_pid(pid: u32) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    unsafe {
+        let _ = TerminateProcess(handle, 1);
+    }
+    Some(handle)
+}
+
+/// Wait for every process handle to be signaled, sharing one deadline, then
+/// close them. Returns how many were still running at the deadline.
+fn wait_exited(handles: Vec<windows_sys::Win32::Foundation::HANDLE>, limit: Duration) -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let deadline = Instant::now() + limit;
+    let mut alive = 0;
+    for h in handles {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if unsafe { WaitForSingleObject(h, left) } != WAIT_OBJECT_0 {
+            alive += 1;
+        }
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, p);
-            if !handle.is_null() {
-                let _ = TerminateProcess(handle, 1);
-                CloseHandle(handle);
-            }
+            CloseHandle(h);
         }
     }
+    alive
+}
+
+/// O6: terminate every process (any image name) whose image is under `dir`
+/// and wait for them to exit, bounded by `limit`. Returns the image names
+/// found, with ` (still running)` for those that outlived the limit.
+pub fn reap_processes_in(dir: &Path, limit: Duration) -> Vec<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    // Trailing separator: `work\x-iter1` must not match `work\x-iter10`.
+    let mut prefix = dir.to_string_lossy().to_lowercase();
+    if !prefix.ends_with('\\') {
+        prefix.push('\\');
+    }
+    let own = std::process::id();
+    let mut found = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid != 0 && pid != own {
+                    let h = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        0,
+                        pid,
+                    );
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        let under = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
+                            && OsString::from_wide(&buf[..len as usize])
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .starts_with(&prefix);
+                        if under {
+                            let _ = TerminateProcess(h, 1);
+                            let nul = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                            found.push((OsString::from_wide(&entry.szExeFile[..nul]).to_string_lossy().into_owned(), pid, h));
+                        } else {
+                            CloseHandle(h);
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    let deadline = Instant::now() + limit;
+    found
+        .into_iter()
+        .map(|(name, pid, h)| {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+            let exited = unsafe { WaitForSingleObject(h, left) } == WAIT_OBJECT_0;
+            unsafe {
+                CloseHandle(h);
+            }
+            format!("{name} (pid {pid}){}", if exited { "" } else { " (still running)" })
+        })
+        .collect()
 }
 
 /// A visible Win32 dialog (`#32770`, e.g. a `MessageBoxW`) owned by `pid` or
