@@ -232,14 +232,31 @@ pub fn read_manifest(mar_path: &Path) -> Result<String, String> {
     String::from_utf8(text).map_err(|e| format!("manifest not UTF-8: {e}"))
 }
 
+/// Names of every entry of a MAR, in index order (J1: whether a MAR already
+/// carries an entry that MX's `add` lines need).
+pub fn entry_names(mar_path: &Path) -> Result<Vec<String>, String> {
+    let mut f = File::open(mar_path).map_err(|e| format!("open {}: {e}", mar_path.display()))?;
+    let mut header = [0u8; 8];
+    f.read_exact(&mut header).map_err(|e| format!("read header: {e}"))?;
+    if &header[..4] != b"MAR1" {
+        return Err("not a MAR file (bad magic)".to_string());
+    }
+    Ok(read_index(&mut f, be_u32(&header[4..8]) as u64)?.into_iter().map(|e| e.name).collect())
+}
+
 /// Rewrite a MAR, replacing its `updatev3.manifest` with `new_manifest_text`.
 /// Everything else (signatures, blobs) is copied verbatim — the signatures will
 /// be invalid, so this is meant for use with a custom (signature-ignoring) updater.
+/// `extra_entries` are appended (each its own xz blob, so two names never
+/// share a content offset: `mar_find_item` refuses a second lookup of one);
+/// `replace_entries` (J1, MXCK's `precomplete`) replace the content of
+/// existing entries of that name.
 pub fn rewrite_mar_manifest(
     original: &Path,
     output: &Path,
     new_manifest_text: &str,
     extra_entries: &[(&str, &[u8])],
+    replace_entries: &[(&str, &[u8])],
 ) -> Result<(), String> {
     let data = fs::read(original).map_err(|e| format!("read {}: {e}", original.display()))?;
     if data.len() < 16 || &data[..4] != b"MAR1" {
@@ -257,6 +274,16 @@ pub fn rewrite_mar_manifest(
         .ok_or("no entries in MAR")?;
 
     let new_manifest_blob = xz_compress(new_manifest_text.as_bytes())?;
+    for (name, _) in replace_entries {
+        if !entries.iter().any(|e| e.name == *name) {
+            return Err(format!("rewrite MAR: no entry `{name}` to replace in {}", original.display()));
+        }
+    }
+    for (name, _) in extra_entries {
+        if entries.iter().any(|e| e.name == *name) {
+            return Err(format!("rewrite MAR: `{name}` is already an entry of {}", original.display()));
+        }
+    }
 
     let mut out = Vec::with_capacity(data.len());
     out.extend_from_slice(&data[..blob_start as usize]);
@@ -271,6 +298,10 @@ pub fn rewrite_mar_manifest(
         if entry.name == "updatev3.manifest" {
             new_info[idx] = (new_offset, new_manifest_blob.len());
             out.extend_from_slice(&new_manifest_blob);
+        } else if let Some((_, content)) = replace_entries.iter().find(|(n, _)| *n == entry.name) {
+            let blob = xz_compress(content)?;
+            new_info[idx] = (new_offset, blob.len());
+            out.extend_from_slice(&blob);
         } else {
             new_info[idx] = (new_offset, entry.size);
             out.extend_from_slice(&data[entry.offset as usize..entry.offset as usize + entry.size]);

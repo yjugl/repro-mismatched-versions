@@ -41,6 +41,17 @@
 //! run's own, so the `remove` moved and its `FINISH` put back this run's
 //! backup, and FILE's restore is a genuine rollback.
 //!
+//! J1 (MX's slot pair): a FILE's identity ignores trailing spaces and dots
+//! (`win_ident`: the alias `"firefox.exe "` is logged as `firefox.exe ` and
+//! opens `firefox.exe`), and a hit is reported under it. But the backup of an
+//! action is named from the logged name (`firefox.exe .moz-backup`), so the
+//! "doesn't exist" line, the executed set and the swap rule use the name as
+//! logged: restoring L (the alias backup) is this run's own restore only when
+//! the alias's own `EXECUTE` ran, and an executed plain `firefox.exe` says
+//! nothing about the alias (or back). A skipped `add-if` / `add-if-not`
+//! (test failed at Prepare) logs nothing at all (no PREPARE/DRAFT/EXECUTE/
+//! FINISH line), so it can never be a hit.
+//!
 //! Staged updates never create or restore backups (`sStagedUpdate`), so a
 //! session whose WORKING DIRECTORY differs from its INSTALLATION DIRECTORY is
 //! skipped. Pure: file reads only.
@@ -61,11 +72,36 @@ pub fn log_msg(line: &str) -> &str {
     l
 }
 
+/// `log_msg` keeping trailing spaces (J1: MX's alias slot `"firefox.exe "` is
+/// logged as `EXECUTE ADD firefox.exe ` with the space at the end of the line).
+fn log_msg_raw(line: &str) -> &str {
+    let l = line.trim_end_matches(['\r', '\n']).trim_start().trim_start_matches('\u{feff}');
+    if l.starts_with(|c: char| c.is_ascii_digit()) {
+        if let Some((_, m)) = l.split_once(": ") {
+            return m;
+        }
+    }
+    l
+}
+
+/// The Win32 identity of an install-relative name (J1): the updater builds
+/// paths without a `\\?\` prefix, so Win32 strips trailing spaces and dots
+/// from the last component (`"firefox.exe "` opens `firefox.exe`). Backup and
+/// draft names are formed from the name as written, so they differ
+/// (`firefox.exe .moz-backup`).
+pub fn win_ident(name: &str) -> &str {
+    name.trim_end_matches([' ', '.'])
+}
+
 /// One flagged `FINISH` line.
 #[derive(Clone, Debug)]
 pub struct Hit {
-    /// Install-relative file, as logged.
+    /// Install-relative file: its Win32 identity (`win_ident` of the logged
+    /// name; J1).
     pub file: String,
+    /// The name as logged (J1: `firefox.exe ` for MX's alias slot, whose
+    /// backup is `firefox.exe .moz-backup`); equal to `file` otherwise.
+    pub logged: String,
     /// 1-based line number in the log.
     pub line_no: usize,
     /// The `FINISH` line, without its timestamp.
@@ -80,9 +116,14 @@ pub struct Hit {
 impl Hit {
     /// The `FINISH` line, with the swap's `via` line if any.
     pub fn describe(&self) -> String {
+        let alias = if self.logged != self.file {
+            format!(" [alias slot {:?}: backup {:?}]", self.logged, format!("{}.moz-backup", self.logged))
+        } else {
+            String::new()
+        };
         match &self.via {
-            Some(v) => format!("{} (forward-order swap, after {v})", self.finish),
-            None => self.finish.clone(),
+            Some(v) => format!("{}{alias} (forward-order swap, after {v})", self.finish.trim_end()),
+            None => format!("{}{alias}", self.finish.trim_end()),
         }
     }
 }
@@ -160,9 +201,10 @@ impl LogScan {
 /// once the move worked, and `failed to move file out of the way` if not), or
 /// `FILE.moz-backup` itself could not be renamed.
 fn restore_failed(window: &[&str], file: &str) -> bool {
+    // By Win32 identity (J1): the log trims the alias's trailing space.
     let ends = |p: &str, suffix: &str| {
-        let p = p.trim().replace('\\', "/").to_ascii_lowercase();
-        p.ends_with(&format!("/{}", suffix.replace('\\', "/").to_ascii_lowercase()))
+        let p = win_ident(p.trim()).replace('\\', "/").to_ascii_lowercase();
+        p.ends_with(&format!("/{}", win_ident(suffix).replace('\\', "/").to_ascii_lowercase()))
     };
     let path_of = |msg: &str, prefix: &str| msg.strip_prefix(prefix).map(|p| p.split(", err:").next().unwrap_or(p).to_string());
     let mut dest_failed = false;
@@ -189,16 +231,21 @@ fn restore_failed(window: &[&str], file: &str) -> bool {
     dest_failed
 }
 
-/// `FINISH`/`EXECUTE` action types that go through `backup_finish`.
+/// `FINISH`/`EXECUTE` action types that go through `backup_finish`. `msg`
+/// comes from `log_msg_raw`, so the file keeps any trailing space (J1: MX's
+/// alias slot `firefox.exe `, a different action with a different backup
+/// from `firefox.exe`).
 fn action_file<'a>(msg: &'a str, verb: &str) -> Option<&'a str> {
     let rest = msg.strip_prefix(verb)?.strip_prefix(' ')?;
     let (kind, file) = rest.split_once(' ')?;
-    matches!(kind, "ADD" | "PATCH" | "REMOVEFILE").then(|| file.trim())
+    let file = file.trim_start();
+    (matches!(kind, "ADD" | "PATCH" | "REMOVEFILE") && !file.trim().is_empty()).then_some(file)
 }
 
 /// Scan update.log text.
 pub fn scan_text(text: &str) -> LogScan {
     let msgs: Vec<&str> = text.lines().map(log_msg).collect();
+    let raws: Vec<&str> = text.lines().map(log_msg_raw).collect();
     let mut out = LogScan::default();
     let mut executed: HashSet<&str> = HashSet::new();
     let mut install_dir: Option<&str> = None;
@@ -263,7 +310,7 @@ pub fn scan_text(text: &str) -> LogScan {
             out.failure = Some(f);
             continue;
         }
-        if let Some(f) = action_file(m, "EXECUTE") {
+        if let Some(f) = action_file(raws[i], "EXECUTE") {
             if m.starts_with("EXECUTE REMOVEFILE ") {
                 if let Some(base) = f.strip_suffix(".moz-backup") {
                     if executed.contains(base) {
@@ -274,7 +321,7 @@ pub fn scan_text(text: &str) -> LogScan {
             executed.insert(f);
             continue;
         }
-        if let Some(f) = action_file(m, "FINISH") {
+        if let Some(f) = action_file(raws[i], "FINISH") {
             out.finish_lines += 1;
             if staged {
                 continue;
@@ -290,7 +337,14 @@ pub fn scan_text(text: &str) -> LogScan {
                 let key = f.to_ascii_lowercase();
                 if let Some(pos) = swapped.iter().position(|(b, _)| *b == key) {
                     let (_, via) = swapped.remove(pos);
-                    pending.push(Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: Some(via) });
+                    pending.push(Hit {
+                        file: win_ident(f).to_string(),
+                        logged: f.to_string(),
+                        line_no: i + 1,
+                        finish: m.to_string(),
+                        failure: None,
+                        via: Some(via),
+                    });
                 }
                 if m.starts_with("FINISH REMOVEFILE ") {
                     if let Some(base) = f.strip_suffix(".moz-backup").filter(|b| !own_moved.contains(&b.to_ascii_lowercase())) {
@@ -302,7 +356,7 @@ pub fn scan_text(text: &str) -> LogScan {
             if window.iter().any(|n| *n == doesnt_exist) {
                 continue;
             }
-            let hit = Hit { file: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: None };
+            let hit = Hit { file: win_ident(f).to_string(), logged: f.to_string(), line_no: i + 1, finish: m.to_string(), failure: None, via: None };
             let refused = format!("backup_restore: not restoring a backup that this run did not create: {f}.moz-backup");
             if window.iter().any(|n| *n == refused) {
                 // H7-run: a B1-patched updater left the stale backup alone.

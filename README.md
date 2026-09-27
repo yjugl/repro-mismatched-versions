@@ -346,7 +346,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --spl
 
 ### Modified MARs (phase H)
 
-`--manifest-variant <MR1|MRA|MG|MC|MCL>`, `--manifest-insert-after-type
+`--manifest-variant <MR1|MRA|MG|MC|MCL>` (phase J adds MX/MXC/MXCK, below), `--manifest-insert-after-type
 "<line>"` (repeatable) and `--manifest-file <path>` rewrite the MAR's
 `updatev3.manifest` (the M variants): MR1 inserts `remove
 "firefox.exe.moz-backup"` right after the `type` line, MG `rmdir
@@ -364,6 +364,29 @@ every attempt passes):
 
 ```powershell
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1
+```
+
+### A MAR-only fix: `firefox.exe` through a per-run slot (phase J)
+
+`--manifest-variant MX` (partials) replaces firefox.exe's `patch` line with a
+pair of conditional adds, `add-if-not "firefox.exe.moz-backup" "firefox.exe"`
+(P) and `add-if "firefox.exe.moz-backup" "firefox.exe "` (A), and inserts
+`remove "firefox.exe.moz-backup"` / `remove "firefox.exe .moz-backup"` after
+`type`. Win32 strips the trailing space, so A writes `firefox.exe`, but its
+backup is `firefox.exe .moz-backup`: a stale `firefox.exe.moz-backup` (S) makes
+the updater use A, and no action that runs can then restore S. The MAR gets
+two new entries holding the TO exe (`firefox.exe`, `firefox.exe `). `MXC` is
+the same for a complete MAR with `type "partial"` (no FROM precomplete pass);
+`MXCK` keeps `type` and ships a TO `precomplete` without `remove
+"firefox.exe"` (`--from-precomplete-no-exe` stages a FROM install that already
+has one). `--stale-alias-backup FILE[=SRC]` plants the alias backup
+`FILE .moz-backup` (L). The classifier, the stale-backup fates, the G2 log
+detector and `--kill-at-discard` know the alias. With `--chain`, step 1 may
+run `--custom-updater` on a variant, and `--chain-manifest-variant` accepts
+MX/MXC.
+
+```powershell
+cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MX --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --delays 0 --iterations 1 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe
 ```
 
 ### Disk full (S5)

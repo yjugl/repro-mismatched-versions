@@ -54,6 +54,130 @@ enum ManifestVariant {
     /// MC, plus firefox.exe last (`--apply-first dependentlibs.list
     /// --apply-last xul.dll,browser/omni.ja,omni.ja,firefox.exe`).
     Mcl,
+    /// J1 (phase J), partials: C0/C1 (`remove "firefox.exe.moz-backup"`,
+    /// `remove "firefox.exe .moz-backup"`) after `type`, and firefox.exe's
+    /// genuine line replaced in place by the P/A pair (`MX_PAIR`), whose
+    /// entries `firefox.exe` / `firefox.exe ` both hold the TO exe.
+    Mx,
+    /// MX's lines in a complete MAR, with `type "partial"` (no FROM
+    /// precomplete pass).
+    Mxc,
+    /// MX's lines keeping the MAR's `type`, plus a TO `precomplete` entry
+    /// without `remove "firefox.exe"` (complete, or partial: the partial's
+    /// `add "precomplete"` entry is replaced the same way).
+    Mxck,
+}
+
+/// J1: MX's pair, replacing firefox.exe's genuine `patch`/`add` line. P
+/// (plain slot) runs when no `firefox.exe.moz-backup` exists at Prepare, A
+/// (the trailing-space alias slot, whose backup is `firefox.exe .moz-backup`)
+/// when one does.
+const MX_PAIR: [&str; 2] = [
+    r#"add-if-not "firefox.exe.moz-backup" "firefox.exe""#,
+    r#"add-if "firefox.exe.moz-backup" "firefox.exe ""#,
+];
+
+/// J1: MX's C0 and C1, inserted right after `type`.
+const MX_CLEANUP: [&str; 2] = [r#"remove "firefox.exe.moz-backup""#, r#"remove "firefox.exe .moz-backup""#];
+
+/// Non-manifest parts of a MAR edit (J1): entries appended to / replaced in
+/// the MAR by `mar::rewrite_mar_manifest`.
+#[derive(Default)]
+struct EntryEdits {
+    extra: Vec<(String, Vec<u8>)>,
+    replace: Vec<(String, Vec<u8>)>,
+}
+
+impl EntryEdits {
+    fn extra_refs(&self) -> Vec<(&str, &[u8])> {
+        self.extra.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect()
+    }
+    fn replace_refs(&self) -> Vec<(&str, &[u8])> {
+        self.replace.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect()
+    }
+}
+
+/// `precomplete` text without its `remove "firefox.exe"` line (MXCK's TO
+/// entry, `--from-precomplete-no-exe`'s FROM file). Line endings kept.
+fn precomplete_without_exe(text: &str, what: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == r#"remove "firefox.exe""# {
+            dropped += 1;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if dropped == 0 {
+        return Err(format!("{what}: no `remove \"firefox.exe\"` line in precomplete"));
+    }
+    Ok(out)
+}
+
+/// J1: the in-place part of MX/MXC/MXCK on `manifest` (after any reorder,
+/// before `--force-fail-*` and the after-`type` lines): firefox.exe's genuine
+/// `patch`/`add` line -> `MX_PAIR`, MXC's `type "partial"`, MXCK's
+/// `precomplete`; and the entries this needs (`mar` = the MAR edited,
+/// `to_base` = the TO reference tree the exe and precomplete come from).
+fn mx_edit(v: ManifestVariant, manifest: &str, mar: &std::path::Path, to_base: &std::path::Path) -> Result<(String, EntryEdits), String> {
+    let names = mar::entry_names(mar)?;
+    let mut lines: Vec<String> = Vec::new();
+    let (mut exe_lines, mut pre_line) = (0, None::<String>);
+    for line in manifest.lines() {
+        let t = line.trim();
+        let op = t.split_whitespace().next().unwrap_or("");
+        let target = manifest_target_file(line);
+        if target == Some("firefox.exe") && matches!(op, "patch" | "add") {
+            exe_lines += 1;
+            lines.extend(MX_PAIR.iter().map(|s| s.to_string()));
+        } else if v == ManifestVariant::Mxc && t.starts_with("type ") {
+            lines.push(r#"type "partial""#.to_string());
+        } else if v == ManifestVariant::Mxck && target == Some("precomplete") && matches!(op, "patch" | "add") {
+            pre_line = Some(op.to_string());
+            lines.push(r#"add "precomplete""#.to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if exe_lines != 1 {
+        return Err(format!(
+            "--manifest-variant {}: expected exactly one `patch`/`add` line for firefox.exe in updatev3.manifest, found {exe_lines}",
+            v.label()
+        ));
+    }
+    let mut text = lines.join("\n");
+    if manifest.ends_with('\n') {
+        text.push('\n');
+    }
+    let exe_path = to_base.join("firefox.exe");
+    let exe = std::fs::read(&exe_path).map_err(|e| format!("--manifest-variant {}: read {}: {e}", v.label(), exe_path.display()))?;
+    let mut edits = EntryEdits::default();
+    // A partial has no `firefox.exe` entry (its `firefox.exe.patch` stays,
+    // unused); a complete MAR's own `firefox.exe` entry serves P.
+    if !names.iter().any(|n| n == "firefox.exe") {
+        edits.extra.push(("firefox.exe".to_string(), exe.clone()));
+    }
+    edits.extra.push(("firefox.exe ".to_string(), exe));
+    if v == ManifestVariant::Mxck {
+        if pre_line.is_none() {
+            return Err("--manifest-variant MXCK: no `add`/`patch` line for precomplete in updatev3.manifest".to_string());
+        }
+        let content = mxck_precomplete(to_base)?;
+        if names.iter().any(|n| n == "precomplete") {
+            edits.replace.push(("precomplete".to_string(), content));
+        } else {
+            edits.extra.push(("precomplete".to_string(), content));
+        }
+    }
+    Ok((text, edits))
+}
+
+/// MXCK's TO `precomplete`: the TO reference's, without `remove "firefox.exe"`.
+fn mxck_precomplete(to_base: &std::path::Path) -> Result<Vec<u8>, String> {
+    let p = to_base.join("precomplete");
+    let text = std::fs::read_to_string(&p).map_err(|e| format!("--manifest-variant MXCK: read {}: {e}", p.display()))?;
+    Ok(precomplete_without_exe(&text, "--manifest-variant MXCK (TO)")?.into_bytes())
 }
 
 impl ManifestVariant {
@@ -64,6 +188,9 @@ impl ManifestVariant {
             "MG" => ManifestVariant::Mg,
             "MC" => ManifestVariant::Mc,
             "MCL" => ManifestVariant::Mcl,
+            "MX" => ManifestVariant::Mx,
+            "MXC" => ManifestVariant::Mxc,
+            "MXCK" => ManifestVariant::Mxck,
             _ => return None,
         })
     }
@@ -75,6 +202,33 @@ impl ManifestVariant {
             ManifestVariant::Mg => "MG",
             ManifestVariant::Mc => "MC",
             ManifestVariant::Mcl => "MCL",
+            ManifestVariant::Mx => "MX",
+            ManifestVariant::Mxc => "MXC",
+            ManifestVariant::Mxck => "MXCK",
+        }
+    }
+
+    /// J1: MX, MXC or MXCK (the firefox.exe slot pair).
+    fn is_mx(self) -> bool {
+        matches!(self, ManifestVariant::Mx | ManifestVariant::Mxc | ManifestVariant::Mxck)
+    }
+
+    /// `Some(true)`: complete MARs only; `Some(false)`: partials only; `None`: both.
+    fn needs_complete(self) -> Option<bool> {
+        match self {
+            ManifestVariant::Mra | ManifestVariant::Mg | ManifestVariant::Mx => Some(false),
+            ManifestVariant::Mc | ManifestVariant::Mcl | ManifestVariant::Mxc => Some(true),
+            ManifestVariant::Mr1 | ManifestVariant::Mxck => None,
+        }
+    }
+
+    /// The error for applying this variant to a partial (`complete` false) or
+    /// complete MAR, if it does not fit.
+    fn check_kind(self, complete: bool, what: &str) -> Result<(), String> {
+        match self.needs_complete() {
+            Some(true) if !complete => Err(format!("{what} {} is for complete MARs (--complete-update)", self.label())),
+            Some(false) if complete => Err(format!("{what} {} is for partial MARs (use MC/MCL/MXC with a complete MAR)", self.label())),
+            _ => Ok(()),
         }
     }
 
@@ -94,6 +248,9 @@ impl ManifestVariant {
         match self {
             ManifestVariant::Mr1 => vec![r#"remove "firefox.exe.moz-backup""#.to_string()],
             ManifestVariant::Mg => vec![r#"rmdir "firefox.exe.moz-backup/""#.to_string()],
+            ManifestVariant::Mx | ManifestVariant::Mxc | ManifestVariant::Mxck => {
+                MX_CLEANUP.iter().map(|s| s.to_string()).collect()
+            }
             ManifestVariant::Mra | ManifestVariant::Mc | ManifestVariant::Mcl => {
                 let mut targets: Vec<String> = Vec::new();
                 for line in manifest.lines() {
@@ -158,6 +315,9 @@ struct Config {
     /// `--custom-updater-inplace` (H1): complete MARs only; the custom build
     /// replaces `install\updater.exe` and runs from there.
     custom_updater_inplace: bool,
+    /// `--from-precomplete-no-exe` (J1, X21): the staged FROM install's
+    /// `precomplete` without `remove "firefox.exe"` (FROM reference to match).
+    from_precomplete_no_exe: bool,
     /// `--expect-signature-failure` (H1, M0 negative control): apply the
     /// re-written MAR with the stock updater; pass = signature error + tree
     /// untouched.
@@ -178,6 +338,8 @@ struct Config {
     /// (no callback lock) and keep it running through the update.
     stray_before: bool,
     /// `--stale-backup FILE[=SRC]` (repeatable): (install-relative FILE, SRC).
+    /// `--stale-alias-backup FILE[=SRC]` (J1) adds `"FILE "` (trailing space:
+    /// the planted file is `FILE .moz-backup`, MX's alias-slot backup L).
     stale_backups: Vec<(String, Option<PathBuf>)>,
     block_draft: Option<String>,
     /// `--corrupt-source FILE` (repeatable): install-relative `patch` targets.
@@ -268,6 +430,7 @@ impl Default for Config {
             manifest_file: None,
             manifest_variant: None,
             custom_updater_inplace: false,
+            from_precomplete_no_exe: false,
             expect_signature_failure: false,
             launch_during: None,
             hold: None,
@@ -424,7 +587,9 @@ OPTIONS:
     --force-fail-after <FILE>   Same as --force-fail-before, but the invalid
                           patch is inserted immediately after the action for
                           FILE, so that file's action succeeds before the
-                          updater fails.
+                          updater fails. FILE is matched ignoring trailing
+                          spaces/dots, so with MX firefox.exe means after the
+                          pair (before: ahead of the first line).
     --manifest-insert-after-type <LINE>  (H1, repeatable) Insert LINE right
                           after the `type` line of updatev3.manifest, e.g.
                           'remove \"firefox.exe.moz-backup\"'. Rewrites the MAR
@@ -443,6 +608,19 @@ OPTIONS:
                           MCL  MC + --apply-first dependentlibs.list
                                --apply-last xul.dll,browser/omni.ja,omni.ja,
                                firefox.exe (not with --apply-*)
+                          MX   (J1, partial) remove \"firefox.exe.moz-backup\" +
+                               remove \"firefox.exe .moz-backup\" after `type`,
+                               and firefox.exe's patch line replaced in place by
+                               add-if-not \"firefox.exe.moz-backup\" \"firefox.exe\"
+                               add-if \"firefox.exe.moz-backup\" \"firefox.exe \"
+                               (trailing-space alias slot); new entries
+                               `firefox.exe` and `firefox.exe ` = the TO exe
+                          MXC  MX's lines in a complete MAR, with type \"partial\"
+                               (no FROM precomplete pass)
+                          MXCK MX's lines keeping `type`, plus a TO precomplete
+                               entry without remove \"firefox.exe\" (the TO
+                               reference's precomplete follows); complete, or a
+                               partial (its add \"precomplete\"). Not with --chain
                           Same requirement. The manifest used is saved as
                           <snapshot>/updatev3.manifest.txt; the MAR goes to
                           work/mars/.
@@ -452,6 +630,11 @@ OPTIONS:
                           real in-place invocation; the FROM reference's
                           updater.exe becomes the custom build, so a rollback
                           that restores it is at-FROM).
+    --from-precomplete-no-exe  (J1, X21) Drop remove \"firefox.exe\" from the
+                          staged FROM install's precomplete (a copy of the base
+                          in work/precomplete-base-<from>/, or the
+                          --custom-updater-inplace base) and swap its hash in the
+                          FROM reference: the install after one MXCK release.
     --expect-signature-failure  (H1, M0 negative control) Apply the rewritten
                           MAR with the stock updater, no stray (implies
                           --delays 0 --no-stray). An attempt passes if
@@ -544,7 +727,15 @@ OPTIONS:
                           still there); also in <snapshot>\\stale-backup.txt.
                           Conflicts with a stray trigger on FILE (adaptive
                           dxcompiler.dll / --launch-during FILE, --pause-at
-                          FILE) unless --no-stray.
+                          FILE) unless --no-stray. The fate is `replaced` when
+                          FILE.moz-backup is there with other content (e.g. this
+                          run's own backup).
+    --stale-alias-backup <FILE[=SRC]>  (J1) As --stale-backup, but plants
+                          \"FILE .moz-backup\" (L: the backup of MX's alias slot
+                          \"FILE \"); its fate is judged against FILE. E.g.
+                          --stale-alias-backup firefox.exe=install-base/
+                          firefox-152.0.6/firefox.exe. Can be combined with
+                          --stale-backup FILE (S + L).
     --block-draft <FILE>  Before the updater starts, create FILE.moz-draft and
                           hold it without FILE_SHARE_DELETE until the updater
                           exits, so a post-fix (156+) updater fails in DRAFT
@@ -581,7 +772,10 @@ OPTIONS:
                           <snapshot>\\kill-at-discard.txt) checks that the last
                           update.log FINISH line is FILE's and compares the
                           leftover .moz-backup files with the predicted ones
-                          (FILE's and every later action's). E.g. K1:
+                          (FILE's and every later action's; add-if/add-if-not
+                          decided on the tree at Prepare, incl. planted
+                          backups: with MX, firefox.exe is whichever slot runs,
+                          \"firefox.exe \" -> \"firefox.exe .moz-backup\"). E.g. K1:
                           --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll.
                           Not with --pause-at, --hold, --block-draft,
                           --corrupt-source, --launch-during, --lock-test,
@@ -625,7 +819,12 @@ OPTIONS:
                           build) instead of the installed updater.exe.
     --chain-manifest-variant <V>  With --chain-custom-updater: step 2's MAR
                           (the genuine one) gets --manifest-variant V's edit
-                          (MR1/MRA/MG for a partial, MC/MCL for a complete);
+                          (MR1/MRA/MG/MX for a partial, MC/MCL/MXC for a
+                          complete; MX/MXC with --chain same|complete only).
+                          Step 1 may itself run --custom-updater with
+                          --manifest-variant (J1); then --chain same without
+                          --chain-manifest-variant re-applies step 1's MAR and
+                          needs --chain-custom-updater;
                           saved as <snapshot>\\step2\\updatev3.manifest.txt.
                           E.g. M9: --kill-at-discard xul.dll --chain same
                           --chain-custom-updater
@@ -791,17 +990,30 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     }
     if let Some(v) = cfg.manifest_variant {
-        match v {
-            ManifestVariant::Mra | ManifestVariant::Mg if cfg.complete_update => {
-                return Err(format!("--manifest-variant {} is for partial MARs (use MC/MCL with --complete-update)", v.label()));
+        v.check_kind(cfg.complete_update, "--manifest-variant")?;
+        if v == ManifestVariant::Mcl && (!cfg.apply_first.is_empty() || !cfg.apply_last.is_empty()) {
+            return Err("--manifest-variant MCL sets its own --apply-first / --apply-last".to_string());
+        }
+        if v.is_mx() && (cfg.tc_partial || cfg.manifest_file.is_some()) {
+            return Err(format!("--manifest-variant {} cannot be combined with --tc-partial / --manifest-file", v.label()));
+        }
+        if v == ManifestVariant::Mxck && cfg.chain.is_some() {
+            return Err(
+                "--manifest-variant MXCK cannot be combined with --chain (its TO precomplete replaces the TO reference's \
+                 for the whole run)"
+                    .to_string(),
+            );
+        }
+    }
+    if cfg.from_precomplete_no_exe {
+        for (set, flag) in [
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.swap_test, "--swap-test"),
+        ] {
+            if set {
+                return Err(format!("--from-precomplete-no-exe cannot be combined with {flag}"));
             }
-            ManifestVariant::Mc | ManifestVariant::Mcl if !cfg.complete_update => {
-                return Err(format!("--manifest-variant {} is for complete MARs: add --complete-update", v.label()));
-            }
-            ManifestVariant::Mcl if !cfg.apply_first.is_empty() || !cfg.apply_last.is_empty() => {
-                return Err("--manifest-variant MCL sets its own --apply-first / --apply-last".to_string());
-            }
-            _ => {}
         }
     }
     if cfg.custom_updater_inplace {
@@ -974,16 +1186,29 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             _ => false,
         };
         if let Some(v) = cfg.chain_manifest_variant {
-            match v {
-                ManifestVariant::Mra | ManifestVariant::Mg if step2_complete => {
-                    return Err(format!("--chain-manifest-variant {}: step 2's MAR is complete (use MC/MCL)", v.label()));
-                }
-                ManifestVariant::Mc | ManifestVariant::Mcl if !step2_complete => {
-                    return Err(format!("--chain-manifest-variant {}: step 2's MAR is a partial", v.label()));
-                }
-                _ => {}
+            v.check_kind(step2_complete, "--chain-manifest-variant")?;
+            if v == ManifestVariant::Mxck {
+                return Err("--chain-manifest-variant: MXCK is not supported (MX or MXC)".to_string());
+            }
+            // MX/MXC ship the TO firefox.exe; a --chain-mar step 2 goes to TO2.
+            if v.is_mx() && matches!(cfg.chain, Some(ChainMode::Next(_))) {
+                return Err(format!("--chain-manifest-variant {} needs --chain same|complete (its firefox.exe entries are TO's)", v.label()));
             }
         }
+    }
+    // J1 step 4: step 1 may run a --custom-updater on a re-written MAR; then
+    // `--chain same` re-applies that MAR, which the installed (stock) updater
+    // refuses, so step 2 needs --chain-custom-updater.
+    if matches!(cfg.chain, Some(ChainMode::Same))
+        && has_manifest_edit
+        && cfg.chain_manifest_variant.is_none()
+        && cfg.chain_custom_updater.is_none()
+    {
+        return Err(
+            "--chain same re-applies step 1's re-written MAR: add --chain-custom-updater (the installed updater refuses \
+             its signature)"
+                .to_string(),
+        );
     }
     if let Some(chain) = &cfg.chain {
         if cfg.kill_at_discard.is_none() {
@@ -1427,6 +1652,42 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
         _ => install_base_path.clone(),
     };
+    // --- J1: --from-precomplete-no-exe (X21): the FROM install as after one
+    // MXCK-shipped release (its precomplete has no `remove "firefox.exe"`) ---
+    let run_base: PathBuf = if cfg.from_precomplete_no_exe && !cfg.prepare_only {
+        let base = if run_base == install_base_path {
+            let b = work.join(format!(
+                "precomplete-base-{}",
+                install_base_path.file_name().map_or("from".into(), |n| n.to_string_lossy())
+            ));
+            if b.exists() {
+                std::fs::remove_dir_all(&b).map_err(|e| format!("clean {}: {e}", b.display()))?;
+            }
+            updater::copy_tree(&install_base_path, &b)?;
+            b
+        } else {
+            run_base
+        };
+        let p = base.join("precomplete");
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("--from-precomplete-no-exe: read {}: {e}", p.display()))?;
+        let edited = precomplete_without_exe(&text, "--from-precomplete-no-exe (FROM)")?;
+        std::fs::write(&p, &edited).map_err(|e| format!("--from-precomplete-no-exe: write {}: {e}", p.display()))?;
+        from_manifest.files.insert("precomplete".to_string(), manifest::hash_bytes(edited.as_bytes()));
+        println!(
+            "\n--from-precomplete-no-exe: FROM base without `remove \"firefox.exe\"` in precomplete: {}",
+            base.display()
+        );
+        base
+    } else {
+        run_base
+    };
+    // --- J1: MXCK installs its own TO precomplete: the TO reference follows ---
+    let mut to_manifest = to_manifest;
+    if cfg.manifest_variant == Some(ManifestVariant::Mxck) {
+        let content = mxck_precomplete(&to_base)?;
+        to_manifest.files.insert("precomplete".to_string(), manifest::hash_bytes(&content));
+    }
+    let to_manifest = to_manifest;
     let run_custom: Option<&std::path::Path> =
         if cfg.custom_updater_inplace { None } else { cfg.custom_updater.as_deref() };
 
@@ -1760,7 +2021,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         manifest = reorder_manifest(&manifest, &apply_first, &apply_last);
     }
 
-    let mut extra_entries: Vec<(&str, &[u8])> = Vec::new();
+    // J1: MX's in-place edits (before --force-fail-*, so --force-fail-after
+    // firefox.exe lands after the pair).
+    let mut entry_edits = EntryEdits::default();
+    if let Some(v) = cfg.manifest_variant.filter(|v| v.is_mx()) {
+        println!("\n== --manifest-variant {}: firefox.exe through the P/A slot pair ==", v.label());
+        let (m, e) = mx_edit(v, &manifest, &mar_file, &to_base)?;
+        manifest = m;
+        entry_edits = e;
+    }
+
+    let mut extra_entries: Vec<(&str, &[u8])> = entry_edits.extra_refs();
+    let replace_entries: Vec<(&str, &[u8])> = entry_edits.replace_refs();
     if let Some(ref target) = cfg.force_fail_before {
         println!("\n== Inserting force-fail before '{target}' ==");
         manifest = insert_force_fail(&manifest, target, false)?;
@@ -1914,7 +2186,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let fill = match &cfg.fill_to {
         None => None,
         Some(f) => {
-            let mut spec = fill_spec(f, &manifest, &mar_file, &from_manifest, &to_manifest, cfg.callback)?;
+            let planted: Vec<String> = cfg.stale_backups.iter().map(|(f, _)| format!("{f}.moz-backup")).collect();
+            let mut spec = fill_spec(f, &manifest, &mar_file, &from_manifest, &to_manifest, cfg.callback, &planted)?;
             spec.slack = cfg.fill_slack;
             let dir = updater::install_root().ok_or("--fill-to requires --install-root")?;
             let (free, cluster, volume) = updater::volume_space(dir)?;
@@ -1946,18 +2219,27 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let kill_spec = match &cfg.kill_at_discard {
         None => None,
         Some(label) => {
-            let precomplete = if cfg.complete_update {
-                Some(std::fs::read_to_string(install_base_path.join("precomplete")).map_err(|e| {
+            // The FROM precomplete pass runs for `type "complete"` only (not
+            // MXC's `type "partial"`), from the staged FROM tree (J1:
+            // --from-precomplete-no-exe edits it).
+            let precomplete = if manifest_is_complete(&manifest) {
+                Some(std::fs::read_to_string(run_base.join("precomplete")).map_err(|e| {
                     format!("--kill-at-discard: read the FROM precomplete (complete updates remove its files first): {e}")
                 })?)
             } else {
                 None
             };
-            let actions = backup_creating_actions(&manifest, precomplete.as_deref(), &from_manifest);
+            let planted: Vec<String> = cfg.stale_backups.iter().map(|(f, _)| format!("{f}.moz-backup")).collect();
+            let actions = backup_creating_actions(&manifest, precomplete.as_deref(), &from_manifest, &planted);
+            // FILE as written first (`"firefox.exe "` for MX's alias slot),
+            // then by Win32 identity (`firefox.exe` finds whichever slot runs).
             let pos = if label == "first" {
                 (!actions.is_empty()).then_some(0)
             } else {
-                actions.iter().position(|t| t == label)
+                actions
+                    .iter()
+                    .position(|t| t == label)
+                    .or_else(|| actions.iter().position(|t| logscan::win_ident(t) == logscan::win_ident(label)))
             }
             .ok_or_else(|| {
                 format!(
@@ -1982,7 +2264,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                  predicted leftovers ({}): {}",
                 pos + 1,
                 actions.len(),
-                if cfg.complete_update { ", precomplete REMOVEFILEs first" } else { "" },
+                if precomplete.is_some() { ", precomplete REMOVEFILEs first" } else { "" },
                 predicted.len(),
                 predicted.join(", ")
             );
@@ -2027,7 +2309,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             if has_force_fail { "-forcefail" } else { "" },
             &hash[..12]
         ));
-        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries)?;
+        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries, &replace_entries)?;
         println!("Modified MAR: {}", modified_mar.display());
         modified_mar
     } else if has_reorder || has_force_fail {
@@ -2043,7 +2325,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 + &suffix
                 + ".mar",
         );
-        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries)?;
+        mar::rewrite_mar_manifest(&mar_file, &modified_mar, &manifest, &extra_entries, &[])?;
         println!("Modified MAR: {}", modified_mar.display());
         modified_mar
     } else {
@@ -2103,6 +2385,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     if let Some((first, last)) = v.reorder() {
                         m = reorder_manifest(&m, &first, &last);
                     }
+                    // J1: MX/MXC's pair and entries (TO's firefox.exe: step 2 goes to TO).
+                    let mut edits = EntryEdits::default();
+                    if v.is_mx() {
+                        let (em, e) = mx_edit(v, &m, &mar, &to_base)?;
+                        m = em;
+                        edits = e;
+                    }
                     let lines = v.lines(&m);
                     m = insert_after_type(&m, &lines)?;
                     let dir = work.join("mars");
@@ -2115,7 +2404,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                         if v.reorder().is_some() { "-reordered" } else { "" },
                         &hash[..12]
                     ));
-                    mar::rewrite_mar_manifest(&mar, &out, &m, &[])?;
+                    mar::rewrite_mar_manifest(&mar, &out, &m, &edits.extra_refs(), &edits.replace_refs())?;
                     println!("\n== --chain-manifest-variant {}: step 2's updatev3.manifest ==\n{m}", v.label());
                     println!("Step 2's modified MAR: {}", out.display());
                     (out, Some(m))
@@ -3185,8 +3474,13 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
             let _ = writeln!(s, "    DESTROYED   : {f}");
         }
     }
+    // J1: a residue name with a space (MX's alias slot) is quoted.
+    let residue = |f: &str| if f.contains(' ') { format!("{f:?} (alias slot)") } else { f.to_string() };
     for f in &o.backups {
-        let _ = writeln!(s, "    BACKUP      : {f}");
+        let _ = writeln!(s, "    BACKUP      : {}", residue(f));
+    }
+    for f in &o.drafts {
+        let _ = writeln!(s, "    DRAFT       : {}", residue(f));
     }
     if o.tobedeleted {
         let _ = writeln!(s, "    tobedeleted\\ present (in-use backups queued for reboot removal)");
@@ -3334,7 +3628,10 @@ fn build_stale_backups(
 ) -> Result<Vec<updater::StaleBackup>, String> {
     let mut out: Vec<updater::StaleBackup> = Vec::new();
     for (file, src) in &cfg.stale_backups {
-        let i = manifest_index(manifest, file).ok_or_else(|| {
+        // J1: `"FILE "` (--stale-alias-backup) plants `FILE .moz-backup`; its
+        // content is judged against FILE (the Win32 name the alias opens).
+        let ident = logscan::win_ident(file);
+        let i = manifest_index(manifest, file).or_else(|| manifest_index(manifest, ident)).ok_or_else(|| {
             format!("--stale-backup {file}: not a target in updatev3.manifest (see the listing above)")
         })?;
         if out.iter().any(|sb| sb.file == *file) {
@@ -3348,16 +3645,16 @@ fn build_stale_backups(
                 (bytes, format!("copy of {}", src.display()))
             }
             None => {
-                let path = from_base.join(file.replace('/', "\\"));
+                let path = from_base.join(ident.replace('/', "\\"));
                 let mut bytes = std::fs::read(&path).map_err(|e| {
-                    format!("--stale-backup {file}: no SRC given and FROM has no {file} to mark ({e})")
+                    format!("--stale-backup {file}: no SRC given and FROM has no {ident} to mark ({e})")
                 })?;
                 bytes.extend_from_slice(updater::STALE_BACKUP_MARKER);
                 (bytes, "FROM content + marker".to_string())
             }
         };
         let hash = manifest::hash_bytes(&bytes);
-        let key = file.replace('/', "\\");
+        let key = ident.replace('/', "\\");
         for (m, which) in [(from_manifest, "FROM"), (to_manifest, "TO")] {
             if m.files.get(&key) == Some(&hash) {
                 return Err(format!(
@@ -3388,8 +3685,13 @@ fn build_stale_backups(
                 ));
             }
         }
+        let (flag, name) = if file.as_str() != ident {
+            ("--stale-alias-backup", format!("{:?}", format!("{file}.moz-backup")))
+        } else {
+            ("--stale-backup", format!("{file}.moz-backup"))
+        };
         println!(
-            "--stale-backup {file}: manifest instruction #{i}; planting {file}.moz-backup = {source} ({} bytes, sha256 {})",
+            "{flag} {ident}: manifest instruction #{i}; planting {name} = {source} ({} bytes, sha256 {})",
             bytes.len(),
             manifest::bytes_to_hex(&hash.sha256)
         );
@@ -3472,10 +3774,15 @@ fn fill_spec(
     from: &manifest::Manifest,
     to: &manifest::Manifest,
     callback: bool,
+    planted: &[String],
 ) -> Result<updater::FillSpec, String> {
     let want = file.replace('\\', "/");
-    let key = |p: &str| p.replace('/', "\\");
-    let in_from = |p: &str| from.files.contains_key(&key(p));
+    // J1: by Win32 identity (MX's alias `"firefox.exe "` writes firefox.exe);
+    // the `-if` tests also see the planted --stale-backup files (MX's P/A).
+    let key = |p: &str| logscan::win_ident(p).replace('/', "\\");
+    let in_from = |p: &str| {
+        from.files.contains_key(&key(p)) || planted.iter().any(|q| q.replace('\\', "/").eq_ignore_ascii_case(&p.replace('\\', "/")))
+    };
     let to_size = |p: &str| to.files.get(&key(p)).map(|h| h.size);
     let ops = manifest_ops(manifest, file);
     if !ops.iter().any(|op| matches!(*op, "patch" | "patch-if" | "add" | "add-if" | "add-if-not")) {
@@ -3518,13 +3825,13 @@ fn fill_spec(
         let writes_new = match op.as_str() {
             "patch" | "add" => true,
             "patch-if" | "add-if" => nth_quoted(&rest, 0).is_some_and(|t| in_from(t)),
-            "add-if-not" => !in_from(target),
+            "add-if-not" => nth_quoted(&rest, 0).is_some_and(|t| !in_from(t)),
             _ => false,
         };
         if !writes_new {
             continue;
         }
-        if target.replace('\\', "/") == want {
+        if logscan::win_ident(&target.replace('\\', "/")) == want {
             break;
         }
         writes.push((target.to_string(), to_size(target).unwrap_or(0)));
@@ -3558,6 +3865,15 @@ fn manifest_target_file(line: &str) -> Option<&str> {
     }
 }
 
+/// Whether the manifest's `type` line is `type "complete"` (the updater then
+/// runs the installed FROM `precomplete` first).
+fn manifest_is_complete(manifest: &str) -> bool {
+    manifest
+        .lines()
+        .find(|l| l.trim().starts_with("type "))
+        .is_some_and(|l| nth_quoted(l.trim().trim_start_matches("type"), 0) == Some("complete"))
+}
+
 /// 1-based index of the first instruction targeting `file` (`/` or `\`),
 /// not counting the `type` line (the A3 convention).
 fn manifest_index(manifest: &str, file: &str) -> Option<usize> {
@@ -3576,29 +3892,53 @@ fn manifest_index(manifest: &str, file: &str) -> Option<usize> {
 /// existing file, `add` backs up a file that exists at that point (not one a
 /// precomplete REMOVEFILE already moved away), `add-if-not` skips an existing
 /// file, `rmdir` makes no backup.
-fn backup_creating_actions(manifest: &str, precomplete: Option<&str>, from_manifest: &manifest::Manifest) -> Vec<String> {
-    let mut exists: std::collections::HashSet<String> =
-        from_manifest.files.keys().map(|k| k.replace('\\', "/")).collect();
+/// J1: the conditional actions (`add-if`, `add-if-not`, `patch-if`) are
+/// decided on the tree at Prepare (FROM plus `planted`, the `--stale-backup`
+/// files, `/`-separated), before any action ran; existence is by Win32
+/// identity (MX's alias `"firefox.exe "` opens `firefox.exe`), and the
+/// returned target keeps the name as written (its backup is
+/// `firefox.exe .moz-backup`).
+fn backup_creating_actions(
+    manifest: &str,
+    precomplete: Option<&str>,
+    from_manifest: &manifest::Manifest,
+    planted: &[String],
+) -> Vec<String> {
+    let lower = |s: &str| logscan::win_ident(&s.replace('\\', "/")).to_ascii_lowercase();
+    let mut exists: std::collections::HashSet<String> = from_manifest.files.keys().map(|k| lower(k)).collect();
+    exists.extend(planted.iter().map(|p| lower(p)));
+    let at_prepare = exists.clone();
     let mut out = Vec::new();
     for line in precomplete.into_iter().flat_map(str::lines).chain(manifest.lines()) {
         let Some(target) = manifest_target_file(line) else { continue };
         let t = target.replace('\\', "/");
-        match line.split_whitespace().next().unwrap_or("") {
+        let key = lower(&t);
+        let op = line.split_whitespace().next().unwrap_or("");
+        let test = || nth_quoted(line.trim().split_once(|c: char| c.is_ascii_whitespace()).map_or("", |(_, r)| r), 0).map(lower);
+        let runs = match op {
+            "add-if" | "patch-if" => test().is_some_and(|f| at_prepare.contains(&f)),
+            "add-if-not" => test().is_some_and(|f| !at_prepare.contains(&f)),
+            _ => true,
+        };
+        if !runs {
+            continue;
+        }
+        match op {
             "remove" => {
-                if exists.remove(&t) {
+                if exists.remove(&key) {
                     out.push(t);
                 }
             }
             "patch" | "patch-if" => {
-                if exists.contains(&t) {
+                if exists.contains(&key) {
                     out.push(t);
                 }
             }
-            "add" | "add-if" => {
-                if exists.contains(&t) {
-                    out.push(t.clone());
+            "add" | "add-if" | "add-if-not" => {
+                if exists.contains(&key) {
+                    out.push(t);
                 }
-                exists.insert(t);
+                exists.insert(key);
             }
             _ => {}
         }
@@ -3681,15 +4021,20 @@ fn insert_after_type(manifest: &str, lines: &[String]) -> Result<String, String>
 }
 
 fn insert_force_fail(manifest: &str, target_file: &str, after: bool) -> Result<String, String> {
-    let normalized = target_file.replace('\\', "/");
+    // J1: matched by Win32 identity (trailing spaces/dots ignored), so MX's
+    // pair (`firefox.exe` and its alias `"firefox.exe "`) counts as one file:
+    // before = ahead of the first line, after = behind the last.
+    let normalized = logscan::win_ident(&target_file.replace('\\', "/")).to_string();
     let lines: Vec<&str> = manifest.lines().collect();
     let mut found_pos = None;
 
     for (i, line) in lines.iter().enumerate() {
         if let Some(target) = manifest_target_file(line) {
-            if target.replace('\\', "/") == normalized {
+            if logscan::win_ident(&target.replace('\\', "/")) == normalized {
                 found_pos = Some(i);
-                break;
+                if !after {
+                    break;
+                }
             }
         }
     }
@@ -3820,14 +4165,18 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--hold" => cfg.hold = Some(next_val(&mut args, "--hold")?.replace('\\', "/")),
             "--hold-draft" => cfg.hold_draft = true,
-            "--stale-backup" => {
-                let v = next_val(&mut args, "--stale-backup")?;
+            "--stale-backup" | "--stale-alias-backup" => {
+                let v = next_val(&mut args, &arg)?;
                 let (file, src) = match v.split_once('=') {
                     Some((f, s)) => (f, Some(PathBuf::from(s))),
                     None => (v.as_str(), None),
                 };
-                cfg.stale_backups.push((file.replace('\\', "/"), src));
+                let file = file.trim().replace('\\', "/");
+                // J1: L = `FILE .moz-backup`, the alias slot `"FILE "`'s backup.
+                let file = if arg == "--stale-alias-backup" { format!("{file} ") } else { file };
+                cfg.stale_backups.push((file, src));
             }
+            "--from-precomplete-no-exe" => cfg.from_precomplete_no_exe = true,
             "--block-draft" => cfg.block_draft = Some(next_val(&mut args, "--block-draft")?.replace('\\', "/")),
             "--corrupt-source" => cfg.corrupt_sources.push(next_val(&mut args, "--corrupt-source")?.replace('\\', "/")),
             "--kill-at-discard" => {

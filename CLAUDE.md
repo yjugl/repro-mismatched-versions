@@ -57,6 +57,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iteration
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --pause-at commit:xul.dll --hold-draft --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MR1  # H4 M3: Fe (pure EXECUTE failure at xul.dll, no stray): ROLLBACK, S back under firefox.exe.moz-backup
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --manifest-variant MG --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe  # H1 shape for H2+: a rewritten MAR applied by an updater that accepts unsigned MARs (complete: --complete-update --manifest-variant MC --custom-updater-inplace)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MX --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --delays 0 --iterations 1 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe  # J1: MX with S: A (alias "firefox.exe ") runs, S deleted by C0: UPDATED (MXC/MXCK: --complete-update --custom-updater-inplace)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MX --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --delays 0 --iterations 1 --no-stray --stale-alias-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --block-draft xul.dll.sig  # J1/X7: L planted, P runs, DRAFT failure: ROLLBACK, L left
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1  # I1 / S5: install on the 495 MB volume Z:, out of space at xul.dll's draft (failed: 70), ROLLBACK, tree copied back to work/, Z: left empty
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe  # I1: filler sized so space runs out halfway through firefox.exe's draft (refused with the budget if out of reach, e.g. on Z:)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --install-root Y:\i2b --fill-to firefox.exe --fill-slack 768K  # I2b: the 156 partial runs out at firefox.exe's draft (default target: one action early); with --stale-backup S restored
@@ -234,6 +236,32 @@ restores it is at-FROM; the updater then runs as `install\updater.exe`
 (`env::UpdaterSource::CustomInPlace`). The classifier ignores
 `update_telemetry.json` (157+ updaters, bug 2063316) and
 `updater-custom.exe`, though it only ever judges reference-tree paths.
+
+J1 (phase J, MAR-only fix): `--manifest-variant MX` (partial; `mx_edit` +
+`MX_PAIR` / `MX_CLEANUP` in main.rs) replaces firefox.exe's genuine line in
+place by P `add-if-not "firefox.exe.moz-backup" "firefox.exe"` + A `add-if
+"firefox.exe.moz-backup" "firefox.exe "` (trailing-space alias: writes
+`firefox.exe`, backup `firefox.exe .moz-backup`) and inserts C0/C1 (`remove`
+of both backup names) after `type`; entries `firefox.exe` / `firefox.exe `
+(TO exe) go in via `rewrite_mar_manifest`'s `extra_entries`. `MXC` = the same
+on a complete MAR with `type "partial"`; `MXCK` keeps `type` and replaces the
+`precomplete` entry (`replace_entries`) with TO's minus `remove
+"firefox.exe"`, and the in-memory TO reference's `precomplete` hash follows
+(not with `--chain`). The in-place edit runs before `--force-fail-*`, which
+matches by Win32 identity (`logscan::win_ident`: trailing spaces/dots) so
+`--force-fail-after firefox.exe` lands after the pair.
+`--from-precomplete-no-exe` (X21) stages FROM with that precomplete
+(`work/precomplete-base-<from>/`, FROM hash swapped). `--stale-alias-backup
+FILE[=SRC]` plants L (`"FILE "` in `stale_backups`). Alias awareness: the
+report quotes residue names with a space (`BACKUP` / new `DRAFT` lines,
+`Outcome.drafts`); `BackupFate::Replaced` (O19: the backup name holds other
+content); `logscan.rs` parses `EXECUTE`/`FINISH` with trailing spaces kept
+(`log_msg_raw`), keys backups/executed/swap by the logged name and reports
+hits by identity (`Hit::logged`); `backup_creating_actions` decides
+`add-if`/`add-if-not`/`patch-if` on the Prepare-time tree (FROM + planted)
+and runs the precomplete pass only for `type "complete"`. With `--chain`,
+step 1 may run `--custom-updater` + `--manifest-variant` (`--chain same` then
+needs `--chain-custom-updater`); `--chain-manifest-variant` accepts MX/MXC.
 
 There is **no test suite**. Verification is empirical: a run either produces a
 `DAMAGED` tree (success) or does not (the race is timing-dependent — re-run or

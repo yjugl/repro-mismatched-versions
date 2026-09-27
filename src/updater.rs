@@ -30,6 +30,9 @@ pub struct Outcome {
     pub exit: i32,
     pub report: TreeReport,
     pub backups: Vec<String>,
+    /// `.moz-draft` files left in the install (J1: listed as residue, e.g. MX's
+    /// `firefox.exe .moz-draft`; they do not change the tree state).
+    pub drafts: Vec<String>,
     pub tobedeleted: bool,
     /// `UpdatedDirty` whose only residue is the running `updater.exe`, moved
     /// to `tobedeleted\` (no `.moz-backup` left). Reported apart with `--split-dirty`.
@@ -199,8 +202,12 @@ pub enum BackupFate {
     Restored,
     /// `FILE.moz-backup` is gone and FILE is not the planted content.
     Discarded,
-    /// `FILE.moz-backup` is still there.
+    /// `FILE.moz-backup` is still there, with the planted content.
     Left,
+    /// A `FILE.moz-backup` is there but with other content (O19, J1): the
+    /// planted one was replaced (or restored) and the name now holds another
+    /// backup, e.g. this run's own backup of FILE.
+    Replaced,
 }
 
 impl BackupFate {
@@ -209,6 +216,7 @@ impl BackupFate {
             BackupFate::Restored => "restored",
             BackupFate::Discarded => "discarded",
             BackupFate::Left => "left",
+            BackupFate::Replaced => "replaced (the name holds another file, e.g. this run's own backup)",
         }
     }
 }
@@ -243,7 +251,10 @@ impl InjectionReport {
             }
         }
         for (file, source, hex, fate) in &self.stale {
-            s.push_str(&format!("stale-backup {file}.moz-backup ({source}, sha256 {hex}): {}\n", fate.label()));
+            // J1: quoted when the name has a space (L, `firefox.exe .moz-backup`).
+            let name = format!("{file}.moz-backup");
+            let name = if name.contains(' ') { format!("{name:?}") } else { name };
+            s.push_str(&format!("stale-backup {name} ({source}, sha256 {hex}): {}\n", fate.label()));
         }
         for (file, offset, hex, now) in &self.corrupt {
             s.push_str(&format!(
@@ -278,11 +289,16 @@ fn injection_report(
         .stale_backups
         .iter()
         .map(|sb| {
-            let path = install_dir.join(sb.file.replace('/', "\\"));
-            let mut backup = path.clone().into_os_string();
-            backup.push(".moz-backup");
-            let fate = if Path::new(&backup).exists() {
-                BackupFate::Left
+            // J1: the backup is named as written (`firefox.exe .moz-backup` for
+            // L), the file it restores to by its Win32 identity (`firefox.exe`).
+            let backup = install_dir.join(format!("{}.moz-backup", sb.file.replace('/', "\\")));
+            let path = install_dir.join(crate::logscan::win_ident(&sb.file).replace('/', "\\"));
+            let fate = if backup.exists() {
+                // O19: compare contents, the name may now hold this run's own backup.
+                match crate::manifest::hash_file(&backup) {
+                    Ok(h) if h != sb.hash => BackupFate::Replaced,
+                    _ => BackupFate::Left,
+                }
             } else if crate::manifest::hash_file(&path).ok().as_ref() == Some(&sb.hash) {
                 BackupFate::Restored
             } else {
@@ -1992,6 +2008,7 @@ fn finish_classify(
 
     let report = from_manifest.classify(to_manifest, install_dir, false, ignore)?;
     let backups = find_backups(install_dir)?;
+    let drafts = find_drafts(install_dir)?;
     let tobedeleted = install_dir.join("tobedeleted").exists();
 
     let (tree_state, dirt_only_updater) =
@@ -2009,6 +2026,7 @@ fn finish_classify(
         exit,
         report,
         backups,
+        drafts,
         tobedeleted,
         dirt_only_updater,
         phase_at_launch,
