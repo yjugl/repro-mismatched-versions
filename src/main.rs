@@ -295,6 +295,8 @@ struct Config {
     split_dirty: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
+    /// `--callback-remote` (O13): stray and callback allow remoting.
+    callback_remote: bool,
     lock_test: bool,
     interrupt_test: bool,
     complete_update: bool,
@@ -426,6 +428,7 @@ impl Default for Config {
             split_dirty: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
+            callback_remote: false,
             lock_test: false,
             interrupt_test: false,
             complete_update: false,
@@ -530,6 +533,20 @@ OPTIONS:
                           stray), closes and records its message boxes, and
                           reports DOWNGRADE BLOCK / PROFILE LOCKED / ... (report
                           and profile-status.txt).
+    --callback-remote     With --callback-profile same (O13): let the callback remote
+                          its command line into a live stray. The stray runs
+                          --headless --profile ffprofile, the callback --profile
+                          ffprofile <marker URL> (no --headless: a headless Firefox
+                          never acts as a remote client), neither --new-instance,
+                          and MOZ_NO_REMOTE / MOZ_NEW_INSTANCE are dropped. The
+                          marker URL is served by a loopback listener in the
+                          harness, which records who requests it (owning pid of
+                          the connection); the callback report adds the stray's
+                          remote server window, each request and REMOTED when the
+                          stray loaded it. A non-remoted callback is visible (its
+                          message boxes are closed by the harness). Sweep only,
+                          not with --staged / --chain / --kill-at-discard /
+                          --lock-test / --interrupt-test / --windbgx.
     --scan-logs <PATH>... Scan update.logs for the signature of a stale
                           .moz-backup restored by a rollback (G2), then
                           stop (no download/prepare). PATHs are files, or
@@ -1142,6 +1159,24 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
         }
     }
+    if cfg.callback_remote {
+        if !cfg.callback || cfg.callback_profile != updater::CallbackProfile::Same {
+            return Err("--callback-remote requires the callback with --callback-profile same".to_string());
+        }
+        for (set, flag) in [
+            (cfg.staged, "--staged"),
+            (cfg.chain.is_some(), "--chain"),
+            (cfg.kill_at_discard.is_some(), "--kill-at-discard"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.windbgx, "--windbgx"),
+        ] {
+            if set {
+                return Err(format!("--callback-remote cannot be combined with {flag} (sweep attempts with a watched callback only)"));
+            }
+        }
+    }
     if cfg.relaunch_visible && !cfg.relaunch_check && cfg.relaunch.is_none() {
         return Err("--relaunch-visible requires --relaunch-check or --relaunch <RUN>".to_string());
     }
@@ -1399,6 +1434,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             install_root_created.0 = Some(canon.clone());
         }
         updater::set_install_root(canon);
+    }
+    if cfg.callback_remote {
+        updater::set_callback_remote(true);
     }
 
     let channel_id = if cfg.nightly {
@@ -4182,6 +4220,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--swap-test" => cfg.swap_test = true,
             "--relaunch-check" => cfg.relaunch_check = true,
             "--relaunch-visible" => cfg.relaunch_visible = true,
+            "--callback-remote" => cfg.callback_remote = true,
             "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,

@@ -1319,18 +1319,21 @@ fn launch_during_update_inner(
         println!("    launching updater.exe under WinDbgX (timeout extended to 1h)");
         cmd.spawn().map_err(|e| format!("start WinDbgX.exe: {e}"))?
     } else {
-        Command::new(&updater)
-            .current_dir(&install_dir)
-            .args(&updater_args)
-            .env("MOZ_NO_REMOTE", "1")
-            .spawn()
-            .map_err(|e| format!("start updater.exe: {e}"))?
+        let mut cmd = Command::new(&updater);
+        cmd.current_dir(&install_dir).args(&updater_args);
+        remote_env(&mut cmd);
+        cmd.spawn().map_err(|e| format!("start updater.exe: {e}"))?
     };
     if let Some(s) = scan_slot.as_ref() {
         s.set_updater(updater_proc.id());
     }
     if callback == Some(CallbackProfile::Same) && kill.is_none() {
-        *cb_slot = Some(CallbackWatch::start(updater_proc.id()));
+        let remote = callback_remote().then(|| RemoteCtx {
+            run: run_name(run_dir),
+            install_dir: install_dir.clone(),
+            console: run_dir.join("stray-console.txt"),
+        });
+        *cb_slot = Some(CallbackWatch::start(updater_proc.id(), remote));
     }
     // Before the teardown kills Firefox: let the callback run to its end (a
     // closed message box) while the stray, if kept, is still alive.
@@ -1600,7 +1603,7 @@ fn launch_during_update_inner(
                 // above) replace the stray; with --no-stray (H4-run) there is none.
             } else {
                 // 3. Launch the stray; wait up to 20 s for its stamp.
-                let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+                let spawned = stray_command(&firefox, &install_dir, &profile_dir).spawn();
                 let mut ff = match spawned {
                     Ok(ff) => Some(ff),
                     // H6-run (M19): firefox.exe absent at the pause (moved to
@@ -1617,6 +1620,9 @@ fn launch_during_update_inner(
                     }
                 };
                 if let Some(ff) = ff.as_mut() {
+                    if let Some(w) = cb_slot.as_ref() {
+                        w.set_stray(ff.id());
+                    }
                     watch = StampWatch::new(&profile_dir, &update_log);
                     let stamp_deadline = Instant::now() + Duration::from_secs(20);
                     loop {
@@ -1766,7 +1772,7 @@ fn launch_during_update_inner(
         let phase_at_launch = last_nonempty_line(&update_log)
             .unwrap_or_else(|| "<no log yet>".to_string());
 
-        let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+        let spawned = stray_command(&firefox, &install_dir, &profile_dir).spawn();
         let mut watch = StampWatch::new(&profile_dir, &update_log);
         watch.set_stray(spawned);
 
@@ -1827,7 +1833,7 @@ fn launch_during_update_inner(
     let phase_at_launch = last_nonempty_line(&update_log)
         .unwrap_or_else(|| "<no log yet>".to_string());
 
-    let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+    let spawned = stray_command(&firefox, &install_dir, &profile_dir).spawn();
     let mut watch = StampWatch::new(&profile_dir, &update_log);
     watch.set_stray(spawned);
 
@@ -3340,6 +3346,14 @@ fn push_callback_args(
     write_harness_user_js(&cb_profile)?;
     args.push(install_dir.to_string_lossy().into_owned());
     args.push(firefox.to_string_lossy().into_owned());
+    // --callback-remote (O13): a callback that can remote its command line
+    // (ending with the marker URL) into a live stray on the same profile.
+    if callback_remote() && mode == CallbackProfile::Same {
+        args.push("--profile".to_string());
+        args.push(cb_profile.to_string_lossy().into_owned());
+        args.push(marker_url(&run_name(run_dir))?);
+        return Ok(());
+    }
     args.push("--headless".to_string());
     args.push("--new-instance".to_string());
     args.push("--profile".to_string());
@@ -3746,14 +3760,58 @@ fn uia_text(hwnd: usize, timeout: Duration) -> Result<String, String> {
     Ok(parts.join(" | "))
 }
 
-/// One top-level `firefox.exe` launched by the updater's callback.
+/// One `firefox.exe` launched by the updater's callback: a direct child of
+/// the updater, or a `firefox.exe` started by one (a non-headless launcher
+/// process hands over to its browser process and exits at once).
 pub struct CallbackProc {
     pub pid: u32,
+    /// The tracked callback process that started it; `None` = the updater.
+    pub parent: Option<u32>,
     /// Milliseconds from the updater's start to the first sight.
     pub seen_ms: u64,
     /// Exit code and the ms (from the updater's start) it was seen; `None` =
     /// still running at the teardown (killed by it).
     pub exit: Option<(i32, u64)>,
+}
+
+/// `--callback-remote` (O13): what the watch needs to know about the run.
+pub struct RemoteCtx {
+    /// `work/<run>` name, the last segment of the marker URL.
+    pub run: String,
+    pub install_dir: PathBuf,
+    /// `<run>/stray-console.txt` (`stray_command`).
+    pub console: PathBuf,
+}
+
+/// `--callback-remote` (O13): one request for the run's marker URL at the
+/// harness's loopback listener.
+pub struct RemoteHit {
+    pub ms: u64,
+    pub request: String,
+    /// The connecting process and its ancestors ("pid N name < ...").
+    pub owner: String,
+    pub from_stray: bool,
+    pub from_callback: bool,
+}
+
+/// `--callback-remote` (O13): the remoting evidence.
+#[derive(Default)]
+pub struct RemoteInfo {
+    /// The marker URL passed as the callback's last argument.
+    pub url: String,
+    pub stray_pid: Option<u32>,
+    /// `Mozilla_*_RemoteWindow` message windows (nsWinRemoteServer) owned by
+    /// a process under the install dir, at the first sight of the callback.
+    pub servers: Option<Vec<String>>,
+    /// The same, when every callback process had exited.
+    pub servers_after: Option<Vec<String>>,
+    /// Lines of the stray's console at the first sight of the callback.
+    pub console_before: Option<Vec<String>>,
+    /// Its lines when every callback process had exited.
+    pub console_after: Option<Vec<String>>,
+    /// How long the teardown waited for the marker URL after the callback.
+    pub linger: String,
+    pub hits: Vec<RemoteHit>,
 }
 
 /// `--callback-profile same` (G16, O3): what the updater's own callback
@@ -3768,6 +3826,8 @@ pub struct CallbackInfo {
     /// Updater exit seen at (ms from its start).
     pub updater_exit_ms: Option<u64>,
     pub settle: String,
+    /// `--callback-remote` (O13).
+    pub remote: Option<RemoteInfo>,
 }
 
 impl CallbackInfo {
@@ -3781,6 +3841,8 @@ impl CallbackInfo {
             "PROFILE LOCKED"
         } else if !self.dialogs.is_empty() {
             "OTHER DIALOG"
+        } else if self.remote.as_ref().is_some_and(|r| r.hits.iter().any(|h| h.from_stray)) {
+            "REMOTED (the stray opened the callback's URL)"
         } else if self.procs.iter().any(|p| p.exit.is_none()) {
             "RUNNING (started)"
         } else {
@@ -3792,8 +3854,9 @@ impl CallbackInfo {
         let mut s = format!("callback (--callback-profile same, on ffprofile/): {}\n", self.verdict());
         for p in &self.procs {
             s.push_str(&format!(
-                "  pid {} seen at +{}ms (updater exit at {}): {}\n",
+                "  pid {}{} seen at +{}ms (updater exit at {}): {}\n",
                 p.pid,
+                p.parent.map_or(String::new(), |pp| format!(" (started by callback pid {pp})")),
                 p.seen_ms,
                 self.updater_exit_ms.map_or("?".to_string(), |ms| format!("+{ms}ms")),
                 match p.exit {
@@ -3806,23 +3869,70 @@ impl CallbackInfo {
             s.push_str(&format!("  dialog at +{ms}ms (closed by the harness): {t}\n"));
         }
         s.push_str(&format!("  wait: {}\n", self.settle));
+        if let Some(r) = &self.remote {
+            s.push_str(&format!(
+                "  remoting (--callback-remote): callback = firefox.exe --profile ffprofile {} (no --headless, no --new-instance, no MOZ_NO_REMOTE); stray = --headless --profile ffprofile, pid {}\n",
+                r.url,
+                r.stray_pid.map_or("?".to_string(), |p| p.to_string())
+            ));
+            for (when, list) in [("the callback's start", &r.servers), ("the callback's exit", &r.servers_after)] {
+                match list {
+                    None => s.push_str(&format!("  stray remote server at {when}: not probed\n")),
+                    Some(v) if v.is_empty() => s.push_str(&format!("  stray remote server at {when}: NONE found\n")),
+                    Some(v) => {
+                        for w in v {
+                            s.push_str(&format!("  stray remote server at {when}: {w}\n"));
+                        }
+                    }
+                }
+            }
+            if let (Some(a), Some(z)) = (&r.console_before, &r.console_after) {
+                s.push_str(&format!(
+                    "  stray console (stray-console.txt): {} lines at the callback's start, {} 1 s after its exit{}\n",
+                    a.len(),
+                    z.len(),
+                    if z.len() > a.len() { ", new lines:" } else { "" }
+                ));
+                for l in z.iter().skip(a.len()).take(40) {
+                    s.push_str(&format!("    | {l}\n"));
+                }
+            }
+            if !r.linger.is_empty() {
+                s.push_str(&format!("  marker wait: {}\n", r.linger));
+            }
+            if r.hits.is_empty() {
+                s.push_str("  marker URL: never requested (no browser ran the callback's command line)\n");
+            }
+            for h in &r.hits {
+                let who = match (h.from_stray, h.from_callback) {
+                    (true, _) => "the STRAY's process tree",
+                    (false, true) => "the callback's own process tree",
+                    _ => "an unattributed process",
+                };
+                s.push_str(&format!("  marker URL requested at +{}ms by {who}: {} [{}]\n", h.ms, h.request, h.owner));
+            }
+        }
         s
     }
 }
 
-/// Watches the updater's direct `firefox.exe` children (the callback; a
-/// headless launcher waits for its browser, so the tree holds) from the
-/// updater's start, on a thread polling every 20 ms: records them, their
-/// exits, and closes any message box they show.
+/// Watches the updater's `firefox.exe` children (the callback) and the
+/// `firefox.exe` processes they start, from the updater's start, on a thread
+/// polling every 20 ms: records them, their exits, and closes any message
+/// box they show. `--callback-remote` (O13): also the stray's remote server
+/// window and the marker URL requests.
 pub struct CallbackWatch {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shared: std::sync::Arc<std::sync::Mutex<CallbackInfo>>,
+    stray: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    start: Instant,
+    run: Option<String>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl CallbackWatch {
-    pub fn start(updater_pid: u32) -> CallbackWatch {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    pub fn start(updater_pid: u32, remote: Option<RemoteCtx>) -> CallbackWatch {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::Threading::{
@@ -3831,7 +3941,15 @@ impl CallbackWatch {
 
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(CallbackInfo::default()));
+        let stray = Arc::new(AtomicU32::new(0));
         let start = Instant::now();
+        let run = remote.as_ref().map(|r| r.run.clone());
+        if let Some(r) = &remote {
+            shared.lock().unwrap().remote = Some(RemoteInfo {
+                url: marker_url(&r.run).unwrap_or_else(|e| format!("<no marker URL: {e}>")),
+                ..RemoteInfo::default()
+            });
+        }
         let (stop2, shared2) = (stop.clone(), shared.clone());
         let thread = thread::spawn(move || {
             let mut handles: Vec<(u32, usize)> = Vec::new();
@@ -3849,10 +3967,25 @@ impl CallbackWatch {
                     }
                 }
                 for (pid, ppid, name) in process_entries() {
-                    if ppid == updater_pid && name.eq_ignore_ascii_case("firefox.exe") && !handles.iter().any(|(p, _)| *p == pid) {
-                        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-                        handles.push((pid, h as usize));
-                        shared2.lock().unwrap().procs.push(CallbackProc { pid, seen_ms: ms, exit: None });
+                    if !name.eq_ignore_ascii_case("firefox.exe") || handles.iter().any(|(p, _)| *p == pid) {
+                        continue;
+                    }
+                    let parent = if ppid == updater_pid {
+                        None
+                    } else if handles.iter().any(|(p, _)| *p == ppid) {
+                        Some(ppid)
+                    } else {
+                        continue;
+                    };
+                    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+                    handles.push((pid, h as usize));
+                    let mut info = shared2.lock().unwrap();
+                    info.procs.push(CallbackProc { pid, parent, seen_ms: ms, exit: None });
+                    if let (Some(r), Some(ctx)) = (info.remote.as_mut(), remote.as_ref()) {
+                        if r.servers.is_none() {
+                            r.servers = Some(remote_servers(&ctx.install_dir));
+                            r.console_before = Some(console_lines(&ctx.console));
+                        }
                     }
                 }
                 for (pid, h) in &handles {
@@ -3864,6 +3997,14 @@ impl CallbackWatch {
                     let mut code = 0u32;
                     if *h != 0 && unsafe { GetExitCodeProcess(*h as HANDLE, &mut code) } != 0 && code != 259 {
                         p.exit = Some((code as i32, ms));
+                        if info.procs.iter().all(|p| p.exit.is_some()) {
+                            if let (Some(r), Some(ctx)) = (info.remote.as_mut(), remote.as_ref()) {
+                                r.servers_after = Some(remote_servers(&ctx.install_dir));
+                                // Let the stray's handlers run and write first.
+                                thread::sleep(Duration::from_millis(1000));
+                                r.console_after = Some(console_lines(&ctx.console));
+                            }
+                        }
                         continue;
                     }
                     drop(info);
@@ -3886,21 +4027,41 @@ impl CallbackWatch {
                 unsafe { CloseHandle(updater_h as HANDLE) };
             }
         });
-        CallbackWatch { stop, shared, thread: Some(thread) }
+        CallbackWatch { stop, shared, stray, start, run, thread: Some(thread) }
+    }
+
+    /// `--callback-remote` (O13): the stray's pid, to attribute marker hits.
+    pub fn set_stray(&self, pid: u32) {
+        self.stray.store(pid, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// After the updater exited: wait until every callback process exited
-    /// (its message boxes closed by the thread), or none appeared within 3 s
-    /// of this call, or `timeout`. Returns before the harness's teardown.
+    /// (its message boxes closed by the thread) and none appeared for
+    /// 500 ms, or none appeared within 3 s of this call, or `timeout`.
+    /// Returns before the harness's teardown.
     pub fn settle(&self, timeout: Duration) {
         let t0 = Instant::now();
+        let mut quiet: Option<(Instant, usize)> = None;
         let how = loop {
             {
                 let info = self.shared.lock().unwrap();
-                if !info.procs.is_empty() && info.procs.iter().all(|p| p.exit.is_some()) {
-                    break format!("every callback process exited ({} ms after the updater's exit)", t0.elapsed().as_millis());
+                let n = info.procs.len();
+                if n > 0 && info.procs.iter().all(|p| p.exit.is_some()) {
+                    match quiet {
+                        Some((since, seen)) if seen == n => {
+                            if since.elapsed() >= Duration::from_millis(500) {
+                                break format!(
+                                    "every callback process exited ({} ms after the updater's exit)",
+                                    since.duration_since(t0).as_millis()
+                                );
+                            }
+                        }
+                        _ => quiet = Some((Instant::now(), n)),
+                    }
+                } else {
+                    quiet = None;
                 }
-                if info.procs.is_empty() && t0.elapsed() >= Duration::from_secs(3) {
+                if n == 0 && t0.elapsed() >= Duration::from_secs(3) {
                     break "no callback process seen within 3 s of the updater's exit".to_string();
                 }
             }
@@ -3910,6 +4071,28 @@ impl CallbackWatch {
             thread::sleep(Duration::from_millis(50));
         };
         self.shared.lock().unwrap().settle = how;
+        // --callback-remote (O13): give a remoted command line time to reach
+        // the stray's network before the teardown kills it.
+        if let Some(run) = &self.run {
+            let suffix = format!("/o13/{run}");
+            let t1 = Instant::now();
+            let got = loop {
+                let hit = marker().ok().is_some_and(|m| {
+                    m.hits.lock().unwrap().iter().any(|h| h.at >= self.start && h.path.ends_with(&suffix))
+                });
+                if hit || t1.elapsed() >= REMOTE_LINGER {
+                    break hit;
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            if let Some(r) = self.shared.lock().unwrap().remote.as_mut() {
+                r.linger = if got {
+                    format!("requested {} ms after the callback wait", t1.elapsed().as_millis())
+                } else {
+                    format!("not requested within {} s after the callback wait (the stray stayed alive)", REMOTE_LINGER.as_secs())
+                };
+            }
+        }
     }
 
     pub fn finish(mut self) -> CallbackInfo {
@@ -3917,8 +4100,276 @@ impl CallbackWatch {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        std::mem::take(&mut *self.shared.lock().unwrap())
+        let mut info = std::mem::take(&mut *self.shared.lock().unwrap());
+        if let (Some(r), Some(run)) = (info.remote.as_mut(), self.run.as_ref()) {
+            let stray = self.stray.load(std::sync::atomic::Ordering::Relaxed);
+            r.stray_pid = (stray != 0).then_some(stray);
+            let cb: Vec<u32> = info.procs.iter().map(|p| p.pid).collect();
+            let suffix = format!("/o13/{run}");
+            if let Ok(m) = marker() {
+                for raw in m.hits.lock().unwrap().iter().filter(|h| h.at >= self.start && (h.path.ends_with(&suffix) || h.request.is_empty())) {
+                    r.hits.push(RemoteHit {
+                        ms: raw.at.duration_since(self.start).as_millis() as u64,
+                        request: raw.request.clone(),
+                        owner: if raw.chain.is_empty() {
+                            "owner unknown".to_string()
+                        } else {
+                            raw.chain.iter().map(|(p, n)| format!("pid {p} {n}")).collect::<Vec<_>>().join(" < ")
+                        },
+                        from_stray: stray != 0 && raw.chain.iter().any(|(p, _)| *p == stray),
+                        from_callback: raw.chain.iter().any(|(p, _)| cb.contains(p)),
+                    });
+                }
+            }
+        }
+        info
     }
+}
+
+// --- --callback-remote (O13) ----------------------------------------------
+
+/// How long the teardown waits, after the callback, for the marker URL.
+const REMOTE_LINGER: Duration = Duration::from_secs(15);
+
+static CALLBACK_REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--callback-remote` (O13): set once, before the sweep. The stray runs
+/// `--headless --profile ffprofile` and the callback `--profile ffprofile
+/// <marker URL>` (no `--headless`: a headless Firefox never acts as a remote
+/// client, `XREMain::XRE_mainStartup` sets `mDisableRemoteClient`), neither
+/// with `--new-instance`, and `MOZ_NO_REMOTE` / `MOZ_NEW_INSTANCE` are
+/// removed from the updater's (so the callback's) and the stray's
+/// environment.
+pub fn set_callback_remote(on: bool) {
+    CALLBACK_REMOTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn callback_remote() -> bool {
+    CALLBACK_REMOTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn run_name(run_dir: &Path) -> String {
+    run_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The remoting environment of the updater (inherited by its callback) and
+/// the stray: `MOZ_NO_REMOTE=1` as before, or, with `--callback-remote`,
+/// nothing that disables remoting.
+fn remote_env(cmd: &mut Command) {
+    if callback_remote() {
+        cmd.env_remove("MOZ_NO_REMOTE").env_remove("MOZ_NEW_INSTANCE");
+    } else {
+        cmd.env("MOZ_NO_REMOTE", "1");
+    }
+}
+
+/// The stray (the harness's mid-update launch on `ffprofile/`):
+/// `firefox_command`, or with `--callback-remote` the same without
+/// `--new-instance` / `MOZ_NO_REMOTE`. Still `--headless`: that only
+/// disables the remote *client*; `StartupServer` runs regardless. Its
+/// console (chrome JS console messages and `dump()` on stdout, prefs added
+/// to `user.js`) goes to `<run>/stray-console.txt`, to see what it did with
+/// a remoted command line.
+fn stray_command(firefox: &Path, install_dir: &Path, profile_dir: &Path) -> Command {
+    if !callback_remote() {
+        return firefox_command(firefox, install_dir, profile_dir);
+    }
+    let user_js = profile_dir.join("user.js");
+    let mut js = fs::read_to_string(&user_js).unwrap_or_default();
+    if !js.contains(STRAY_CONSOLE_PREFS) {
+        js.push_str(STRAY_CONSOLE_PREFS);
+        let _ = fs::write(&user_js, js);
+    }
+    let console = profile_dir.parent().map(|d| d.join("stray-console.txt")).and_then(|p| fs::File::create(p).ok());
+    let mut cmd = Command::new(firefox);
+    cmd.current_dir(install_dir).args(["--headless", "--profile", &profile_dir.to_string_lossy()]);
+    match console.as_ref().and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?))) {
+        Some((out, err)) => cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err)),
+        None => cmd.stdout(Stdio::null()).stderr(Stdio::null()),
+    };
+    remote_env(&mut cmd);
+    cmd
+}
+
+/// `--callback-remote` (O13): the stray's chrome console on stdout.
+const STRAY_CONSOLE_PREFS: &str = "// --callback-remote (O13): the stray's console on stdout.\r\n\
+user_pref(\"devtools.console.stdout.chrome\", true);\r\n\
+user_pref(\"browser.dom.window.dump.enabled\", true);\r\n";
+
+struct MarkerHitRaw {
+    at: Instant,
+    path: String,
+    request: String,
+    /// The connecting process and its ancestors, taken at accept time.
+    chain: Vec<(u32, String)>,
+}
+
+struct Marker {
+    port: u16,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<MarkerHitRaw>>>,
+}
+
+static MARKER: std::sync::OnceLock<Result<Marker, String>> = std::sync::OnceLock::new();
+
+/// A loopback HTTP listener (started once per harness process) that
+/// records every request with the owning process of the connection: a
+/// browser that runs the callback's command line loads the marker URL.
+fn marker() -> Result<&'static Marker, String> {
+    MARKER
+        .get_or_init(|| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("marker listener: {e}"))?;
+            let port = l.local_addr().map_err(|e| format!("marker listener: {e}"))?.port();
+            let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let h2 = hits.clone();
+            thread::spawn(move || {
+                for stream in l.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let at = Instant::now();
+                    let chain = s
+                        .peer_addr()
+                        .ok()
+                        .and_then(|a| tcp_owner_pid(a.port(), port))
+                        .map(owner_chain)
+                        .unwrap_or_default();
+                    let h3 = h2.clone();
+                    thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        loop {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let request = text.lines().next().unwrap_or("").to_string();
+                        let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                        let body = "<!DOCTYPE html><title>bug1681745-repro O13 marker</title>O13 marker";
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        h3.lock().unwrap().push(MarkerHitRaw { at, path, request, chain });
+                    });
+                }
+            });
+            Ok(Marker { port, hits })
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+/// `http://127.0.0.1:<port>/bug1681745-repro/o13/<run>`.
+fn marker_url(run: &str) -> Result<String, String> {
+    Ok(format!("http://127.0.0.1:{}/bug1681745-repro/o13/{run}", marker()?.port))
+}
+
+/// The pid owning the IPv4 TCP connection from `client_port` to
+/// `server_port` (GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL).
+fn tcp_owner_pid(client_port: u16, server_port: u16) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
+    let mut size = 0u32;
+    unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, 2, TCP_TABLE_OWNER_PID_ALL, 0) };
+    for _ in 0..4 {
+        // MIB_TCPTABLE_OWNER_PID: dwNumEntries, then rows of 6 DWORDs (state,
+        // local addr, local port, remote addr, remote port, owning pid); the
+        // ports are in network byte order in the low 16 bits.
+        let mut buf = vec![0u32; size as usize / 4 + 256];
+        let mut sz = (buf.len() * 4) as u32;
+        let r = unsafe { GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut sz, 0, 2, TCP_TABLE_OWNER_PID_ALL, 0) };
+        if r == 122 {
+            size = sz;
+            continue;
+        }
+        if r != 0 {
+            return None;
+        }
+        let n = buf[0] as usize;
+        return (0..n)
+            .filter_map(|i| buf.get(1 + i * 6..1 + i * 6 + 6))
+            .find(|row| {
+                u16::from_be((row[2] & 0xffff) as u16) == client_port && u16::from_be((row[4] & 0xffff) as u16) == server_port
+            })
+            .map(|row| row[5]);
+    }
+    None
+}
+
+/// The non-empty lines of the stray's console file (none if unreadable).
+fn console_lines(path: &Path) -> Vec<String> {
+    fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).lines().map(str::trim_end).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// `pid` and its ancestors (up to 6), with their exe names.
+fn owner_chain(pid: u32) -> Vec<(u32, String)> {
+    let procs = process_entries();
+    let mut chain = Vec::new();
+    let mut cur = pid;
+    while chain.len() < 6 && !chain.iter().any(|(p, _)| *p == cur) {
+        let Some((_, ppid, name)) = procs.iter().find(|(p, _, _)| *p == cur) else { break };
+        chain.push((cur, name.clone()));
+        cur = *ppid;
+    }
+    chain
+}
+
+/// The `Mozilla_*_RemoteWindow` message windows (hidden, top-level: the
+/// nsWinRemoteServer of a running Firefox) whose owner runs from under
+/// `install_dir`: "class (pid N, image path)".
+fn remote_servers(install_dir: &Path) -> Vec<String> {
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId};
+
+    unsafe extern "system" fn top(h: HWND, l: LPARAM) -> BOOL {
+        let out = &mut *(l as *mut Vec<(String, u32)>);
+        let mut buf = [0u16; 512];
+        let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if class.starts_with("Mozilla_") && class.ends_with("_RemoteWindow") {
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(h, &mut owner);
+            out.push((class, owner));
+        }
+        1
+    }
+    let mut found: Vec<(String, u32)> = Vec::new();
+    unsafe {
+        EnumWindows(Some(top), &mut found as *mut Vec<(String, u32)> as LPARAM);
+    }
+    let dir = install_dir.to_string_lossy().to_lowercase();
+    found
+        .into_iter()
+        .filter_map(|(class, pid)| {
+            let image = unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    return None;
+                }
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+                CloseHandle(h);
+                if !ok {
+                    return None;
+                }
+                String::from_utf16_lossy(&buf[..len as usize])
+            };
+            image.to_lowercase().starts_with(&dir).then(|| format!("{class} (pid {pid}, {image})"))
+        })
+        .collect()
 }
 
 /// Every process: `(pid, parent pid, exe file name)` (one Toolhelp snapshot).

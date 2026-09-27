@@ -56,6 +56,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before --pause-at firefox.exe --hold-at-trigger firefox.exe.moz-backup  # G13 S7: backup held without FILE_SHARE_DELETE through Finish(OK): firefox.exe.moz-backup left (R2)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit keep --hold-draft --relaunch-check --callback-profile same --callback-remote  # O13: remoting allowed (callback not headless, no --new-instance): the callback remotes into the stray (exit 0, no dialog); marker URL + stray-console.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --pause-at commit:xul.dll --hold-draft --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MR1  # H4 M3: Fe (pure EXECUTE failure at xul.dll, no stray): ROLLBACK, S back under firefox.exe.moz-backup
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
@@ -406,8 +407,10 @@ building blocks.
   launcher keeps the tree, the Gecko downgrade window found by
   `find_moz_windows`, its text via UI Automation, closed = Exit),
   `CallbackWatch` (`--callback-profile same`: the updater's direct
-  `firefox.exe` children, their message boxes and exits, waited for before
-  the teardown), `suspend_process()` /
+  `firefox.exe` children and the browsers they start, their message boxes
+  and exits, waited for before the teardown; O13 `--callback-remote`:
+  `stray_command` / `remote_env`, the loopback `marker()` URL with the
+  requesting pid, `remote_servers`, `stray-console.txt`), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
   resume), the `--hold` file handle, and `DraftOplock` (`--pause-at
   commit:FILE` / `--hold-draft`: an RH oplock on `FILE.moz-draft` whose break
