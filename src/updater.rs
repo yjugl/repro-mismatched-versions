@@ -69,6 +69,9 @@ pub struct Outcome {
     pub callback: Option<CallbackInfo>,
     /// `--fill-to FILE` (I1): the space budget and the filler created.
     pub fill: Option<FillInfo>,
+    /// O11: the natural-race stray's spawn result and early exit (`None`
+    /// on the paths that launch no stray this way: pause, --no-stray, ...).
+    pub stray: Option<StrayInfo>,
 }
 
 /// `--staged` (G10): a staged update as Firefox runs it on Windows
@@ -705,6 +708,35 @@ fn last_finish_line(update_log: &Path) -> Option<String> {
     log.lines().map(log_msg).filter(|m| m.starts_with("FINISH ")).last().map(str::to_string)
 }
 
+/// O11: the natural-race stray (adaptive / `--delays` launch): its `spawn()`
+/// result and, if it exited on its own before the teardown, when and how.
+/// A `--headless` stray does not exit on its own (the launcher process waits
+/// for the browser), so any exit here means it could not run.
+pub struct StrayInfo {
+    /// `Ok(pid)` or the spawn error (e.g. `firefox.exe` still empty or held).
+    pub spawn: Result<u32, String>,
+    /// (ms after launch, exit code): exited before the teardown.
+    pub exited: Option<(u64, i32)>,
+}
+
+impl StrayInfo {
+    /// The stray did not run through the attempt.
+    pub fn failed(&self) -> bool {
+        self.spawn.is_err() || self.exited.is_some()
+    }
+
+    pub fn render(&self) -> String {
+        match (&self.spawn, self.exited) {
+            (Err(e), _) => format!("stray: NOT started (spawn failed: {e})"),
+            (Ok(pid), Some((ms, code))) => format!(
+                "stray: pid {pid} EXITED on its own at +{ms}ms, code {code} (0x{:08X})",
+                code as u32
+            ),
+            (Ok(pid), None) => format!("stray: pid {pid}, running until the teardown"),
+        }
+    }
+}
+
 /// First appearance of the stray's `compatibility.ini`, polled while the
 /// updater runs and through the post-exit hold.
 struct StampWatch<'a> {
@@ -712,6 +744,10 @@ struct StampWatch<'a> {
     update_log: &'a Path,
     stray_start: Instant,
     seen: Option<(u64, String)>,
+    /// O11 (natural race): the stray's process, polled for an early exit.
+    stray: Option<std::process::Child>,
+    stray_spawn: Option<Result<u32, String>>,
+    stray_exit: Option<(u64, i32)>,
 }
 
 impl<'a> StampWatch<'a> {
@@ -721,7 +757,48 @@ impl<'a> StampWatch<'a> {
             update_log,
             stray_start: Instant::now(),
             seen: None,
+            stray: None,
+            stray_spawn: None,
+            stray_exit: None,
         }
+    }
+
+    /// O11: record the natural-race stray's `spawn()` result and keep the
+    /// process so `poll` notices if it exits on its own.
+    fn set_stray(&mut self, spawned: std::io::Result<std::process::Child>) {
+        match spawned {
+            Ok(ff) => {
+                self.stray_spawn = Some(Ok(ff.id()));
+                self.stray = Some(ff);
+            }
+            Err(e) => {
+                println!("    stray firefox.exe NOT started: {e}");
+                self.stray_spawn = Some(Err(e.to_string()));
+            }
+        }
+    }
+
+    fn poll_stray(&mut self) {
+        if self.stray_exit.is_some() {
+            return;
+        }
+        if let Some(ff) = self.stray.as_mut() {
+            if let Ok(Some(status)) = ff.try_wait() {
+                self.stray_exit = Some((self.stray_start.elapsed().as_millis() as u64, status.code().unwrap_or(-1)));
+            }
+        }
+    }
+
+    /// O11: the teardown of the natural-race stray (a last exit check, then
+    /// `kill_tree`); returns what was recorded.
+    fn end_stray(&mut self) -> Option<StrayInfo> {
+        self.poll_stray();
+        if let Some(mut ff) = self.stray.take() {
+            kill_tree(ff.id());
+            let _ = ff.wait();
+        }
+        let spawn = self.stray_spawn.take()?;
+        Some(StrayInfo { spawn, exited: self.stray_exit })
     }
 
     fn poll(&mut self, updater_exited: bool) {
@@ -730,6 +807,7 @@ impl<'a> StampWatch<'a> {
 
     /// `poll`, appending `tag` to the recorded update.log line.
     fn poll_tagged(&mut self, tag: &str) {
+        self.poll_stray();
         if self.seen.is_some() || !self.stamp_file.exists() {
             return;
         }
@@ -1688,8 +1766,9 @@ fn launch_during_update_inner(
         let phase_at_launch = last_nonempty_line(&update_log)
             .unwrap_or_else(|| "<no log yet>".to_string());
 
-        let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+        let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
         let mut watch = StampWatch::new(&profile_dir, &update_log);
+        watch.set_stray(spawned);
 
         let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(120) };
         let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
@@ -1706,10 +1785,7 @@ fn launch_during_update_inner(
 
         watch.hold(Duration::from_millis(1500));
         settle_callback(cb_slot);
-        if let Ok(mut ff) = firefox_proc {
-            kill_tree(ff.id());
-            let _ = ff.wait();
-        }
+        let stray = watch.end_stray();
         let crashreporter_found = kill_firefox_in(&install_dir);
         cleanup_firefox_registrations(&install_dir);
         thread::sleep(Duration::from_millis(800));
@@ -1733,6 +1809,7 @@ fn launch_during_update_inner(
             watch.seen,
         )?;
         o.hold = hold.map(str::to_string);
+        o.stray = stray;
         return Ok(o);
     }
 
@@ -1750,8 +1827,9 @@ fn launch_during_update_inner(
     let phase_at_launch = last_nonempty_line(&update_log)
         .unwrap_or_else(|| "<no log yet>".to_string());
 
-    let firefox_proc = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
+    let spawned = firefox_command(&firefox, &install_dir, &profile_dir).spawn();
     let mut watch = StampWatch::new(&profile_dir, &update_log);
+    watch.set_stray(spawned);
 
     let updater_timeout = if windbgx { Duration::from_secs(3600) } else { Duration::from_secs(60) };
     let exit = watch.wait_updater(&mut updater_proc, updater_timeout)
@@ -1763,10 +1841,7 @@ fn launch_during_update_inner(
 
     watch.hold(Duration::from_millis(1500));
     settle_callback(cb_slot);
-    if let Ok(mut ff) = firefox_proc {
-        kill_tree(ff.id());
-        let _ = ff.wait();
-    }
+    let stray = watch.end_stray();
     let crashreporter_found = kill_firefox_in(&install_dir);
     cleanup_firefox_registrations(&install_dir);
     thread::sleep(Duration::from_millis(800));
@@ -1790,6 +1865,7 @@ fn launch_during_update_inner(
         watch.seen,
     )?;
     o.hold = hold.map(str::to_string);
+    o.stray = stray;
     Ok(o)
 }
 
@@ -2046,6 +2122,7 @@ fn finish_classify(
         scanner: None,
         callback: None,
         fill: None,
+        stray: None,
     })
 }
 

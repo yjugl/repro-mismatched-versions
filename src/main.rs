@@ -3447,6 +3447,10 @@ fn report(run_name: &str, o: &updater::Outcome, split_dirty: bool) -> String {
     if let Some(f) = &o.hold {
         let _ = writeln!(s, "    hold: {f} (held without FILE_SHARE_DELETE from before updater start to updater exit)");
     }
+    // O11: only a stray that did not run is named in the report.
+    if let Some(st) = o.stray.as_ref().filter(|st| st.failed()) {
+        let _ = writeln!(s, "    {}", st.render());
+    }
     if let Some(sb) = &o.stray_before {
         let _ = write!(s, "    {}", indent(&sb.render(), "    "));
     }
@@ -3530,6 +3534,9 @@ fn profile_status_text(o: &updater::Outcome) -> String {
         _ => s.push_str("  stamp first seen: (not observed during the attempt)\n"),
     }
     s.push_str(&format!("  update.log at stray launch: {}\n", o.phase_at_launch));
+    if let Some(st) = &o.stray {
+        s.push_str(&format!("  {}\n", st.render()));
+    }
     if let Some(sb) = &o.stray_before {
         s.push_str(&format!("  {}", indent(&sb.render(), "  ")));
     }

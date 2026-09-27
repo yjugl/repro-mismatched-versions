@@ -377,7 +377,10 @@ building blocks.
   never an unrelated one. The callback is forwarded `--headless --new-instance
   --profile <run>/cbprofile` (or `ffprofile` with `--callback-profile same`) so
   it never touches the developer's real profiles. Downgrade additions:
-  `StampWatch` (when the stray stamped the profile), `relaunch_on_profile()`
+  `StampWatch` (when the stray stamped the profile; O11: also the
+  natural-race stray's `spawn()` result and early exit, `StrayInfo` in
+  `Outcome.stray`: a stray that did not run is named in the report, and
+  `profile-status.txt` always has its `stray:` line), `relaunch_on_profile()`
   (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED` / `NO-EXE`; `relaunch_on_profile_ui()`
   with `--relaunch-visible`: no `--headless`, `--wait-for-browser` so the
   launcher keeps the tree, the Gecko downgrade window found by
