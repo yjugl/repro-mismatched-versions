@@ -73,16 +73,19 @@ pub fn nightly_complete_mar_url(build_id: &str, version: &str, platform: &str) -
 }
 
 /// e.g. `https://ftp.mozilla.org/pub/firefox/nightly/partials/2026/07/2026-07-28-21-43-28-mozilla-central/firefox-mozilla-central-155.0a1-win64-en-US-20260728095222-20260728214328.partial.mar`
+/// (`to_version`: the TO build's version, which names the partial across a
+/// merge day too, e.g. `...-158.0a1-win64-en-US-<157.0a1 id>-<158.0a1 id>...`).
+/// The server keeps nightly partials for a few weeks only.
 pub fn nightly_partial_mar_url(
     from_id: &str,
     to_id: &str,
-    version: &str,
+    to_version: &str,
     platform: &str,
 ) -> String {
     let dir = build_id_to_dir(to_id);
     format!(
         "https://ftp.mozilla.org/pub/firefox/nightly/partials/{}/{}/{dir}/\
-         firefox-mozilla-central-{version}-{platform}-en-US-{from_id}-{to_id}.partial.mar",
+         firefox-mozilla-central-{to_version}-{platform}-en-US-{from_id}-{to_id}.partial.mar",
         &to_id[0..4],
         &to_id[4..6],
     )

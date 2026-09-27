@@ -370,7 +370,13 @@ struct Config {
     /// then the replace request), no stray.
     staged: bool,
     nightly: bool,
+    /// `--version`: nightly version of both builds (e.g. 155.0a1).
     version: Option<String>,
+    /// `--from-version` / `--to-version` (O2): per-side nightly versions,
+    /// for a pair across a merge day (157.0a1 -> 158.0a1); each overrides
+    /// `--version` on its side.
+    from_version: Option<String>,
+    to_version: Option<String>,
     /// `--candidates <N>`: TO complete + partial MARs from
     /// `candidates/<to>-candidates/build<N>/` instead of `releases/<to>/`.
     candidates: Option<u32>,
@@ -457,6 +463,8 @@ impl Default for Config {
             staged: false,
             nightly: false,
             version: None,
+            from_version: None,
+            to_version: None,
             candidates: None,
             scan_logs: Vec::new(),
             scanner: None,
@@ -484,9 +492,14 @@ OPTIONS:
                           --to must both be betas or both be releases.
     --platform <PLAT>     win64 | win32 | win64-aarch64 [default: win64]
     --nightly             Nightly mode: --from and --to are 14-digit build IDs
-                          (e.g. 20260728214328). Requires --version.
-    --version <VER>       Nightly version string (e.g. 155.0a1).
-                          Required with --nightly; ignored without.
+                          (e.g. 20260728214328). Requires --version, or
+                          --from-version and --to-version.
+    --version <VER>       Nightly version string of both builds (e.g. 155.0a1).
+                          Ignored without --nightly.
+    --from-version <VER>  Nightly version of the --from build, overriding
+    --to-version <VER>    --version on that side: a pair across a merge day,
+                          e.g. --from-version 157.0a1 --to-version 158.0a1
+                          (the nightly partial is named after the TO version).
     --candidates <N>      Take the TO complete MAR and the partial from the release
                           candidate candidates/<to>-candidates/build<N>/ instead of
                           releases/<to>/ (FROM still comes from releases/). Cached
@@ -1389,7 +1402,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     };
 
     if cfg.nightly {
-        cfg.version.as_ref().ok_or("--nightly requires --version <VER> (e.g. 155.0a1)")?;
+        if cfg.from_version.as_ref().or(cfg.version.as_ref()).is_none()
+            || cfg.to_version.as_ref().or(cfg.version.as_ref()).is_none()
+        {
+            return Err("--nightly requires --version <VER> (e.g. 155.0a1), or --from-version \
+                        and --to-version for a pair across a merge day"
+                .to_string());
+        }
         mozilla::validate_build_id(&cfg.from).map_err(|e| format!("--from: {e}"))?;
         mozilla::validate_build_id(&cfg.to).map_err(|e| format!("--to: {e}"))?;
         if cfg.tc_partial {
@@ -1403,7 +1422,13 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         return Err("--candidates cannot be combined with --tc-partial".to_string());
     }
 
-    let nv = cfg.version.as_deref();
+    if !cfg.nightly && (cfg.from_version.is_some() || cfg.to_version.is_some()) {
+        return Err("--from-version / --to-version need --nightly".to_string());
+    }
+    // Nightly versions per side (O2): `--from-version` / `--to-version`, else
+    // `--version`. The partial MAR is named after the TO version.
+    let fnv = cfg.from_version.as_deref().or(cfg.version.as_deref());
+    let tnv = cfg.to_version.as_deref().or(cfg.version.as_deref());
 
     // Cache key of everything TO-side (complete + partial MAR, reference base,
     // manifest): `157.0-build1` with --candidates, so a later `releases/` run
@@ -1414,14 +1439,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     };
 
     let (from_label, to_label) = if cfg.nightly {
-        let v = nv.unwrap();
-        (format!("nightly {v} ({})", cfg.from), format!("nightly {v} ({})", cfg.to))
+        (
+            format!("nightly {} ({})", fnv.unwrap(), cfg.from),
+            format!("nightly {} ({})", tnv.unwrap(), cfg.to),
+        )
     } else {
         (cfg.from.clone(), to_key.clone())
     };
 
     let from_complete_url = if cfg.nightly {
-        mozilla::nightly_complete_mar_url(&cfg.from, nv.unwrap(), &cfg.platform)
+        mozilla::nightly_complete_mar_url(&cfg.from, fnv.unwrap(), &cfg.platform)
     } else {
         mozilla::complete_mar_url(&cfg.from, &cfg.platform, None)
     };
@@ -1432,7 +1459,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     });
 
     let to_complete_url = if cfg.nightly {
-        mozilla::nightly_complete_mar_url(&cfg.to, nv.unwrap(), &cfg.platform)
+        mozilla::nightly_complete_mar_url(&cfg.to, tnv.unwrap(), &cfg.platform)
     } else {
         mozilla::complete_mar_url(&cfg.to, &cfg.platform, cfg.candidates)
     };
@@ -1494,7 +1521,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     } else {
         let (mar_url, mar_filename) = if cfg.nightly {
             (
-                mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, nv.unwrap(), &cfg.platform),
+                mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, tnv.unwrap(), &cfg.platform),
                 format!("firefox-nightly-{}-{}.partial.mar", cfg.from, cfg.to),
             )
         } else {
@@ -1523,7 +1550,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         v.split('b').next().unwrap_or(v)
     }
     let (from_expected, to_expected) = if cfg.nightly {
-        (("--from", nv.unwrap(), cfg.from.as_str()), ("--to", nv.unwrap(), cfg.to.as_str()))
+        (("--from", fnv.unwrap(), cfg.from.as_str()), ("--to", tnv.unwrap(), cfg.to.as_str()))
     } else {
         (("--from", app_ver(&cfg.from), ""), ("--to", app_ver(&cfg.to), ""))
     };
@@ -1741,7 +1768,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         let partial_mar_for_recovery = if cfg.complete_update || cfg.tc_partial {
             let (url, filename) = if cfg.nightly {
                 (
-                    mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, nv.unwrap(), &cfg.platform),
+                    mozilla::nightly_partial_mar_url(&cfg.from, &cfg.to, tnv.unwrap(), &cfg.platform),
                     format!("firefox-nightly-{}-{}.partial.mar", cfg.from, cfg.to),
                 )
             } else {
@@ -4298,6 +4325,8 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
+            "--from-version" => cfg.from_version = Some(next_val(&mut args, "--from-version")?),
+            "--to-version" => cfg.to_version = Some(next_val(&mut args, "--to-version")?),
             "--candidates" => {
                 cfg.candidates = Some(
                     next_val(&mut args, "--candidates")?

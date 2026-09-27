@@ -24,6 +24,7 @@ cargo run --release -- --no-callback             # omit updater callback args (n
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --prepare-only  # TO complete + partial from candidates/157.0-candidates/build1/ (G1)
 cargo run --release -- --nightly --version 155.0a1 --from 20260728095222 --to 20260728214328  # nightly builds by build ID
+cargo run --release -- --nightly --from-version 157.0a1 --to-version 158.0a1 --from 20260910085851 --to 20260910143252 --complete-update  # O2: across a merge day (per-side versions; the merge-day partial has expired from the server)
 cargo run --release -- --classify work/<run>-DAMAGED # content-classify an existing tree, no race
 cargo run --release -- --interrupt-test             # kill updater mid-update, verify Firefox starts + updates still apply (bug 2060275)
 cargo run --release -- --interrupt-test --complete-update  # same but interrupt during a complete-MAR update
@@ -323,7 +324,7 @@ building blocks.
   classifies against.
 - **`mozilla.rs`** — release and nightly MAR download URLs (release:
   version+platform-keyed, TO side optionally from
-  `candidates/<to>-candidates/build<N>/` with `--candidates <N>`; nightly: build-ID+version+platform-keyed, directory
+  `candidates/<to>-candidates/build<N>/` with `--candidates <N>`; nightly: build-ID+version+platform-keyed, the partial named after the TO version, directory
   derived from the build ID timestamp) and the `ureq` downloader (writes `.part`
   then renames; skips existing non-empty files).
 - **`mar.rs`** — minimal MAR-format reader. `build_signed_base()` extracts a
