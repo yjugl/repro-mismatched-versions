@@ -19,6 +19,7 @@ cargo run --release                              # full default sweep, 152.0.6 -
 cargo run --release -- --prepare-only            # just download + extract assets, then stop
 cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-launch to confirm the failure
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
+cargo run --release -- --delays 0 --iterations 20 --trim   # O27: snapshots keep install\ only for each delay's iter1 + DAMAGED/LOCKOUT (profiles cut to compatibility.ini); any sweep stops before an attempt below --min-free (default 2G, 0 = off) free on work\'s volume
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --tag o10  # O10: snapshots work/o10-adaptive-iter{1,2}-<STATE> (every work/<run> name, also lock-test/swap/interrupt*)
 cargo run --release -- --no-callback             # omit updater callback args (not the real flow, but can expose different timing)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
@@ -512,8 +513,8 @@ work/swap/                     --swap-test tree, profile, swap-test.txt and
 work/relaunch-probe/           --relaunch profile copy
 ```
 
-Every attempt survives as a snapshot, so `work/` grows with each sweep; delete
-old snapshots by hand. Older installs may still have an unversioned
+Every attempt survives as a snapshot, so `work/` grows with each sweep (~420 MB
+each; `--trim` keeps ~40 MB for routine ones); delete old snapshots by hand. Older installs may still have an unversioned
 `install-base/firefox/` (pre-A1 FROM base), now unused.
 
 `build_signed_base()` and `download()` both cache: they skip work if the output

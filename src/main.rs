@@ -11,7 +11,7 @@ mod profile;
 mod scanner;
 mod updater;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use updater::TreeState;
@@ -404,7 +404,18 @@ struct Config {
     /// `--fill-slack <bytes>` (I2b-run): signed bytes added to the free
     /// space `--fill-to` leaves (positive: space runs out later).
     fill_slack: i64,
+    /// `--trim` (O27): drop `install\` and the profiles' contents (but
+    /// `compatibility.ini`) from kept snapshots, except each delay's iter1
+    /// and every DAMAGED / LOCKOUT one.
+    trim: bool,
+    /// `--min-free <bytes>` (O27): the sweep stops before an attempt when
+    /// `work\`'s volume has less free space (0 = no check).
+    min_free: u64,
 }
+
+/// O27: default `--min-free` (a kept attempt is ~420 MB, one in progress
+/// needs its install tree, drafts and backups on top).
+const DEFAULT_MIN_FREE: u64 = 2 * 1024 * 1024 * 1024;
 
 impl Default for Config {
     fn default() -> Self {
@@ -480,6 +491,8 @@ impl Default for Config {
             install_root: None,
             fill_to: None,
             fill_slack: 0,
+            trim: false,
+            min_free: DEFAULT_MIN_FREE,
         }
     }
 }
@@ -960,7 +973,18 @@ OPTIONS:
                           later (positive) or earlier (negative). For small
                           targets, where half of FILE is below the metadata
                           and rounding error of the budget.
-    --cleanup          Remove Firefox startup registrations (Run keys +
+    --trim                (O27) After each attempt's records are written,
+                          delete the snapshot's install\\ (and install.bak\\)
+                          and everything in its *profile\\ directories but
+                          compatibility.ini, except for each delay's iter1
+                          and every DAMAGED or LOCKOUT snapshot. patch\\, the
+                          .txt records and step*/stage\\ are always kept.
+    --min-free <BYTES>    (O27) Before each sweep attempt, stop the sweep
+                          if the volume holding work\\ has less free space
+                          (K/M/G suffixes; default 2G; 0 disables the check):
+                          the attempts so far are tallied and reported as
+                          usual (same exit code rules), plus a stop message.
+    --cleanup         Remove Firefox startup registrations (Run keys +
                           scheduled tasks) left by this harness, then exit.
     -h, --help            Print this help
 
@@ -2633,9 +2657,29 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let mut chain_all_ok = true;
     let mut sig_results: Vec<bool> = Vec::new();
     let mut n = 0u32;
-    for &delay in &delays {
+    let mut stopped: Option<String> = None;
+    'sweep: for &delay in &delays {
         for iter in 1..=cfg.iterations {
             n += 1;
+            // O27: stop cleanly instead of recording `failed: 70` attempts.
+            if cfg.min_free > 0 {
+                match updater::volume_space(&work) {
+                    Ok((avail, _, root)) if avail < cfg.min_free => {
+                        let msg = format!(
+                            "== Sweep stopped before attempt {n}/{total}: {} free on {root} (work\\), below --min-free {} ==\n\
+                             {} attempt(s) ran; free space (e.g. old work\\ snapshots, or --trim) and re-run.",
+                            updater::mb(avail),
+                            updater::mb(cfg.min_free),
+                            n - 1
+                        );
+                        println!("\n{msg}");
+                        stopped = Some(msg);
+                        break 'sweep;
+                    }
+                    Ok(_) => {}
+                    Err(e) => println!("\n  warning: --min-free: {e}"),
+                }
+            }
             let (delay_label, run_name) = match (&pause_spec, &kill_spec) {
                 (Some(p), _) if !p.launches_stray() => (
                     format!(
@@ -2865,12 +2909,31 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
                 }
             }
+            // O27: every record is written; drop the bulk of routine snapshots.
+            if cfg.trim && snapshot.exists() {
+                if iter == 1 || outcome.tree_state == TreeState::Damaged || lockout {
+                    buf.push_str("  trim: kept in full (");
+                    buf.push_str(if outcome.tree_state == TreeState::Damaged {
+                        "DAMAGED"
+                    } else if lockout {
+                        "LOCKOUT"
+                    } else {
+                        "first attempt of this delay"
+                    });
+                    buf.push_str(")\n");
+                } else {
+                    buf.push_str(&trim_snapshot(&snapshot));
+                }
+            }
 
             print!("{buf}");
         }
     }
 
     drop(install_root_created);
+    if let Some(msg) = &stopped {
+        println!("\n{msg}");
+    }
     print_tally(&tally, cfg.split_dirty);
     if cfg.relaunch_check {
         print_relaunch_tally(&relaunch_tally, cfg.split_dirty);
@@ -4361,6 +4424,13 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--install-root" => cfg.install_root = Some(PathBuf::from(next_val(&mut args, "--install-root")?)),
             "--fill-to" => cfg.fill_to = Some(next_val(&mut args, "--fill-to")?.replace('\\', "/")),
+            "--trim" => cfg.trim = true,
+            "--min-free" => {
+                let v = next_val(&mut args, "--min-free")?;
+                cfg.min_free = parse_signed_bytes(&v)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| format!("bad --min-free: {v} (bytes, K/M/G suffix)"))?;
+            }
             "--fill-slack" => {
                 let v = next_val(&mut args, "--fill-slack")?;
                 cfg.fill_slack = parse_signed_bytes(&v).ok_or_else(|| format!("bad --fill-slack: {v} (signed bytes, K/M suffix)"))?;
@@ -4398,7 +4468,82 @@ fn parse_args() -> Result<Option<Config>, String> {
     Ok(Some(cfg))
 }
 
-/// `--fill-slack`: a signed byte count with an optional K/M suffix (1024-based).
+/// O27 `--trim`: delete `install\` (and `install.bak\`) from a snapshot and
+/// empty its top-level `*profile` directories but for `compatibility.ini`.
+/// Returns the report line.
+fn trim_snapshot(snapshot: &Path) -> String {
+    fn size_of(p: &Path) -> u64 {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => std::fs::read_dir(p)
+                .map(|rd| rd.flatten().map(|e| size_of(&e.path())).sum())
+                .unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    let mut removed: Vec<String> = Vec::new();
+    let mut warnings = String::new();
+    let mut freed = 0u64;
+    let mut remove = |p: &Path, warnings: &mut String| -> bool {
+        let sz = size_of(p);
+        let res = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        match res {
+            Ok(()) => {
+                freed += sz;
+                true
+            }
+            Err(e) => {
+                warnings.push_str(&format!("  warning: --trim: could not remove {}: {e}\n", p.display()));
+                false
+            }
+        }
+    };
+    for d in ["install", "install.bak"] {
+        let p = snapshot.join(d);
+        if p.exists() && remove(&p, &mut warnings) {
+            removed.push(format!("{d}\\"));
+        }
+    }
+    let mut profiles: Vec<PathBuf> = std::fs::read_dir(snapshot)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().ends_with("profile"))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    profiles.sort();
+    for prof in profiles {
+        let name = prof.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let entries: Vec<PathBuf> = std::fs::read_dir(&prof)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().eq_ignore_ascii_case("compatibility.ini"))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            continue;
+        }
+        let mut n = 0;
+        for e in &entries {
+            if remove(e, &mut warnings) {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            removed.push(format!("{name}\\ (all but compatibility.ini)"));
+        }
+    }
+    if removed.is_empty() {
+        return format!("{warnings}  trim: nothing to remove\n");
+    }
+    format!("{warnings}  trim: removed {} ({})\n", removed.join(", "), updater::mb(freed))
+}
+
+/// `--fill-slack` / `--min-free`: a signed byte count with an optional K/M/G
+/// suffix (1024-based).
 fn parse_signed_bytes(v: &str) -> Option<i64> {
     let (neg, body) = match v.strip_prefix('-') {
         Some(b) => (true, b),
@@ -4407,6 +4552,7 @@ fn parse_signed_bytes(v: &str) -> Option<i64> {
     let (num, mult) = match body.chars().last()?.to_ascii_uppercase() {
         'K' => (&body[..body.len() - 1], 1024),
         'M' => (&body[..body.len() - 1], 1024 * 1024),
+        'G' => (&body[..body.len() - 1], 1024 * 1024 * 1024),
         _ => (body, 1),
     };
     let n: i64 = num.parse().ok()?;
