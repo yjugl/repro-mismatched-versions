@@ -120,6 +120,9 @@ H3-run (M9): `--chain-custom-updater PATH` (step 2 runs PATH as
 `--chain-manifest-variant V` (step 2's genuine MAR edited as
 `--manifest-variant V`, to `work/mars/`, `step2/updatev3.manifest.txt`;
 needs `--chain-custom-updater`); not with `--chain-next` / `--staged`.
+O24: `--chain-manifest-variant genuine` (`--chain same` only) makes step 2
+apply the genuine signed MAR after a variant step 1 (`chain_genuine`, label
+`same-genuine`; the installed stock updater accepts it).
 G18: on the release pair (`156.0.1 -> 157.0`) the restored K1/K2 trees do
 not show the dialog: the 156.0.1 `firefox.exe` crashes silently (0xC0000005,
 relaunch `CRASHED`, no crash report) with the 157.0 `mozglue.dll` in

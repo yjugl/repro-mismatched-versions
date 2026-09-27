@@ -366,6 +366,9 @@ struct Config {
     /// `--chain-manifest-variant <V>` (H3-run, M9): step 2's MAR gets this
     /// `--manifest-variant` edit (needs `--chain-custom-updater`).
     chain_manifest_variant: Option<ManifestVariant>,
+    /// `--chain-manifest-variant genuine` (O24): with `--chain same`, step 2
+    /// applies the genuine (signed) MAR even when step 1 ran a re-written one.
+    chain_genuine: bool,
     /// `--staged` (G10): a staged update (staging into `install\updated\`,
     /// then the replace request), no stray.
     staged: bool,
@@ -460,6 +463,7 @@ impl Default for Config {
             chain_next_from: None,
             chain_custom_updater: None,
             chain_manifest_variant: None,
+            chain_genuine: false,
             staged: false,
             nightly: false,
             version: None,
@@ -850,6 +854,10 @@ OPTIONS:
                           --chain-custom-updater
                           UPDATER_BINARIES_NO_VERIF/157.0/updater.exe
                           --chain-manifest-variant MR1.
+                          V = genuine (O24, --chain same only): step 2 applies
+                          the genuine signed MAR although step 1 ran a
+                          --manifest-variant one (no --chain-custom-updater
+                          needed), e.g. an old partial after an MX one.
     --staged              A staged update, as Firefox runs it (no stray): the
                           staging call `updater.exe 3 <patch> <install>
                           <install>\\updated first -1` (no callback; copies the
@@ -1177,6 +1185,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             ));
         }
     }
+    if cfg.chain_genuine && !matches!(cfg.chain, Some(ChainMode::Same)) {
+        return Err(
+            "--chain-manifest-variant genuine needs --chain same (--chain complete / --chain-mar already apply a genuine MAR)"
+                .to_string(),
+        );
+    }
     if cfg.chain_custom_updater.is_some() || cfg.chain_manifest_variant.is_some() {
         if cfg.chain.is_none() || cfg.chain_next.is_some() {
             return Err(
@@ -1222,6 +1236,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if matches!(cfg.chain, Some(ChainMode::Same))
         && has_manifest_edit
         && cfg.chain_manifest_variant.is_none()
+        && !cfg.chain_genuine
         && cfg.chain_custom_updater.is_none()
     {
         return Err(
@@ -2399,7 +2414,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             };
             let (mar, next) = match mode {
                 // --chain-manifest-variant edits the genuine MAR, not step 1's.
-                ChainMode::Same if cfg.chain_manifest_variant.is_some() => (genuine_mar.clone(), None),
+                // O24: --chain-manifest-variant genuine applies it as is.
+                ChainMode::Same if cfg.chain_manifest_variant.is_some() || cfg.chain_genuine => (genuine_mar.clone(), None),
                 ChainMode::Same => (mar_file.clone(), None),
                 ChainMode::Complete => (to_complete_mar.clone(), None),
                 ChainMode::Next(to2) => {
@@ -2440,8 +2456,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     (out, Some(m))
                 }
             };
+            let step2_label = if cfg.chain_genuine { format!("{}-genuine", mode.label()) } else { mode.label().to_string() };
             let mut steps = vec![ChainStep {
-                label: mode.label().to_string(),
+                label: step2_label.clone(),
                 mar,
                 next,
                 staged: cfg.staged,
@@ -2499,7 +2516,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     st.next.as_ref().map_or(String::new(), |n| format!("; judged against ({to_label}, {})", n.label)),
                 );
             }
-            let mut label = mode.label().to_string();
+            let mut label = step2_label;
             if cfg.staged {
                 label.push_str("-staged");
             }
@@ -4256,10 +4273,13 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--chain-manifest-variant" => {
                 let v = next_val(&mut args, "--chain-manifest-variant")?;
-                cfg.chain_manifest_variant = Some(
-                    ManifestVariant::parse(&v)
-                        .ok_or_else(|| format!("bad --chain-manifest-variant: {v} (MR1|MRA|MG|MC|MCL)"))?,
-                );
+                if v.eq_ignore_ascii_case("genuine") {
+                    cfg.chain_genuine = true;
+                } else {
+                    cfg.chain_manifest_variant = Some(ManifestVariant::parse(&v).ok_or_else(|| {
+                        format!("bad --chain-manifest-variant: {v} (MR1|MRA|MG|MC|MCL|MX|MXC|genuine)")
+                    })?);
+                }
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
