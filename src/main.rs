@@ -359,9 +359,15 @@ struct Config {
     chain_mar_from: Option<String>,
     /// `--chain-next <to>-<to2>` (G9-run): a step 3 after `--chain
     /// same|complete`, the partial TO -> TO2 (the `<to2>` part here).
+    /// O28: `same` = step 3 re-applies step 1's MAR (`chain_next_same`).
     chain_next: Option<String>,
-    /// `--chain-next`: the `<to>` part (must equal `--to`).
+    /// `--chain-next`: the `<to>` part (must equal `--to`; none for `same`).
     chain_next_from: Option<String>,
+    /// `--chain-next-custom-updater <path>` (O28): step 3 runs this build.
+    chain_next_custom_updater: Option<PathBuf>,
+    /// `--chain-kill-at-discard <FILE|first>` (O28): step 2 is killed in
+    /// `Finish(OK)` as step 1 (needs `--chain-next`).
+    chain_kill_at_discard: Option<String>,
     /// `--chain-custom-updater <path>` (H3-run, M9): step 2 runs this build
     /// (copied in as `updater-custom.exe`) instead of the installed updater.
     chain_custom_updater: Option<PathBuf>,
@@ -416,6 +422,13 @@ struct Config {
 /// O27: default `--min-free` (a kept attempt is ~420 MB, one in progress
 /// needs its install tree, drafts and backups on top).
 const DEFAULT_MIN_FREE: u64 = 2 * 1024 * 1024 * 1024;
+
+impl Config {
+    /// O28: `--chain-next same` (step 3 re-applies step 1's MAR).
+    fn chain_next_same(&self) -> bool {
+        self.chain_next.as_deref() == Some("same")
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -475,6 +488,8 @@ impl Default for Config {
             chain_mar_from: None,
             chain_next: None,
             chain_next_from: None,
+            chain_next_custom_updater: None,
+            chain_kill_at_discard: None,
             chain_custom_updater: None,
             chain_manifest_variant: None,
             chain_genuine: false,
@@ -867,6 +882,22 @@ OPTIONS:
                           3's. E.g. S2 (d): --kill-at-discard xul.dll --chain
                           complete --staged --chain-next 157.0b1-157.0b2
                           --block-draft xul.dll.sig. Not with --chain-mar.
+                          --chain-next same (O28): step 3 re-applies step 1's
+                          MAR (a re-written one needs
+                          --chain-next-custom-updater), judged against (FROM,
+                          TO).
+    --chain-next-custom-updater <PATH>  Step 3 runs PATH (as
+                          install\\updater-custom.exe) instead of the installed
+                          updater.exe.
+    --chain-kill-at-discard <FILE|first>  With --chain-next (not --staged):
+                          step 2 is killed in Finish(OK) as --kill-at-discard
+                          kills step 1 (predicted on the TO tree plus step 1's
+                          predicted leftovers; <snapshot>\\step2\\
+                          kill-at-discard.txt). E.g. O28: step 1 = MX + S killed
+                          at xul.dll (leaves L), --chain complete
+                          --chain-kill-at-discard firefox.exe (S next to L),
+                          --chain-next same --chain-next-custom-updater
+                          UPDATER_BINARIES_NO_VERIF/157.0/updater.exe.
     --chain-custom-updater <PATH>  With --chain / --chain-mar (not --chain-next,
                           not --staged): step 2 runs PATH (copied in as
                           install\\updater-custom.exe, e.g. an unsigned-MAR
@@ -1218,6 +1249,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     // what matters is whether step 2's MAR is complete.
     // (--chain-next: the triggers belong to step 3, a partial.)
     let corrupt_mar_complete = match &cfg.chain {
+        _ if cfg.chain_next_same() => cfg.complete_update,
         _ if cfg.chain_next.is_some() => false,
         None | Some(ChainMode::Same) => cfg.complete_update,
         Some(ChainMode::Complete) => true,
@@ -1233,15 +1265,39 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if !matches!(cfg.chain, Some(ChainMode::Same | ChainMode::Complete)) {
             return Err("--chain-next requires --chain same|complete (step 3 follows step 2)".to_string());
         }
-        if cfg.nightly {
-            return Err("--chain-next is not supported in nightly mode".to_string());
+        if cfg.nightly && !cfg.chain_next_same() {
+            return Err("--chain-next <TO>-<TO2> is not supported in nightly mode".to_string());
         }
-        if cfg.chain_next_from.as_deref() != Some(cfg.to.as_str()) {
+        if !cfg.chain_next_same() && cfg.chain_next_from.as_deref() != Some(cfg.to.as_str()) {
             return Err(format!(
                 "--chain-next {}-...: the first version must be --to ({})",
                 cfg.chain_next_from.as_deref().unwrap_or(""),
                 cfg.to
             ));
+        }
+    }
+    // O28: step 3's own updater, and step 2 killed like step 1.
+    if let Some(p) = &cfg.chain_next_custom_updater {
+        if cfg.chain_next.is_none() {
+            return Err("--chain-next-custom-updater needs --chain-next (it is step 3's updater)".to_string());
+        }
+        if !p.is_file() {
+            return Err(format!("--chain-next-custom-updater path does not exist: {}", p.display()));
+        }
+    }
+    if cfg.chain_next_same() && has_manifest_edit && cfg.chain_next_custom_updater.is_none() {
+        return Err(
+            "--chain-next same re-applies step 1's re-written MAR: add --chain-next-custom-updater (the installed \
+             updater refuses its signature)"
+                .to_string(),
+        );
+    }
+    if cfg.chain_kill_at_discard.is_some() {
+        if cfg.chain_next.is_none() {
+            return Err("--chain-kill-at-discard needs --chain-next (a step 3 after the killed step 2)".to_string());
+        }
+        if cfg.staged {
+            return Err("--chain-kill-at-discard: not with --staged (a staged step 2 creates no backups)".to_string());
         }
     }
     if cfg.chain_genuine && !matches!(cfg.chain, Some(ChainMode::Same)) {
@@ -2337,45 +2393,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 None
             };
             let planted: Vec<String> = cfg.stale_backups.iter().map(|(f, _)| format!("{f}.moz-backup")).collect();
-            let actions = backup_creating_actions(&manifest, precomplete.as_deref(), &from_manifest, &planted);
-            // FILE as written first (`"firefox.exe "` for MX's alias slot),
-            // then by Win32 identity (`firefox.exe` finds whichever slot runs).
-            let pos = if label == "first" {
-                (!actions.is_empty()).then_some(0)
-            } else {
-                actions
-                    .iter()
-                    .position(|t| t == label)
-                    .or_else(|| actions.iter().position(|t| logscan::win_ident(t) == logscan::win_ident(label)))
-            }
-            .ok_or_else(|| {
-                format!(
-                    "--kill-at-discard {label}: no action of this update creates {label}.moz-backup \
-                     (it must be a patch/add/remove target that exists in the --from tree)"
-                )
-            })?;
-            let file = actions[pos].clone();
-            if cfg.stale_backups.iter().any(|(f, _)| *f == file) {
+            let k = resolve_kill_at_discard("--kill-at-discard", label, &manifest, precomplete.as_deref(), &from_manifest, &planted)?;
+            if cfg.stale_backups.iter().any(|(f, _)| *f == k.file) {
                 return Err(format!(
-                    "--kill-at-discard {label} cannot be combined with --stale-backup {file} (both use {file}.moz-backup)"
+                    "--kill-at-discard {label} cannot be combined with --stale-backup {0} (both use {0}.moz-backup)",
+                    k.file
                 ));
             }
-            let mut predicted: Vec<String> = actions[pos..]
-                .iter()
-                .map(|t| format!("{}.moz-backup", t.replace('/', "\\")))
-                .collect();
-            predicted.sort();
-            predicted.dedup();
-            println!(
-                "--kill-at-discard {label}: {file} = backup-creating action {} of {} (forward Finish order{}); \
-                 predicted leftovers ({}): {}",
-                pos + 1,
-                actions.len(),
-                if precomplete.is_some() { ", precomplete REMOVEFILEs first" } else { "" },
-                predicted.len(),
-                predicted.join(", ")
-            );
-            Some(updater::KillAtDiscard { label: label.clone(), file, predicted })
+            Some(k)
         }
     };
 
@@ -2518,7 +2543,39 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     (out, Some(m))
                 }
             };
-            let step2_label = if cfg.chain_genuine { format!("{}-genuine", mode.label()) } else { mode.label().to_string() };
+            let mut step2_label = if cfg.chain_genuine { format!("{}-genuine", mode.label()) } else { mode.label().to_string() };
+            // O28: step 2 killed in Finish(OK), predicted on the TO tree plus
+            // step 1's predicted leftovers (the `-if` tests of a variant).
+            let step2_kill = match &cfg.chain_kill_at_discard {
+                None => None,
+                Some(label) => {
+                    let m = mar::read_manifest(&mar)?;
+                    let pre = if manifest_is_complete(&m) {
+                        Some(std::fs::read_to_string(to_base.join("precomplete")).map_err(|e| {
+                            format!("--chain-kill-at-discard: read the TO precomplete (step 2 is a complete update): {e}")
+                        })?)
+                    } else {
+                        None
+                    };
+                    let planted = kill_spec.as_ref().map_or_else(Vec::new, |k| k.predicted.clone());
+                    step2_label.push_str("-killed");
+                    let mut k = resolve_kill_at_discard("--chain-kill-at-discard (step 2)", label, &m, pre.as_deref(), &to_manifest, &planted)?;
+                    // Step 1's leftovers that no step-2 action backs up
+                    // (e.g. MX's L under a genuine step 2) are left too.
+                    let actions = backup_creating_actions(&m, pre.as_deref(), &to_manifest, &planted);
+                    let norm = |s: &str| s.replace('\\', "/").to_ascii_lowercase();
+                    for p in &planted {
+                        let target = p.strip_suffix(".moz-backup").unwrap_or(p);
+                        if !actions.iter().any(|t| norm(t) == norm(target)) {
+                            k.predicted.push(p.clone());
+                        }
+                    }
+                    k.predicted.sort();
+                    k.predicted.dedup();
+                    println!("--chain-kill-at-discard (step 2): with step 1's untouched leftovers, predicted {}", k.predicted.len());
+                    Some(k)
+                }
+            };
             let mut steps = vec![ChainStep {
                 label: step2_label.clone(),
                 mar,
@@ -2528,18 +2585,27 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 corrupt_sources: Vec::new(),
                 custom_updater: cfg.chain_custom_updater.clone(),
                 manifest_text,
+                kill: step2_kill,
             }];
             if let Some(to2) = &cfg.chain_next {
-                let (partial, n) = prep_next(to2, "--chain-next")?;
+                // O28: `--chain-next same` re-applies step 1's MAR (judged
+                // against (FROM, TO)), with --chain-next-custom-updater.
+                let (mar, next) = if cfg.chain_next_same() {
+                    (mar_file.clone(), None)
+                } else {
+                    let (partial, n) = prep_next(to2, "--chain-next")?;
+                    (partial, Some(n))
+                };
                 steps.push(ChainStep {
                     label: to2.clone(),
-                    mar: partial,
-                    next: Some(n),
+                    mar,
+                    next,
                     staged: false,
                     block_draft: None,
                     corrupt_sources: Vec::new(),
-                    custom_updater: None,
+                    custom_updater: cfg.chain_next_custom_updater.clone(),
                     manifest_text: None,
+                    kill: None,
                 });
             }
             // The failure triggers belong to the last step.
@@ -2568,11 +2634,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
             for (i, st) in steps.iter().enumerate() {
                 println!(
-                    "--chain: step {} = {} with {}{}{}{}{}",
+                    "--chain: step {} = {} with {}{}{}{}{}{}",
                     i + 2,
                     st.mar.display(),
                     st.custom_updater.as_ref().map_or("the installed updater.exe".to_string(), |p| format!("{} (as updater-custom.exe)", p.display())),
                     if st.staged { ", staged" } else { "" },
+                    st.kill.as_ref().map_or(String::new(), |k| format!(", killed at the discard of {}.moz-backup", k.file)),
                     st.block_draft.as_ref().map_or(String::new(), |f| format!(", --block-draft {f}")),
                     if st.corrupt_sources.is_empty() { String::new() } else { format!(", --corrupt-source {}", st.corrupt_sources.join(",")) },
                     st.next.as_ref().map_or(String::new(), |n| format!("; judged against ({to_label}, {})", n.label)),
@@ -3214,6 +3281,8 @@ struct ChainStep {
     custom_updater: Option<PathBuf>,
     /// `--chain-manifest-variant`: the edited manifest (step 2 only).
     manifest_text: Option<String>,
+    /// `--chain-kill-at-discard` (O28, step 2 of 3): killed in `Finish(OK)`.
+    kill: Option<updater::KillAtDiscard>,
 }
 
 /// `--chain`: the steps after step 1 (`steps[0]` = step 2).
@@ -3316,6 +3385,8 @@ fn run_chain(
     // 3. Step 2 (and 3) with the installed updater.
     let killed = step1.kill.as_ref().is_some_and(|k| k.killed_ms.is_some());
     let mut exited = true;
+    // O28: every --chain-kill-at-discard step was killed at its discard.
+    let mut later_killed = true;
     let mut last: Option<(updater::Outcome, Vec<(String, manifest::FileHash)>)> = None;
     let n_steps = ctx.steps.len() + 1;
     for (i, st) in ctx.steps.iter().enumerate() {
@@ -3383,8 +3454,21 @@ fn run_chain(
             st.mar.display(),
             if st.staged { " (staged)" } else { "" }
         );
-        let mut o =
-            updater::chain_step2(run_dir, &st.mar, st.staged, cfg.callback.then_some(cfg.callback_profile), &inj, m_from, m_to, &exp2, st.custom_updater.as_deref())?;
+        let mut o = updater::chain_step2(
+            run_dir,
+            &st.mar,
+            st.staged,
+            cfg.callback.then_some(cfg.callback_profile),
+            &inj,
+            m_from,
+            m_to,
+            &exp2,
+            st.custom_updater.as_deref(),
+            st.kill.as_ref(),
+        )?;
+        if st.kill.is_some() {
+            later_killed &= o.kill.as_ref().is_some_and(|k| k.killed_ms.is_some());
+        }
         if st.next.is_some() {
             // A third reference: files matching neither TO nor TO2 may be FROM's
             // (step 1's backups restored by a later rollback).
@@ -3410,7 +3494,7 @@ fn run_chain(
                 }
             }
         }
-        exited &= o.exit != -1;
+        exited &= st.kill.is_some() || o.exit != -1;
         last = Some((o, inj.injected_hashes()));
     }
     let (last_outcome, injected) = last.expect("step 2");
@@ -3428,7 +3512,7 @@ fn run_chain(
             let _ = writeln!(buf, "  warning: write {}: {e}", f.display());
         }
     }
-    let end_to_end = killed && stamped.is_some() && exited;
+    let end_to_end = killed && stamped.is_some() && exited && later_killed;
     let _ = writeln!(
         buf,
         "  chain: end to end: {}",
@@ -3436,10 +3520,11 @@ fn run_chain(
             "yes".to_string()
         } else {
             format!(
-                "NO (step 1 killed at the discard: {}; TO stamped: {}; every later updater exited on its own: {})",
+                "NO (step 1 killed at the discard: {}; TO stamped: {}; every later updater exited on its own: {}{})",
                 killed,
                 stamped.is_some(),
-                exited
+                exited,
+                if ctx.steps.iter().any(|s| s.kill.is_some()) { format!("; step 2 killed at the discard: {later_killed}") } else { String::new() }
             )
         }
     );
@@ -4065,6 +4150,52 @@ fn manifest_index(manifest: &str, file: &str) -> Option<usize> {
 /// identity (MX's alias `"firefox.exe "` opens `firefox.exe`), and the
 /// returned target keeps the name as written (its backup is
 /// `firefox.exe .moz-backup`).
+/// `--kill-at-discard` / `--chain-kill-at-discard` (O28): resolve FILE (or
+/// `first`) to a backup-creating action of `manifest` (after `precomplete`'s
+/// removes, on a tree with `tree`'s files plus `planted`) and predict the
+/// leftover backups (FILE's action and every later one, forward order).
+fn resolve_kill_at_discard(
+    flag: &str,
+    label: &str,
+    manifest: &str,
+    precomplete: Option<&str>,
+    tree: &manifest::Manifest,
+    planted: &[String],
+) -> Result<updater::KillAtDiscard, String> {
+    let actions = backup_creating_actions(manifest, precomplete, tree, planted);
+    // FILE as written first (`"firefox.exe "` for MX's alias slot), then by
+    // Win32 identity (`firefox.exe` finds whichever slot runs).
+    let pos = if label == "first" {
+        (!actions.is_empty()).then_some(0)
+    } else {
+        actions
+            .iter()
+            .position(|t| t == label)
+            .or_else(|| actions.iter().position(|t| logscan::win_ident(t) == logscan::win_ident(label)))
+    }
+    .ok_or_else(|| {
+        format!(
+            "{flag} {label}: no action of this update creates {label}.moz-backup \
+             (it must be a patch/add/remove target that exists in the tree it applies to)"
+        )
+    })?;
+    let file = actions[pos].clone();
+    let mut predicted: Vec<String> =
+        actions[pos..].iter().map(|t| format!("{}.moz-backup", t.replace('/', "\\"))).collect();
+    predicted.sort();
+    predicted.dedup();
+    println!(
+        "{flag} {label}: {file} = backup-creating action {} of {} (forward Finish order{}); \
+         predicted leftovers ({}): {}",
+        pos + 1,
+        actions.len(),
+        if precomplete.is_some() { ", precomplete REMOVEFILEs first" } else { "" },
+        predicted.len(),
+        predicted.join(", ")
+    );
+    Ok(updater::KillAtDiscard { label: label.to_string(), file, predicted })
+}
+
 fn backup_creating_actions(
     manifest: &str,
     precomplete: Option<&str>,
@@ -4371,6 +4502,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.chain_mar_from = Some(to.to_string());
                 cfg.chain = Some(ChainMode::Next(to2.to_string()));
             }
+            "--chain-next" if args.peek().is_some_and(|v| v == "same") => {
+                args.next();
+                cfg.chain_next = Some("same".to_string());
+                cfg.chain_next_from = None;
+            }
             "--chain-next" => {
                 let v = next_val(&mut args, "--chain-next")?;
                 let (to, to2) = v
@@ -4379,6 +4515,12 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .ok_or_else(|| format!("bad --chain-next: {v} (expected <to>-<to2>, e.g. 157.0b1-157.0b2)"))?;
                 cfg.chain_next_from = Some(to.to_string());
                 cfg.chain_next = Some(to2.to_string());
+            }
+            "--chain-next-custom-updater" => {
+                cfg.chain_next_custom_updater = Some(PathBuf::from(next_val(&mut args, "--chain-next-custom-updater")?))
+            }
+            "--chain-kill-at-discard" => {
+                cfg.chain_kill_at_discard = Some(next_val(&mut args, "--chain-kill-at-discard")?.replace('\\', "/"))
             }
             "--chain-custom-updater" => {
                 cfg.chain_custom_updater = Some(PathBuf::from(next_val(&mut args, "--chain-custom-updater")?))

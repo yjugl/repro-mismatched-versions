@@ -50,6 +50,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --i
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --iterations 1 --relaunch-check  # G8: K1, TO stamps ffprofile, same partial again with the installed 157 updater: DAMAGED + AHEAD + LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain-mar 157.0b1-157.0b2 --block-draft xul.dll --iterations 1  # G8: step 2 = next-version partial (third reference tree), DRAFT failure
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain complete --staged --chain-next 157.0b1-157.0b2 --block-draft xul.dll.sig --iterations 1 --relaunch-check  # G9-run S2 (d): staged complete step 2 carries the 4 backups, step 3 DRAFT failure restores them: DAMAGED + LOCKOUT
+cargo run --release -- --from 156.0b5 --to 157.0b1 --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MX --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --kill-at-discard xul.dll --chain complete --chain-kill-at-discard firefox.exe --chain-next same --chain-next-custom-updater UPDATER_BINARIES_NO_VERIF/157.0/updater.exe --iterations 1 --relaunch-check  # O28: step 1 leaves L, killed genuine complete leaves S, step 3 MX fails (failed: 4): L restored, DAMAGED + AHEAD (limit (i))
 cargo run --release -- --from 156.0b5 --to 157.0b1 --kill-at-discard xul.dll --chain same --chain-custom-updater UPDATER_BINARIES_NO_VERIF/157.0/updater.exe --chain-manifest-variant MR1 --iterations 3 --relaunch-check  # H3-run M9: the retry with MR1 still restores the 4 backups (DAMAGED + LOCKOUT); MG: failed: 46 in PREPARE, tree stays 157
 cargo run --release -- --from 156.0b5 --to 157.0b1 --staged --iterations 1 --split-dirty  # G10: staging into install\updated\ (pid -1), then the replace request (0/replace): UPDATED-DIRTY (only the running updater in tobedeleted\)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --pause-at firefox.exe --probe-open firefox.exe.moz-backup  # G12/G13 S7: the callback lock blocks any open of firefox.exe.moz-backup (error 32)
@@ -125,6 +126,13 @@ needs `--chain-custom-updater`); not with `--chain-next` / `--staged`.
 O24: `--chain-manifest-variant genuine` (`--chain same` only) makes step 2
 apply the genuine signed MAR after a variant step 1 (`chain_genuine`, label
 `same-genuine`; the installed stock updater accepts it).
+O28: `--chain-kill-at-discard <FILE|first>` (needs `--chain-next`, not
+`--staged`) kills step 2 in `Finish(OK)` (`ChainStep.kill`,
+`chain_step2(.., kill)` -> `watch_kill_at_discard`, shared with step 1;
+predicted on TO + step 1's predicted leftovers, `step2/kill-at-discard.txt`);
+`--chain-next same` makes step 3 re-apply step 1's MAR (judged against
+(FROM, TO)), `--chain-next-custom-updater PATH` gives step 3 its updater
+(required when step 1's MAR is re-written).
 G18: on the release pair (`156.0.1 -> 157.0`) the restored K1/K2 trees do
 not show the dialog: the 156.0.1 `firefox.exe` crashes silently (0xC0000005,
 relaunch `CRASHED`, no crash report) with the 157.0 `mozglue.dll` in

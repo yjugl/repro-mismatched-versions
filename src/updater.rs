@@ -921,7 +921,8 @@ pub fn launch_during_update(
 /// against the installed files); `from_manifest` / `to_manifest` / `expected`
 /// are this step's references. `staged` (`--staged` with `--chain`): staging
 /// then the replace request, as `--staged` (`run_staged`; its staging log in
-/// `run_dir/stage/`).
+/// `run_dir/stage/`). `kill` (O28, `--chain-kill-at-discard`, non-staged
+/// only): step 2 is killed in `Finish(OK)` as step 1 (`watch_kill_at_discard`).
 pub fn chain_step2(
     run_dir: &Path,
     mar_file: &Path,
@@ -932,6 +933,7 @@ pub fn chain_step2(
     to_manifest: &Manifest,
     expected: &ExpectedStamps,
     custom_updater: Option<&Path>,
+    kill: Option<&KillAtDiscard>,
 ) -> Result<Outcome, String> {
     let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
@@ -1007,6 +1009,22 @@ pub fn chain_step2(
         .env("MOZ_NO_REMOTE", "1")
         .spawn()
         .map_err(|e| format!("chain step 2: start installed updater.exe: {e}"))?;
+    if let Some(k) = kill {
+        let start = Instant::now();
+        let (exit, mut info, crashreporter_found) =
+            watch_kill_at_discard(&mut proc, &install_dir, &patch_dir.join("update.log"), k, start)?;
+        drop(held);
+        let mut o = finish_classify(
+            from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
+            "<no stray launched (--chain step, --chain-kill-at-discard)>".to_string(), crashreporter_found,
+            false, false, expected, None,
+        )?;
+        let mut left = o.backups.clone();
+        left.sort();
+        info.left = left;
+        o.kill = Some(info);
+        return Ok(o);
+    }
     let exit = wait_with_timeout(&mut proc, Duration::from_secs(120)).unwrap_or_else(|| {
         let _ = proc.kill();
         let _ = proc.wait();
@@ -1097,6 +1115,101 @@ fn plant_corrupt_sources(install_dir: &Path, corrupt: &[CorruptSource]) -> Resul
         println!("    corrupt-source: flipped the byte at offset {} of {}", c.offset, c.file);
     }
     Ok(())
+}
+
+/// `--kill-at-discard` (G7; O28: also a `--chain` step 2): poll the running
+/// updater, arm the RH oplock on `FILE.moz-backup` once it exists and
+/// terminate the updater unacknowledged when the oplock breaks (the discard
+/// in `Finish(OK)`). Returns the exit code, the `KillInfo` (without `left`)
+/// and whether a crash reporter was found at the teardown.
+fn watch_kill_at_discard(
+    updater_proc: &mut std::process::Child,
+    install_dir: &Path,
+    update_log: &Path,
+    k: &KillAtDiscard,
+    start: Instant,
+) -> Result<(i32, KillInfo, bool), String> {
+    let updater_timeout = Duration::from_secs(120);
+    let mut info = KillInfo {
+        label: k.label.clone(),
+        file: k.file.clone(),
+        armed_ms: None,
+        arm_error: None,
+        killed_ms: None,
+        log_at_kill: None,
+        exited_before_release: None,
+        backup_survived: None,
+        last_finish: None,
+        last_finish_is_file: false,
+        predicted: k.predicted.clone(),
+        left: Vec::new(),
+    };
+    let backup = install_dir.join(format!("{}.moz-backup", k.file.replace('/', "\\")));
+    let mut oplock: Option<DraftOplock> = None;
+    let exit: i32 = loop {
+        match updater_proc.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = updater_proc.kill();
+                return Err(format!("poll updater: {e}"));
+            }
+        }
+        match &oplock {
+            None if backup.exists() => match DraftOplock::arm_backup(install_dir, &k.file) {
+                Ok(o) => {
+                    info.armed_ms = Some(start.elapsed().as_millis() as u64);
+                    oplock = Some(o);
+                }
+                Err(e) => info.arm_error = Some(e),
+            },
+            Some(o) if o.broken() => {
+                info.killed_ms = Some(start.elapsed().as_millis() as u64);
+                let _ = updater_proc.kill();
+                let code = wait_with_timeout(updater_proc, Duration::from_secs(10));
+                info.exited_before_release = Some(code.is_some());
+                info.log_at_kill = last_nonempty_line(update_log);
+                break code.unwrap_or(-1);
+            }
+            _ => {}
+        }
+        if start.elapsed() >= updater_timeout {
+            let _ = updater_proc.kill();
+            let _ = updater_proc.wait();
+            break -1;
+        }
+        // Busy-poll (yield only): the window between FILE's backup_create
+        // and its discard can be a few milliseconds.
+        thread::yield_now();
+    };
+    let crashreporter_found = kill_firefox_in(install_dir);
+    let was_armed = oplock.is_some();
+    drop(oplock);
+    if info.killed_ms.is_some() {
+        info.backup_survived = Some(backup.exists());
+        if info.exited_before_release == Some(false) {
+            let _ = updater_proc.wait();
+        }
+    } else if was_armed {
+        println!("    kill-at-discard: oplock armed but never broken");
+    }
+    println!(
+        "    kill-at-discard {}: {}",
+        k.label,
+        match info.killed_ms {
+            Some(ms) => format!("updater killed at +{ms}ms"),
+            None => "NOT reached".to_string(),
+        }
+    );
+    cleanup_firefox_registrations(install_dir);
+    thread::sleep(Duration::from_millis(800));
+    info.last_finish = last_finish_line(update_log);
+    info.last_finish_is_file = info.last_finish.as_deref().is_some_and(|l| {
+        l.split_once(' ')
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .is_some_and(|(_, target)| target.replace('\\', "/") == k.file)
+    });
+    Ok((exit, info, crashreporter_found))
 }
 
 fn launch_during_update_inner(
@@ -1351,86 +1464,7 @@ fn launch_during_update_inner(
     // backup_discard in Finish(OK). On the break, terminate the updater
     // without acknowledging (its delete stays blocked until it dies).
     if let Some(k) = kill {
-        let updater_timeout = Duration::from_secs(120);
-        let mut info = KillInfo {
-            label: k.label.clone(),
-            file: k.file.clone(),
-            armed_ms: None,
-            arm_error: None,
-            killed_ms: None,
-            log_at_kill: None,
-            exited_before_release: None,
-            backup_survived: None,
-            last_finish: None,
-            last_finish_is_file: false,
-            predicted: k.predicted.clone(),
-            left: Vec::new(),
-        };
-        let backup = install_dir.join(format!("{}.moz-backup", k.file.replace('/', "\\")));
-        let mut oplock: Option<DraftOplock> = None;
-        let exit: i32 = loop {
-            match updater_proc.try_wait() {
-                Ok(Some(status)) => break status.code().unwrap_or(-1),
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = updater_proc.kill();
-                    return Err(format!("poll updater: {e}"));
-                }
-            }
-            match &oplock {
-                None if backup.exists() => match DraftOplock::arm_backup(&install_dir, &k.file) {
-                    Ok(o) => {
-                        info.armed_ms = Some(start.elapsed().as_millis() as u64);
-                        oplock = Some(o);
-                    }
-                    Err(e) => info.arm_error = Some(e),
-                },
-                Some(o) if o.broken() => {
-                    info.killed_ms = Some(start.elapsed().as_millis() as u64);
-                    let _ = updater_proc.kill();
-                    let code = wait_with_timeout(&mut updater_proc, Duration::from_secs(10));
-                    info.exited_before_release = Some(code.is_some());
-                    info.log_at_kill = last_nonempty_line(&update_log);
-                    break code.unwrap_or(-1);
-                }
-                _ => {}
-            }
-            if start.elapsed() >= updater_timeout {
-                let _ = updater_proc.kill();
-                let _ = updater_proc.wait();
-                break -1;
-            }
-            // Busy-poll (yield only): the window between FILE's backup_create
-            // and its discard can be a few milliseconds.
-            thread::yield_now();
-        };
-        let crashreporter_found = kill_firefox_in(&install_dir);
-        let was_armed = oplock.is_some();
-        drop(oplock);
-        if info.killed_ms.is_some() {
-            info.backup_survived = Some(backup.exists());
-            if info.exited_before_release == Some(false) {
-                let _ = updater_proc.wait();
-            }
-        } else if was_armed {
-            println!("    kill-at-discard: oplock armed but never broken");
-        }
-        println!(
-            "    kill-at-discard {}: {}",
-            k.label,
-            match info.killed_ms {
-                Some(ms) => format!("updater killed at +{ms}ms"),
-                None => "NOT reached".to_string(),
-            }
-        );
-        cleanup_firefox_registrations(&install_dir);
-        thread::sleep(Duration::from_millis(800));
-        info.last_finish = last_finish_line(&update_log);
-        info.last_finish_is_file = info.last_finish.as_deref().is_some_and(|l| {
-            l.split_once(' ')
-                .and_then(|(_, rest)| rest.split_once(' '))
-                .is_some_and(|(_, target)| target.replace('\\', "/") == k.file)
-        });
+        let (exit, mut info, crashreporter_found) = watch_kill_at_discard(&mut updater_proc, &install_dir, &update_log, k, start)?;
         let mut o = finish_classify(
             from_manifest, to_manifest, &install_dir, &patch_dir, run_dir, exit,
             "<no stray launched (--kill-at-discard)>".to_string(), crashreporter_found,
