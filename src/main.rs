@@ -3187,9 +3187,19 @@ fn run_chain(
         }
     }
 
-    // 2. TO on ffprofile/ until it stamps.
-    println!("    chain: launching the tree's firefox.exe on ffprofile until it stamps {} ...", expected.to.version);
-    let stamped = updater::stamp_profile(&install, &ffprofile, &expected.to, Duration::from_secs(30), Duration::from_secs(3))?;
+    // 2. TO on ffprofile/ until it stamps. A restore-phase kill (O23:
+    // --kill-at-discard "firefox.exe " on a failed forward-order run) removes
+    // firefox.exe during A's backup_restore, so there is no exe to stamp with;
+    // skip the stamp and let step 2 (whose A restores firefox.exe from the
+    // leftover alias backup L) run anyway.
+    let stamped = if install.join("firefox.exe").exists() {
+        println!("    chain: launching the tree's firefox.exe on ffprofile until it stamps {} ...", expected.to.version);
+        updater::stamp_profile(&install, &ffprofile, &expected.to, Duration::from_secs(30), Duration::from_secs(3))?
+    } else {
+        println!("    chain: firefox.exe missing after step 1 (restore-phase kill); skipping the ffprofile stamp");
+        let _ = writeln!(buf, "  chain: firefox.exe missing after step 1 (restore-phase kill): ffprofile not stamped, step 2 runs on the leftover backups");
+        None
+    };
     let stamp = profile::Stamp::read(&ffprofile).map_or("(none)".to_string(), |s| s.to_string());
     let backups_after = updater::find_backups(&install)?.len();
     let _ = writeln!(
