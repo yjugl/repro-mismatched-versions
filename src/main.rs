@@ -1594,6 +1594,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         for f in &report.destroyed {
             println!("    DESTROYED   : {f}");
         }
+        // O12: residue, listed like the sweep report's BACKUP / DRAFT lines.
+        let residue = |f: &str| if f.contains(' ') { format!("{f:?} (alias slot)") } else { f.to_string() };
+        for f in &report.backups {
+            println!("    BACKUP      : {}", residue(f));
+        }
+        for f in &report.drafts {
+            println!("    DRAFT       : {}", residue(f));
+        }
         let summary = dir.join("file-status.txt");
         match report.write_summary(&summary, &from_label, &to_label) {
             Ok(()) => println!("  wrote file-status summary: {}", summary.display()),

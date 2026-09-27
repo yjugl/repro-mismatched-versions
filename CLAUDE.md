@@ -302,12 +302,15 @@ building blocks.
   `update.status`, `update.log`), profiles and a `profile-status.txt`; a
   `DAMAGED` tree also gets `install/file-status.txt` (per-file sha256 status:
   matches-neither first, then at-FROM / at-TARGET / identical-in-both /
-  missing) and optionally `--verify`. `TreeState::Damaged` is the classic
+  missing, then O12's `RESIDUE` sections: leftover `*.moz-backup` /
+  `*.moz-draft`, listed in `TreeReport::backups` / `drafts`, not judged) and
+  optionally `--verify`. `TreeState::Damaged` is the classic
   reproduction target; with `--relaunch-check` it is a `LOCKOUT`. `--swap-test`
   (D0, race-free lockout control in `work/swap/`) and the diagnostic
   `--profile-status` / `--relaunch <run>` also live here. `--classify
   <dir>` runs the same content classifier against any existing tree, prints the
-  report, writes `file-status.txt` into it, and stops (handy for re-inspecting a
+  report (with `BACKUP` / `DRAFT` residue lines), writes `file-status.txt`
+  into it, and stops (handy for re-inspecting a
   preserved snapshot without a race). Note: `--classify` still runs the full
   prepare phase (downloads + extraction) to build the reference trees it
   classifies against.

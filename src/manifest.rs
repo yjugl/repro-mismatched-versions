@@ -148,6 +148,19 @@ impl Manifest {
                 Verdict::Missing => r.destroyed.push(rel.clone()),
             }
         }
+        // O12: residue, listed apart (a missing tree gives none).
+        let mut rels = Vec::new();
+        if tree.is_dir() {
+            walk(tree, tree, &mut rels)?;
+        }
+        rels.sort();
+        for rel in rels {
+            if rel.ends_with(".moz-backup") {
+                r.backups.push(rel);
+            } else if rel.ends_with(".moz-draft") {
+                r.drafts.push(rel);
+            }
+        }
         Ok(r)
     }
 
@@ -204,6 +217,11 @@ pub struct TreeReport {
     /// `--corrupt-source`: files still holding the harness's own injected
     /// content (FROM with one byte flipped). Reported apart, judged at-FROM.
     pub injected: Vec<String>,
+    /// O12: `*.moz-backup` residue in the tree (not judged, only listed).
+    pub backups: Vec<String>,
+    /// O12: `*.moz-draft` residue in the tree (not judged, only listed; a
+    /// leftover draft does not change the state, e.g. `ROLLBACK` stays).
+    pub drafts: Vec<String>,
 }
 
 impl TreeReport {
@@ -304,6 +322,24 @@ impl TreeReport {
             "Should exist but is gone from the tree.",
             &self.destroyed,
         );
+        if !self.backups.is_empty() || !self.drafts.is_empty() {
+            // J1: a name with a space (MX's alias slot) is quoted.
+            let q = |v: &[String]| -> Vec<String> {
+                v.iter().map(|f| if f.contains(' ') { format!("{f:?} (alias slot)") } else { f.clone() }).collect()
+            };
+            section(
+                &mut out,
+                "RESIDUE: .moz-backup",
+                "Updater backups left in the tree (not judged; the state ignores them).",
+                &q(&self.backups),
+            );
+            section(
+                &mut out,
+                "RESIDUE: .moz-draft",
+                "Updater drafts left in the tree (not judged; the state ignores them).",
+                &q(&self.drafts),
+            );
+        }
 
         fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
     }
