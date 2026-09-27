@@ -43,6 +43,10 @@ cargo run --release -- --iterations 5 --verify
 # Custom launch-delay sweep (milliseconds)
 cargo run --release -- --delays 0,1000,4000,8000
 
+# Prefix every attempt's work/<run> name (and snapshot) with a tag:
+# work/o10-adaptive-iter1-<STATE>, work/o10-adaptive-iter2-<STATE>
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --tag o10
+
 # Content-classify an existing DAMAGED tree (no race, just the report)
 cargo run --release -- --classify work/<run>-DAMAGED
 

@@ -281,6 +281,8 @@ struct Config {
     platform: String,
     delays_ms: Vec<u64>,
     iterations: u32,
+    /// O10: `--tag <prefix>`: prefixed to every `work/<run>` name (and so its snapshot).
+    tag: Option<String>,
     verify: bool,
     prepare_only: bool,
     classify: Option<PathBuf>,
@@ -436,6 +438,7 @@ impl Default for Config {
             hold: None,
             hold_draft: false,
             no_stray: false,
+            tag: None,
             pause_at: None,
             stray_exit: None,
             probe_open: None,
@@ -492,6 +495,9 @@ OPTIONS:
     --delays <MS,MS,...>  Launch delays to sweep, ms  [default: 0,5000,6000,7000,8000,9000,10000,12000]
                           0 = adaptive: poll update.log and launch at the EXECUTE boundary
     --iterations <N>      Iterations per delay         [default: 2]
+    --tag <PREFIX>        Prefix every attempt's work/<run> name, and so its snapshot:
+                          work/<PREFIX>-<run>-<STATE>... (also work/<PREFIX>-lock-test,
+                          -swap, -interrupt*). Letters, digits, '.', '_', '-' only.
     --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
     --prepare-only        Only download & extract assets, then stop
     --no-callback         Omit the updater callback args (install dir + firefox.exe).
@@ -1709,7 +1715,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     if cfg.swap_test {
-        let swap = work.join("swap");
+        let swap = work.join(tagged(&cfg, "swap"));
         let code = swap_test(&swap, &install_base_path, &to_base, &expected)?;
         if let Some(w) = probe_env().write_into(&swap) {
             print!("{w}");
@@ -1751,7 +1757,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         println!("Validates the .moz-draft safety net (bug 2060275).\n");
 
         println!("--- Interrupting updater mid-{update_kind}-update ---");
-        let interrupt_dir = work.join("interrupt");
+        let interrupt_dir = work.join(tagged(&cfg, "interrupt"));
         let interrupt = updater::interrupt_update(
             &install_base_path,
             &mar_file,
@@ -1823,7 +1829,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
         // Test 1: Firefox startup from interrupted tree
         println!("\n--- Test 1/3: Firefox startup from interrupted tree ---");
-        let test1_dir = work.join("interrupt-test1");
+        let test1_dir = work.join(tagged(&cfg, "interrupt-test1"));
         let _ = std::fs::remove_dir_all(&test1_dir);
         std::fs::create_dir_all(&test1_dir)
             .map_err(|e| format!("create test1 dir: {e}"))?;
@@ -1862,7 +1868,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
         // Test 2: Partial update recovery
         println!("\n--- Test 2/3: Non-staged partial update on interrupted tree ---");
-        let test2_dir = work.join("interrupt-test2");
+        let test2_dir = work.join(tagged(&cfg, "interrupt-test2"));
         let _ = std::fs::remove_dir_all(&test2_dir);
         std::fs::create_dir_all(&test2_dir)
             .map_err(|e| format!("create test2 dir: {e}"))?;
@@ -1917,7 +1923,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
         // Test 3: Complete update recovery
         println!("\n--- Test 3/3: Non-staged complete update on interrupted tree ---");
-        let test3_dir = work.join("interrupt-test3");
+        let test3_dir = work.join(tagged(&cfg, "interrupt-test3"));
         let _ = std::fs::remove_dir_all(&test3_dir);
         std::fs::create_dir_all(&test3_dir)
             .map_err(|e| format!("create test3 dir: {e}"))?;
@@ -2483,7 +2489,8 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     // --- Lock test: hold files open directly, no Firefox -----------------
     if cfg.lock_test {
         println!("\n== Lock test: holding dependentlibs.list + DLLs open during update ==");
-        let run_dir = work.join("lock-test");
+        let lock_name = tagged(&cfg, "lock-test");
+        let run_dir = work.join(&lock_name);
         let outcome = updater::lock_during_update(
             &run_base,
             &from_manifest,
@@ -2496,14 +2503,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             has_force_fail,
             &expected,
         )?;
-        let buf = report("lock-test", &outcome, false);
+        let buf = report(&lock_name, &outcome, false);
         let state_suffix = match outcome.tree_state {
             TreeState::Damaged => "DAMAGED",
             TreeState::RollbackOk => "ROLLBACK",
             TreeState::Updated => "UPDATED",
             TreeState::UpdatedDirty => "UPDATED-DIRTY",
         };
-        let snapshot = updater::free_snapshot_path(&work.join(format!("lock-test-{state_suffix}")));
+        let snapshot = updater::free_snapshot_path(&work.join(format!("{lock_name}-{state_suffix}")));
         if let Err(e) = updater::rename_retry(&run_dir, &snapshot) {
             println!("  warning: could not rename to snapshot: {e}");
         }
@@ -2584,6 +2591,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 (None, None) if delay == 0 => ("adaptive".to_string(), format!("adaptive-iter{iter}")),
                 (None, None) => (format!("{delay}ms"), format!("t{delay}-iter{iter}")),
             };
+            let run_name = tagged(cfg, &run_name);
             let run_dir = work.join(&run_name);
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
@@ -4224,6 +4232,13 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): do not launch the stray firefox.exe (updater + --hold only).
             "--no-stray" => cfg.no_stray = true,
+            "--tag" => {
+                let t = next_val(&mut args, "--tag")?;
+                if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+                    return Err(format!("bad --tag {t:?}: use letters, digits, '.', '_', '-'"));
+                }
+                cfg.tag = Some(t);
+            }
             "--staged" => cfg.staged = true,
             "--pause-at" => {
                 let v = next_val(&mut args, "--pause-at")?.replace('\\', "/");
@@ -4295,6 +4310,14 @@ fn parse_signed_bytes(v: &str) -> Option<i64> {
     let n: i64 = num.parse().ok()?;
     let n = n.checked_mul(mult)?;
     Some(if neg { -n } else { n })
+}
+
+/// O10: `name` prefixed with `--tag` (`<tag>-<name>`), or unchanged without it.
+fn tagged(cfg: &Config, name: &str) -> String {
+    match &cfg.tag {
+        Some(t) => format!("{t}-{name}"),
+        None => name.to_string(),
+    }
 }
 
 fn next_val(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {

@@ -19,6 +19,7 @@ cargo run --release                              # full default sweep, 152.0.6 -
 cargo run --release -- --prepare-only            # just download + extract assets, then stop
 cargo run --release -- --iterations 8 --verify   # hit the race harder; auto-launch to confirm the failure
 cargo run --release -- --delays 6000,7000,8000,9000 --iterations 8 --verify   # focus the race window
+cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --tag o10  # O10: snapshots work/o10-adaptive-iter{1,2}-<STATE> (every work/<run> name, also lock-test/swap/interrupt*)
 cargo run --release -- --no-callback             # omit updater callback args (not the real flow, but can expose different timing)
 cargo run --release -- --from 152.0.6 --to 153.0 # different version pair
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1 --prepare-only  # TO complete + partial from candidates/157.0-candidates/build1/ (G1)
@@ -452,7 +453,7 @@ install-base/firefox-nightly-<buildid>/  pristine signed nightly build (nightly 
 install-base/firefox-*.manifest.tsv   size+sha256 fingerprints of each base (cached)
 work/<run>/                    per-attempt install/ + patch/ + ffprofile/ (stray's
                                profile) + cbprofile/ (callback's), while running
-work/<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (STATE =
+work/[<tag>-]<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (--tag prefix, O10; STATE =
                                UPDATED / UPDATED-DIRTY / ROLLBACK / DAMAGED; -N =
                                -2, -3, ... when the name is taken), with patch/
                                (update.mar, update.status, update.log) and
