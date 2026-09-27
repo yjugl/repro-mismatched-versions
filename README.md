@@ -81,7 +81,10 @@ Run `cargo run --release -- --help` for the full list.
 5. **On DAMAGED**, the snapshot is `work/<run>-DAMAGED/`. With
    `--verify`, `firefox.exe` is launched headless from it: a healthy build stays
    running, whereas the mixed-version tree exits early with a non-zero code
-   (some mismatched-version failure), which is reported.
+   (some mismatched-version failure), which is reported. A startup error
+   message box (for example "Platform version ... is not compatible") appears
+   even under `--headless`; the harness prints its text and closes it, then
+   reports the exit code.
 
 The `DAMAGED` outcome is a timing-dependent race and is the rarest of the four
 (`UPDATED` / `ROLLBACK-OK` / `UPDATED-DIRTY` / `DAMAGED`). The rename phase where it can happen runs ~6–10 s after the updater starts, so
@@ -161,8 +164,6 @@ blocked inside the `browser/omni.ja` draft commit by an oplock
 ```powershell
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check
 ```
-
-The D0-D4 runs have not been recorded yet.
 
 ### Stale `.moz-backup` restored by a rollback (D7/D8)
 

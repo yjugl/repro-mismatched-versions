@@ -366,8 +366,10 @@ building blocks.
   launches `firefox.exe --headless` mid-update to race the file locks, then
   classifies the resulting tree **by content** (`manifest::classify`, *not*
   `update.status`) into `Updated` / `RollbackOk` / `UpdatedDirty` / `Damaged`.
-  `verify_startup()` re-launches Firefox from a damaged tree to observe the
-  failure. Firefox teardown is two-phase, both using native Win32 APIs
+  `verify_startup()` (`--verify`, `--interrupt-test`'s test 1) re-launches
+  Firefox from a damaged tree to observe the failure: a startup error
+  MessageBox (shown even under `--headless`) is closed and its text printed,
+  so the exit code is reported instead of a hang (F2-run). Firefox teardown is two-phase, both using native Win32 APIs
   (`windows-sys`): first `kill_tree` terminates the Firefox process tree by PID
   (enumerates the process tree via `CreateToolhelp32Snapshot` and terminates each
   descendant), then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped
