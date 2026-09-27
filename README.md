@@ -34,6 +34,10 @@ cargo run --release -- --from 152.0.6 --to 153.0
 # reaches releases/; cached as firefox-157.0-build1.* / install-base/firefox-157.0-build1/
 cargo run --release -- --from 156.0.1 --to 157.0 --candidates 1
 
+# ESR pair (MAR channel firefox-mozilla-esr; versions as archive.mozilla.org
+# names them: 153.0esr, 153.3.0esr, 140.17.0esr)
+cargo run --release -- --from 153.3.0esr --to 153.4.0esr --candidates 3 --prepare-only
+
 # Only fetch + extract the assets, then stop
 cargo run --release -- --prepare-only
 
@@ -314,7 +318,9 @@ On the release pair (`156.0.1 -> 157.0`) such trees do not show the dialog:
 the 156.0.1 `firefox.exe` crashes silently at startup (0xC0000005, no crash
 report) with the 157.0 `mozglue.dll`, whose `ModuleLoadInfo` grew in 157.0b3
 (bug 2057112, G18). The beta pair
-(157.0b1) predates that change and reaches the version checks.
+(157.0b1) predates that change and reaches the version checks. The ESR
+dot releases that carry it crash the same way (O22: 153.3.0esr -> 153.4.0esr
+K1, 140.16.0esr -> 140.17.0esr with `--kill-at-discard firefox.exe`).
 
 ```powershell
 # K1, then the same partial again: the retry fails in DRAFT and its rollback

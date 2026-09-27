@@ -484,12 +484,13 @@ USAGE:
     bug1681745-repro [OPTIONS]
 
 OPTIONS:
-    --from <VERSION|ID>   Source version (release or beta, e.g. 156.0b5) or
-                          build ID (nightly)           [default: 152.0.6]
-    --to <VERSION|ID>     Target version (release or beta, e.g. 157.0b1) or
-                          build ID (nightly)           [default: 153.0]
-                          Betas use MAR channel firefox-mozilla-beta; --from and
-                          --to must both be betas or both be releases.
+    --from <VERSION|ID>   Source version (release, beta or ESR, e.g. 156.0b5,
+                          153.3.0esr) or build ID (nightly) [default: 152.0.6]
+    --to <VERSION|ID>     Target version (release, beta or ESR, e.g. 157.0b1,
+                          153.4.0esr) or build ID (nightly) [default: 153.0]
+                          Betas use MAR channel firefox-mozilla-beta, ESRs
+                          firefox-mozilla-esr (archive naming: 153.0esr,
+                          153.4.0esr); --from and --to must be on one channel.
     --platform <PLAT>     win64 | win32 | win64-aarch64 [default: win64]
     --nightly             Nightly mode: --from and --to are 14-digit build IDs
                           (e.g. 20260728214328). Requires --version, or
@@ -1388,17 +1389,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     let channel_id = if cfg.nightly {
         "firefox-mozilla-central"
     } else {
-        match (cfg.from.contains('b'), cfg.to.contains('b')) {
-            (true, true) => "firefox-mozilla-beta",
-            (false, false) => "firefox-mozilla-release",
-            _ => {
-                return Err(format!(
-                    "--from {} and --to {} are on different channels (beta vs release); \
-                     mixing channels is not supported",
-                    cfg.from, cfg.to
-                ))
-            }
-        }
+        mozilla::release_channel(&cfg.from, &cfg.to)?
     };
 
     if cfg.nightly {
@@ -1544,11 +1535,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     println!("  signed target ready: {}", to_base.display());
 
     // --- 2b. Sanity-check that each cached base is the version asked for ------
-    // Betas: application.ini carries the app version without the display suffix
-    // (156.0b5 -> Version=156.0), so compare against the part before the `b`.
-    fn app_ver(v: &str) -> &str {
-        v.split('b').next().unwrap_or(v)
-    }
+    // Betas and ESRs: application.ini carries the version without the suffix
+    // (156.0b5 -> Version=156.0, 153.3.0esr -> Version=153.3.0).
+    let app_ver = mozilla::app_version;
     let (from_expected, to_expected) = if cfg.nightly {
         (("--from", fnv.unwrap(), cfg.from.as_str()), ("--to", tnv.unwrap(), cfg.to.as_str()))
     } else {
