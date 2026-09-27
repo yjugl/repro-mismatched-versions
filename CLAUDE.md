@@ -118,6 +118,11 @@ H3-run (M9): `--chain-custom-updater PATH` (step 2 runs PATH as
 `--chain-manifest-variant V` (step 2's genuine MAR edited as
 `--manifest-variant V`, to `work/mars/`, `step2/updatev3.manifest.txt`;
 needs `--chain-custom-updater`); not with `--chain-next` / `--staged`.
+G18: on the release pair (`156.0.1 -> 157.0`) the restored K1/K2 trees do
+not show the dialog: the 156.0.1 `firefox.exe` crashes silently (0xC0000005,
+relaunch `CRASHED`, no crash report) with the 157.0 `mozglue.dll` in
+`DefaultLoaderObserver::Forward`, because `sizeof(ModuleLoadInfo)` grew in
+157.0b3+ (bug 2057112); the beta pair (157.0b1) reaches the version checks.
 
 G10: `--staged` (`updater::run_staged`, `StagedInfo`) runs the staging call
 (`3 <patch> <install> <install>\updated first -1`, no callback, cwd
@@ -213,7 +218,9 @@ fails in PREPARE (`failed: 70`, WRITE_ERROR_EXTRACT), a complete in
 small FILE needs `--fill-slack <BYTES>` (I2b-run, signed, K/M; `FillSpec.slack`
 added to the free space left). A pre-fix complete rollback can delete
 `firefox.exe` (bug 1661556): `--relaunch-check` then gives `NO-EXE`
-(`RelaunchVerdict::NoExe`) and `--verify` "cannot start" (`StartupCheck::NoExe`).
+(`RelaunchVerdict::NoExe`) and `--verify` "cannot start" (`StartupCheck::NoExe`);
+a `firefox.exe` that Windows refuses to start (I3-run: os error 14001, its
+CRT DLLs deleted) is "cannot start" too (`StartupCheck::SpawnFailed`).
 
 H1 (phase H, modified MARs): `--manifest-variant MR1|MRA|MG|MC|MCL`
 (`ManifestVariant`, lines generated from the MAR's own manifest; MRA/MG
@@ -338,8 +345,9 @@ building blocks.
   for a restored stale `.moz-backup` (G2, rule above): `scan_text` /
   `scan_file` -> `LogScan` (hits, `firefox.exe` first, and the failure phase),
   `collect_logs` for `--scan-logs` (files, or directories searched for
-  `*update.log`); staged sessions (WORKING != INSTALLATION DIRECTORY) are
-  skipped, sessions reset at `PATCH DIRECTORY`. Also owns `log_msg`
+  `*update.log`, `*update-elevated.log` and `UpdateLogs\*.log`: the elevated
+  and Maintenance Service updater logs, I4, `is_update_log`); staged
+  sessions (WORKING != INSTALLATION DIRECTORY) are skipped, sessions reset at `PATCH DIRECTORY`. Also owns `log_msg`
   (timestamp strip), used by `updater.rs`. Every `Outcome` carries a `log_scan`.
 - **`env.rs`** — G3 environment record: `Environment::probe` (one
   `powershell -NoProfile` call for `Get-MpComputerStatus` + the updater's
@@ -376,9 +384,12 @@ building blocks.
   to the attempt's own install dir by querying each `firefox.exe` process's full
   image path via `QueryFullProcessImageNameW` — so it only kills browsers
   launched from this attempt's tree (including the callback-launched instance),
-  never an unrelated one. The callback is forwarded `--headless --new-instance
-  --profile <run>/cbprofile` (or `ffprofile` with `--callback-profile same`) so
-  it never touches the developer's real profiles. Downgrade additions:
+  never an unrelated one. `kill_tree` waits (5 s) for the terminated processes
+  to exit, and `rename_retry` (snapshot rename) first reaps every process whose
+  image is under `work/<run>\` (`reap_processes_in`: kept stray, content
+  processes, updater; 10 s), retries 10 s and names survivors (O6). The
+  callback is forwarded `--headless --new-instance --profile <run>/cbprofile`
+  (or `ffprofile` with `--callback-profile same`) so it never touches the developer's real profiles. Downgrade additions:
   `StampWatch` (when the stray stamped the profile; O11: also the
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in
   `Outcome.stray`: a stray that did not run is named in the report, and
@@ -414,10 +425,16 @@ building blocks.
 
 2. **The damage is a real filesystem race, driven by timing.** By default the
    updater is invoked with callback args (matching the real update flow,
-   wait-pid `0`). The callback only prevents the *old* Firefox from interfering;
-   the *new* Firefox launched mid-update by the harness races freely, and the
-   race reproduces reliably in adaptive mode. `--no-callback` omits the callback
-   args, which can expose different timing but is not the real update flow.
+   wait-pid `0`). The updater then holds the FROM `firefox.exe` without
+   `FILE_SHARE_READ` (the callback lock; it follows the file to
+   `firefox.exe.moz-backup`), so a Firefox launched mid-update fails to spawn
+   (error 32, report `stray: NOT started`, O11) until the new `firefox.exe` is
+   written. On 152.0.6 -> 153.0 that is just before `dxcompiler.dll`, so the
+   adaptive-mode stray starts and races the remaining renames freely, and the
+   race reproduces reliably. Every partial from 155 on patches `firefox.exe`
+   last, so there a natural-race stray never runs with the callback (O26).
+   `--no-callback` omits the callback args (no lock), which is not the real
+   update flow.
    The `DAMAGED` outcome only occurs when Firefox holds a non-image file open
    during the updater's backup-rename phase. In adaptive mode the harness
    launches Firefox when `dxcompiler.dll` has been patched — early enough in the

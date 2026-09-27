@@ -84,7 +84,9 @@ Run `cargo run --release -- --help` for the full list.
    (some mismatched-version failure), which is reported. A startup error
    message box (for example "Platform version ... is not compatible") appears
    even under `--headless`; the harness prints its text and closes it, then
-   reports the exit code.
+   reports the exit code. A tree without `firefox.exe`, or whose `firefox.exe`
+   Windows refuses to start (os error 14001 when its CRT DLLs are gone), is
+   reported as "cannot start".
 
 The `DAMAGED` outcome is a timing-dependent race and is the rarest of the four
 (`UPDATED` / `ROLLBACK-OK` / `UPDATED-DIRTY` / `DAMAGED`). The rename phase where it can happen runs ~6–10 s after the updater starts, so
@@ -152,8 +154,15 @@ cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty
 
 Each attempt reports a profile verdict (`AHEAD` / `NOT-AHEAD` / `NO-STAMP`) and,
 with `--relaunch-check`, a relaunch verdict (`LOCKOUT` / `STARTED` / `CRASHED` /
-`EXITED`). A lockout relaunch shows a real, visible message box even under
+`EXITED` / `NO-EXE`). A lockout relaunch shows a real, visible message box even under
 `--headless`; the harness closes it itself, so don't click it.
+
+The report also says whether the stray actually ran (`stray: NOT started`,
+`EXITED on its own`, or running). With the callback args (the default) the
+updater holds `firefox.exe` without read sharing until it has written the new
+one, so a stray launched before that cannot start (error 32). Every partial
+from 155 on patches `firefox.exe` last, so on those pairs the natural-race
+stray does not run at all (O11/O26); `--no-callback` lifts the lock.
 
 Status: the deterministic lockout works on 152.0.6 -> 153.0 (pre-fix updater)
 and on 156.0b5 -> 157.0b1 (post-fix updater, D1/D2a). Partials from 155 on end
@@ -205,7 +214,8 @@ for this signature (report, `profile-status.txt`, `stale-backup.txt`), and
 report, without downloading anything:
 
 ```powershell
-# Files, or directories searched recursively for *update.log; exit 0 if any hit
+# Files, or directories searched recursively for *update.log, *update-elevated.log
+# and UpdateLogs\*.log (elevated / Maintenance Service updater); exit 0 if any hit
 cargo run --release -- --scan-logs path\to\update.log work
 ```
 
@@ -299,6 +309,12 @@ third reference tree). `--block-draft` and `--corrupt-source` then apply to
 the second update. Both steps get tree, profile and `--relaunch-check`
 verdicts; `<snapshot>\step1\` and `step2\` keep each step's `update.log`,
 `update.status` and `profile-status.txt`, and `chain.txt` both reports:
+
+On the release pair (`156.0.1 -> 157.0`) such trees do not show the dialog:
+the 156.0.1 `firefox.exe` crashes silently at startup (0xC0000005, no crash
+report) with the 157.0 `mozglue.dll`, whose `ModuleLoadInfo` grew in 157.0b3
+(bug 2057112, G18). The beta pair
+(157.0b1) predates that change and reaches the version checks.
 
 ```powershell
 # K1, then the same partial again: the retry fails in DRAFT and its rollback
