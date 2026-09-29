@@ -368,7 +368,7 @@ fn short_pref(p: &str) -> &str {
     p.strip_prefix("browser.sessionstore.").or_else(|| p.strip_prefix("browser.")).unwrap_or(p)
 }
 
-fn parse_user_pref(line: &str) -> Option<(String, String)> {
+pub(crate) fn parse_user_pref(line: &str) -> Option<(String, String)> {
     let rest = line.trim().strip_prefix("user_pref(")?.trim_start();
     let rest = rest.strip_prefix('"')?;
     // The name: a string literal with backslash escapes.

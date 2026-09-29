@@ -177,6 +177,13 @@ pub struct SessionLaunch {
     pub end_ms: u64,
     /// `Clean`: the process did not exit by itself (killed) or no window was found.
     pub clean_exit_failed: Option<String>,
+    /// SR-C1: `Clean` hung after its final write: when the harness killed it
+    /// (`CLOSE_TIMEOUT` after `WM_CLOSE`), `sessionstore.jsonlz4` had been
+    /// written after the launch and `sessionCheckpoints.json` (rewritten by
+    /// this launch) held `sessionstore-final-state-write-complete`. For
+    /// session restore that is a clean exit (SR0-run saw 3 of 24 visible
+    /// clean exits hang like this); `clean_exit_ok` accepts it.
+    pub final_write_then_killed: bool,
     /// `sessionstore.jsonlz4` written after the launch.
     pub clean_written: bool,
     /// `recovery.jsonlz4` written after the launch (holding the URLs) at (ms),
@@ -250,6 +257,13 @@ impl SessionLaunch {
         if let Some(f) = &self.clean_exit_failed {
             let _ = writeln!(s, "  clean exit failed: {f}");
         }
+        if self.final_write_then_killed {
+            let _ = writeln!(
+                s,
+                "  CLEAN-THEN-KILLED: the final write was complete before the kill (sessionstore.jsonlz4 written, \
+sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted as a clean exit"
+            );
+        }
         let _ = writeln!(
             s,
             "  sessionstore.jsonlz4 written after the launch: {}",
@@ -294,6 +308,24 @@ impl SessionLaunch {
         s
     }
 
+    /// A clean exit as far as session restore can tell: exit 0 after
+    /// `WM_CLOSE`, or killed after a complete final write (`final_write_then_killed`).
+    pub fn clean_exit_ok(&self) -> bool {
+        (self.exit == Some(0) && self.clean_exit_failed.is_none()) || self.final_write_then_killed
+    }
+
+    /// How the launch ended: `exit N`, `clean` (exit 0 after WM_CLOSE),
+    /// `clean-then-killed`, `killed`.
+    pub fn end_label(&self) -> String {
+        match self.exit {
+            _ if self.final_write_then_killed => "clean-then-killed".to_string(),
+            Some(0) if self.close_ms.is_some() && self.clean_exit_failed.is_none() => "clean".to_string(),
+            Some(c) => format!("exit {c}"),
+            None if self.killed => "killed".to_string(),
+            None => "unknown".to_string(),
+        }
+    }
+
     /// The expected seeded paths all hit.
     pub fn all_hit(&self) -> bool {
         let (got, of) = self.hit_count();
@@ -315,6 +347,18 @@ impl SessionLaunch {
 
 fn written_since(path: &Path, since: SystemTime) -> bool {
     fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t >= since)
+}
+
+/// `sessionCheckpoints.json` written after `since` and holding
+/// `sessionstore-final-state-write-complete: true` (SR-C1).
+fn final_write_complete_since(profile: &Path, since: SystemTime) -> bool {
+    let path = profile.join("sessionCheckpoints.json");
+    written_since(&path, since)
+        && fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("sessionstore-final-state-write-complete").and_then(serde_json::Value::as_bool))
+            == Some(true)
 }
 
 /// The seeded paths of a session file's open tabs, if it decodes.
@@ -388,6 +432,7 @@ pub fn session_launch(
     let mut windows: Vec<String> = Vec::new();
     let mut dialogs: Vec<String> = Vec::new();
     let mut killed = false;
+    let mut final_write_then_killed = false;
     let code = loop {
         match proc.try_wait() {
             Ok(Some(status)) => break status.code(),
@@ -467,6 +512,8 @@ pub fn session_launch(
                         let since = now.duration_since(at);
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            final_write_then_killed =
+                                written_since(&clean, start_sys) && final_write_complete_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
                             for h in &browser {
@@ -535,6 +582,7 @@ pub fn session_launch(
         close_reposted,
         end_ms,
         clean_exit_failed,
+        final_write_then_killed,
         clean_written: written_since(&clean, start_sys),
         recovery_ms,
         recovery_any_ms,

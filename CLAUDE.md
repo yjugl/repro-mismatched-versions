@@ -72,6 +72,8 @@ cargo run --release -- --profile-status work/<run>   # print a run's profile ver
 cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE per step, session-status.txt
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -311,7 +313,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Twelve modules; `main.rs` orchestrates the pipeline and the others are the
+Thirteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -429,9 +431,29 @@ building blocks.
   `SEED_MSTONE_NOTE`; then a visible FROM launch with the marker URLs, `Clean`
   or `KillAfterWrite`; `SeedInfo` = `session-seed.txt`), reusable by the
   sweep (SR-D1); `SeqStep` (`<tree>:<exit>[+<mod>...]`, `StepTree` /
-  `StepMod`, room for SR-C1's `mix` / `nopage` / `strip`), `StepVerdict`
+  `StepMod`), `StepVerdict`
   (launch outcome first, then the seed's hits), `copy_session_files`, and
   `session_seq` (`--session-seq`, `work/[<tag>-]session-<n>/`, first free n).
+  SR-C1: `StepTree::Mix` (the `--mix` tree), `+nopage` (`NoPage`:
+  `set_pref_line` writes `browser.startup.page = 1` into `prefs.js`, the
+  value found is put back after the exit; Firefox itself drops a pref equal
+  to its default from `prefs.js`) and `+strip` (`strip_session_files`: files
+  with an mtime from the launch on, except `previous.jsonlz4` /
+  `upgrade.jsonlz4-*`, SessionWriter's move / copy of the previous session,
+  lose `lastSessionState` and the seeded `_closedTabs` / `_closedWindows` /
+  `closedGroups` / `savedGroups` tabs; re-encoded, mtime kept, re-read to
+  check). `session_launch`'s `final_write_then_killed` (CLEAN-THEN-KILLED:
+  a `Clean` exit killed 30 s after `WM_CLOSE` with `sessionstore.jsonlz4`
+  and a complete `sessionCheckpoints.json` from this launch) counts as clean
+  (`clean_exit_ok`) for the seed.
+- **`mix.rs`** — SR-C1 `--mix FILE,...`: `expand` (`binaries` = every file
+  whose FROM and TO fingerprints differ, except `omni.ja` / `browser/omni.ja`;
+  names matched case-insensitively against the manifests) and `build_mix`
+  (`work/mix-<from>-<to>-<hash8>/install`: FROM copy, each file copied from
+  TO or deleted if TO has none; classified by `manifest::classify`,
+  `file-status.txt`, `mix.txt` written last as the completion marker; reused
+  when `mix.txt` exists and the tree still classifies as the mix). Built
+  before the diagnostics, with the pristine manifests.
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -573,7 +595,10 @@ work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), p
 work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first free): install/ (the
                                last step's tree), ffprofile/, seed/ + step<N>/ (session files, prefs.js,
                                sessionCheckpoints.json, compatibility.ini), console-*.txt,
-                               session-seed.txt, session-status.txt, environment.txt
+                               session-seed.txt, session-status.txt, environment.txt;
+                               +nopage adds step<N>/nopage/prefs.before.js, prefs.after-launch.js (SR-C1)
+work/mix-<from>-<to>-<hash8>/  --mix (SR-C1): install/ (FROM + the listed files from TO),
+                               file-status.txt, mix.txt (reused across runs)
 ```
 
 Every attempt survives as a snapshot, so `work/` grows with each sweep (~420 MB

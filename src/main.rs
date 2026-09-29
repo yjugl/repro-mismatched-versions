@@ -6,6 +6,7 @@ mod env;
 mod logscan;
 mod manifest;
 mod mar;
+mod mix;
 mod mozilla;
 mod profile;
 mod scanner;
@@ -419,6 +420,8 @@ struct Config {
     seed_exit: Option<session_launch::SessionExit>,
     /// `--session-seq STEP,...` (SR-B3): launches on the seeded profile.
     session_seq: Option<Vec<session_seq::SeqStep>>,
+    /// `--mix FILE,...` (SR-C1): FROM with these files (or `binaries`) from TO.
+    mix: Option<Vec<String>>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
     /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
     scanner: Option<u64>,
@@ -535,6 +538,7 @@ impl Default for Config {
             resume_session_once: false,
             seed_exit: None,
             session_seq: None,
+            mix: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
             scanner_retry: 0,
@@ -1120,19 +1124,36 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           once recovery.jsonlz4 holds the URLs, a crash).
     --session-seq STEP,...  (SR-B3, needs --seed-session) Race-free, updater-free
                           launches on the seeded profile, in order. STEP =
-                          <tree>:<exit>[+<mod>...]; tree = from, to, or a path
-                          to an install directory (copied to <dir>/install in
-                          turn, an update in place); exit = clean, kill,
-                          wait<secs>; mods: +headless (kill / wait only),
-                          +allow-downgrade. No URL on the command line: per
+                          <tree>:<exit>[+<mod>...]; tree = from, to, mix (the
+                          --mix tree), or a path to an install directory
+                          (copied to <dir>/install in turn, an update in
+                          place); exit = clean, kill, wait<secs> (a clean exit
+                          killed 30 s after WM_CLOSE but after a complete final
+                          write is CLEAN-THEN-KILLED, accepted as clean); mods:
+                          +headless (kill / wait only), +allow-downgrade,
+                          +nopage (SR-C1: browser.startup.page = 1 written into
+                          prefs.js for the launch, the value found put back
+                          after it; copies in step<N>/nopage/), +strip (SR-C1:
+                          after the exit, every session file the launch wrote,
+                          except previous.jsonlz4 / upgrade.jsonlz4-*, loses
+                          lastSessionState and its seeded closed tabs, closed
+                          windows and group tabs, mtime kept). No URL on the
+                          command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
                           CRASHED / EXITED / NO-EXE), the stamp, the session
                           report, and a copy of the session files, prefs.js,
                           sessionCheckpoints.json and compatibility.ini in
                           <dir>/step<N>/. All in session-status.txt (with a
-                          summary table). Exit 0 if the seed worked and every
-                          step ran.
+                          summary table). Exit 0 if the seed worked, every
+                          step ran and every +nopage / +strip did its job.
+    --mix FILE,...        (SR-C1, with --prepare-only or a --session-seq `mix`
+                          step) Build work/mix-<from>-<to>-<hash8>/install: the
+                          FROM tree with FILE,... taken from TO (deleted if TO
+                          has none); `binaries` = every file that differs
+                          except omni.ja and browser/omni.ja. Reused if it
+                          still classifies as the mix; file-status.txt (the
+                          content classifier) and mix.txt beside it.
     --marker-port <P>     Bind the loopback marker listener (O13 / session
                           markers) on port P instead of an ephemeral port
                           (error if taken), so a later invocation can serve
@@ -1225,6 +1246,28 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 return Err(format!("--session-launch cannot be combined with {flag}"));
             }
         }
+    }
+    // SR-C1: --mix builds a tree for `mix` steps, or alone with --prepare-only.
+    let mix_steps = cfg.session_seq.as_ref().is_some_and(|s| s.iter().any(|s| s.tree == session_seq::StepTree::Mix));
+    if cfg.mix.is_some() {
+        if !cfg.prepare_only && !mix_steps {
+            return Err("--mix needs --prepare-only (just build the tree) or a --session-seq `mix` step".to_string());
+        }
+        for (set, flag) in [
+            (cfg.session_launch.is_some(), "--session-launch"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.classify.is_some(), "--classify"),
+            (cfg.profile_status.is_some(), "--profile-status"),
+            (cfg.relaunch.is_some(), "--relaunch"),
+        ] {
+            if set {
+                return Err(format!("--mix cannot be combined with {flag}"));
+            }
+        }
+    } else if mix_steps {
+        return Err("--session-seq: a `mix` step needs --mix FILE,...".to_string());
     }
     if !mozilla::VALID_PLATFORMS.contains(&cfg.platform.as_str()) {
         return Err(format!(
@@ -1884,6 +1927,39 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     let classify_ignore: &[&str] = &classify_ignore_vec;
 
+    // --- SR-C1: --mix, FROM with some files from TO (pristine references) ---
+    let mix_install: Option<PathBuf> = match &cfg.mix {
+        None => None,
+        Some(given) => {
+            let files = mix::expand(given, &from_manifest, &to_manifest)?;
+            let name = |p: &Path| {
+                let n = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                n.strip_prefix("firefox-").map(str::to_string).unwrap_or(n)
+            };
+            std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
+            println!("\n== --mix (SR-C1): {} with {} file(s) from {} ==", from_label, files.len(), to_label);
+            let info = mix::build_mix(
+                &work,
+                &name(&install_base_path),
+                &name(&to_base),
+                &install_base_path,
+                &to_base,
+                &from_manifest,
+                &to_manifest,
+                &files,
+                given,
+                &from_label,
+                &to_label,
+            )?;
+            print!("{}", info.render(given, &from_label, &to_label));
+            println!("  wrote {}", info.dir.join("file-status.txt").display());
+            if !info.ok() {
+                return Err(format!("--mix: {} is not the mix asked for (see its file-status.txt)", info.install.display()));
+            }
+            Some(info.install)
+        }
+    };
+
     // --- Diagnostic: classify an existing tree and stop ------------------
     if let Some(dir) = &cfg.classify {
         println!("\n== Classifying {} ==", dir.display());
@@ -2068,7 +2144,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             resume_session_once: cfg.resume_session_once,
             exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
         };
-        let code = session_seq::session_seq(&dir, &install_base_path, &to_base, &from_label, &to_label, &spec, steps)?;
+        let code = session_seq::session_seq(
+            &dir,
+            &install_base_path,
+            &to_base,
+            &from_label,
+            &to_label,
+            &spec,
+            steps,
+            mix_install.as_deref(),
+        )?;
         if let Some(w) = probe_env().write_into(&dir) {
             print!("{w}");
         }
@@ -4667,6 +4752,14 @@ fn parse_args() -> Result<Option<Config>, String> {
                     "kill" => session_launch::SessionExit::KillAfterWrite,
                     _ => return Err(format!("--seed-exit {v:?}: clean or kill")),
                 });
+            }
+            "--mix" => {
+                let v = next_val(&mut args, "--mix")?;
+                let files: Vec<String> = v.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_string).collect();
+                if files.is_empty() {
+                    return Err("--mix requires at least one file (or `binaries`)".to_string());
+                }
+                cfg.mix = Some(files);
             }
             "--session-seq" => {
                 let v = next_val(&mut args, "--session-seq")?;
