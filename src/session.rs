@@ -147,6 +147,10 @@ fn roundtrip(f: &Path) -> Result<String, String> {
 pub struct WindowSummary {
     pub tabs: Vec<String>,
     pub closed_tabs: usize,
+    /// Current entry URL of each `_closedTabs` item (`.state`): a deferred
+    /// launch puts the previous session's tabs there
+    /// (`persist_closed_tabs_between_sessions`, SR0-run).
+    pub closed_urls: Vec<String>,
 }
 
 /// Windows of a session state (the top level, or its `lastSessionState`).
@@ -154,6 +158,8 @@ pub struct WindowSummary {
 pub struct StateSummary {
     pub windows: Vec<WindowSummary>,
     pub closed_windows: usize,
+    /// Tab URLs of the `_closedWindows` (open and closed tabs of each).
+    pub closed_window_urls: Vec<String>,
 }
 
 impl StateSummary {
@@ -166,6 +172,16 @@ impl StateSummary {
     /// Seeded URL paths of the open tabs.
     pub fn seeded(&self) -> BTreeSet<String> {
         self.windows.iter().flat_map(|w| w.tabs.iter()).filter_map(|u| seed_path(u)).collect()
+    }
+    /// Seeded URL paths reachable as recently closed tabs or windows
+    /// (History > Recently Closed Tabs / Windows), not restored at startup.
+    pub fn closed_seeded(&self) -> BTreeSet<String> {
+        self.windows
+            .iter()
+            .flat_map(|w| w.closed_urls.iter())
+            .chain(self.closed_window_urls.iter())
+            .filter_map(|u| seed_path(u))
+            .collect()
     }
     fn tabs_line(&self) -> String {
         let per: Vec<String> = self.windows.iter().map(|w| w.tabs.len().to_string()).collect();
@@ -196,22 +212,23 @@ pub struct SessionSummary {
     pub last_session: Option<StateSummary>,
 }
 
+fn summarize_window(w: &Value) -> WindowSummary {
+    let closed: Vec<&Value> = w.get("_closedTabs").and_then(Value::as_array).map(|c| c.iter().collect()).unwrap_or_default();
+    WindowSummary {
+        tabs: w.get("tabs").and_then(Value::as_array).map(|ts| ts.iter().map(tab_url).collect()).unwrap_or_default(),
+        closed_tabs: closed.len(),
+        closed_urls: closed.iter().filter_map(|c| c.get("state")).map(tab_url).collect(),
+    }
+}
+
 fn summarize_state(v: &Value) -> StateSummary {
-    let windows = v
-        .get("windows")
-        .and_then(Value::as_array)
-        .map(|ws| {
-            ws.iter()
-                .map(|w| WindowSummary {
-                    tabs: w.get("tabs").and_then(Value::as_array).map(|ts| ts.iter().map(tab_url).collect()).unwrap_or_default(),
-                    closed_tabs: w.get("_closedTabs").and_then(Value::as_array).map_or(0, Vec::len),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let windows = v.get("windows").and_then(Value::as_array).map(|ws| ws.iter().map(summarize_window).collect()).unwrap_or_default();
+    let closed: Vec<WindowSummary> =
+        v.get("_closedWindows").and_then(Value::as_array).map(|ws| ws.iter().map(summarize_window).collect()).unwrap_or_default();
     StateSummary {
         windows,
-        closed_windows: v.get("_closedWindows").and_then(Value::as_array).map_or(0, Vec::len),
+        closed_windows: closed.len(),
+        closed_window_urls: closed.into_iter().flat_map(|w| w.tabs.into_iter().chain(w.closed_urls)).collect(),
     }
 }
 
@@ -434,7 +451,8 @@ const FIXED_FILES: [(&str, &str); 4] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeedVerdict {
     /// The load pick holds every expected seeded URL; the list is every good
-    /// copy (`key`, or `key(last)` when only its `lastSessionState` has them).
+    /// copy (`key`, or `key(last)` when only its `lastSessionState` has them,
+    /// or `key(closed)` when only its recently closed tabs / windows do).
     In(Vec<String>),
     /// Good copies exist, the load pick is not one of them.
     Hidden(Vec<String>),
@@ -536,12 +554,14 @@ impl ProfileSessions {
         self.files.iter().filter(|f| f.upgrade_id().is_some_and(|id| id != latest)).collect()
     }
 
-    /// Largest seeded set of any file (open tabs or `lastSessionState`).
+    /// Largest seeded set of any file (open tabs, `lastSessionState` or
+    /// closed tabs / windows).
     pub fn largest_seed(&self) -> BTreeSet<String> {
         let mut best = BTreeSet::new();
         for f in &self.files {
             if let Ok(s) = &f.summary {
-                for set in std::iter::once(s.state.seeded()).chain(s.last_session.as_ref().map(StateSummary::seeded)) {
+                let sets = [s.state.seeded(), s.state.closed_seeded()];
+                for set in sets.into_iter().chain(s.last_session.as_ref().map(StateSummary::seeded)) {
                     if set.len() > best.len() {
                         best = set;
                     }
@@ -552,7 +572,9 @@ impl ProfileSessions {
     }
 
     /// Good copies: a loadable file whose open tabs, or else whose
-    /// `lastSessionState` ("Restore Previous Session"), hold every expected URL.
+    /// `lastSessionState` ("Restore Previous Session"), or else whose recently
+    /// closed tabs / windows (SR0-run: where a clean deferred launch keeps the
+    /// previous session), hold every expected URL.
     fn good_copies(&self, expected: &ExpectedSeed) -> Vec<(String, &SessionFile)> {
         let mut out = Vec::new();
         for f in &self.files {
@@ -564,6 +586,8 @@ impl ProfileSessions {
                 out.push((f.key.clone(), f));
             } else if s.last_session.as_ref().is_some_and(|l| expected.paths.is_subset(&l.seeded())) {
                 out.push((format!("{}(last)", f.key), f));
+            } else if expected.paths.is_subset(&s.state.closed_seeded()) {
+                out.push((format!("{}(closed)", f.key), f));
             }
         }
         out
@@ -669,7 +693,13 @@ impl ProfileSessions {
                         s.version,
                         if s.compatible { "" } else { " INCOMPATIBLE (skipped at load)" }
                     );
-                    let _ = writeln!(out, "      {}, seeded {}", s.state.tabs_line(), seed_count(&seeded, expected));
+                    let closed_seeded = s.state.closed_seeded();
+                    let closed_part = if closed_seeded.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", seeded in closed tabs/windows {}", seed_count(&closed_seeded, expected))
+                    };
+                    let _ = writeln!(out, "      {}, seeded {}{closed_part}", s.state.tabs_line(), seed_count(&seeded, expected));
                     let _ = writeln!(
                         out,
                         "      session: state {}, lastUpdate {}, startTime {}, recentCrashes {}",

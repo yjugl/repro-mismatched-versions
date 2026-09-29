@@ -397,8 +397,9 @@ building blocks.
   `prefs.js` and `user.js` shown apart, `Invalidprefs.js`), `load_pick`
   (first loadable file of the load order, the upgrade backup only if
   `latestBuildID` names it), `orphans`, and `SeedVerdict` (`IN <key>...`,
-  `key(last)` = only in its `lastSessionState` / `HIDDEN` / `LOST` /
-  `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
+  `key(last)` = only in its `lastSessionState`, `key(closed)` = only in its
+  recently closed tabs / windows (SR0-run: where a clean deferred launch
+  keeps the previous session) / `HIDDEN` / `LOST` / `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
   from `session-seed.txt` else the largest seen). `--session-report`.
 - **`session_launch.rs`** — SR-B2: `session_launch(install, profile, urls,
   exit, visible, label, extra_args)`, a launch built like

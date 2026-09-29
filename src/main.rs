@@ -1073,7 +1073,10 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           sessionCheckpoints.json; the load pick (first file of
                           the load order that parses with a compatible
                           version), orphan upgrade backups, and the seed
-                          verdict IN <key>... / HIDDEN / LOST / NO-SEED.
+                          verdict IN <key>... / HIDDEN / LOST / NO-SEED
+                          (<key>(last): only in its lastSessionState;
+                          <key>(closed): only in its recently closed tabs or
+                          windows).
                           Seeded URLs are recognized by path
                           (/bug1681745-repro/session/, any host and port); the
                           expected set is DIR's (or its parent's)
