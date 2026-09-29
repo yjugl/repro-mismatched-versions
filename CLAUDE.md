@@ -69,6 +69,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe  # I1: filler sized so space runs out halfway through firefox.exe's draft (refused with the budget if out of reach, e.g. on Z:)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --install-root Y:\i2b --fill-to firefox.exe --fill-slack 768K  # I2b: the 156 partial runs out at firefox.exe's draft (default target: one action early); with --stale-backup S restored
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
+cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
+cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 ```
@@ -307,7 +309,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Nine modules; `main.rs` orchestrates the pipeline and the others are the
+Ten modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -383,6 +385,19 @@ building blocks.
   `ProfileReport` combines the stamp with which `firefox.exe`/`xul.dll` are on
   disk into `AHEAD` (stamp major > installed major: the downgrade dialog) /
   `NOT-AHEAD` / `NO-STAMP`.
+- **`session.rs`** — pure (file reads only, plus the `--mozlz4` debug
+  writes) session-store reader (SR-B1): `mozlz4_decode` / `mozlz4_encode`
+  (`mozLz40\0`, `u32` LE size, one LZ4 block, `lz4_flex`), `summarize` ->
+  `SessionSummary` (version, windows, tab URLs = `entries[index - 1].url`,
+  closed counts, `session.*`, `lastSessionState`), `ProfileSessions` (the
+  `clean` / `recovery` / `recoveryBackup` / `cleanBackup` files and every
+  `upgrade.jsonlz4-*`, `sessionCheckpoints.json`, the four session prefs of
+  `prefs.js` and `user.js` shown apart, `Invalidprefs.js`), `load_pick`
+  (first loadable file of the load order, the upgrade backup only if
+  `latestBuildID` names it), `orphans`, and `SeedVerdict` (`IN <key>...`,
+  `key(last)` = only in its `lastSessionState` / `HIDDEN` / `LOST` /
+  `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
+  from `session-seed.txt` else the largest seen). `--session-report`.
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it

@@ -9,6 +9,7 @@ mod mar;
 mod mozilla;
 mod profile;
 mod scanner;
+mod session;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -394,6 +395,11 @@ struct Config {
     /// `--scan-logs <PATH>...`: update.logs (or directories of them) to scan
     /// for the stale-backup restore signature, without prepare.
     scan_logs: Vec<PathBuf>,
+    /// `--session-report <DIR>` (SR-B1): session files of a profile, or of
+    /// every profile under a run/snapshot directory, without prepare.
+    session_report: Option<PathBuf>,
+    /// Hidden `--mozlz4 decode|encode <IN> <OUT>` / `--mozlz4 check <PATH>...`.
+    mozlz4: Option<(String, Vec<PathBuf>)>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
     /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
     scanner: Option<u64>,
@@ -500,6 +506,8 @@ impl Default for Config {
             to_version: None,
             candidates: None,
             scan_logs: Vec::new(),
+            session_report: None,
+            mozlz4: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
             scanner_retry: 0,
@@ -1027,6 +1035,22 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
     --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
                           AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
                           against <RUN>/install, then stop. Read-only.
+    --session-report <DIR>  Print the session-store report of a profile, or of
+                          every profile under a run/snapshot directory (each
+                          subdirectory holding prefs.js or sessionstore*), then
+                          stop (no download/prepare, read-only): per session
+                          file (clean, recovery, recoveryBackup, cleanBackup,
+                          upgrade.jsonlz4-*) its windows, tab URLs, closed
+                          counts, session fields and lastSessionState; the
+                          prefs.js / user.js session prefs, Invalidprefs.js,
+                          sessionCheckpoints.json; the load pick (first file of
+                          the load order that parses with a compatible
+                          version), orphan upgrade backups, and the seed
+                          verdict IN <key>... / HIDDEN / LOST / NO-SEED.
+                          Seeded URLs are recognized by path
+                          (/bug1681745-repro/session/, any host and port); the
+                          expected set is DIR's (or its parent's)
+                          session-seed.txt, else the largest set in any file.
     --relaunch <RUN>      Relaunch <RUN>/install on a copy of <RUN>/ffprofile
                           (in work/relaunch-probe/, so the run's stamp is kept)
                           and print the verdict (LOCKOUT / STARTED / ...), then
@@ -1056,6 +1080,12 @@ fn main() -> ExitCode {
 fn run(cfg: &Config) -> Result<ExitCode, String> {
     if !cfg.scan_logs.is_empty() {
         return scan_logs(&cfg.scan_logs);
+    }
+    if let Some(dir) = &cfg.session_report {
+        return session::report_cmd(dir);
+    }
+    if let Some((mode, paths)) = &cfg.mozlz4 {
+        return session::mozlz4_cmd(mode, paths);
     }
     if !mozilla::VALID_PLATFORMS.contains(&cfg.platform.as_str()) {
         return Err(format!(
@@ -4405,6 +4435,23 @@ fn parse_args() -> Result<Option<Config>, String> {
                 }
             }
             "--classify" => cfg.classify = Some(PathBuf::from(next_val(&mut args, "--classify")?)),
+            // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): session files of a profile / run, no prepare (SR-B1).
+            "--session-report" => {
+                cfg.session_report = Some(PathBuf::from(next_val(&mut args, "--session-report")?))
+            }
+            // Hidden (not in USAGE, debugging): --mozlz4 decode|encode <IN> <OUT>,
+            // --mozlz4 check <PATH>... (decode, parse, re-encode, decode, compare).
+            "--mozlz4" => {
+                let mode = next_val(&mut args, "--mozlz4")?;
+                let mut paths = Vec::new();
+                while let Some(p) = args.next_if(|a| !a.starts_with("--")) {
+                    paths.push(PathBuf::from(p));
+                }
+                if paths.is_empty() {
+                    return Err("--mozlz4 requires paths".to_string());
+                }
+                cfg.mozlz4 = Some((mode, paths));
+            }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): profile verdict of <run-dir>/ffprofile against <run-dir>/install.
             "--profile-status" => {
                 cfg.profile_status = Some(PathBuf::from(next_val(&mut args, "--profile-status")?))
