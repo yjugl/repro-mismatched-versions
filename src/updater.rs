@@ -2810,10 +2810,10 @@ impl Relaunch {
 const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// `--callback-profile same`: longest wait for the callback after the updater.
 const CALLBACK_SETTLE: Duration = Duration::from_secs(15);
-const LOCKOUT_MESSAGE: &str = "last used with a newer version";
+pub(crate) const LOCKOUT_MESSAGE: &str = "last used with a newer version";
 /// Title of the non-headless downgrade window (`profileDowngrade.xhtml`,
 /// "You've launched an older version of Firefox"; the apostrophe is U+2019).
-const DOWNGRADE_TITLE: &str = "launched an older version";
+pub(crate) const DOWNGRADE_TITLE: &str = "launched an older version";
 /// Launch with `DETACHED_PROCESS` so a Firefox that attaches to the parent
 /// console cannot bypass the piped handles. Flip if B4 shows empty stdout.
 const RELAUNCH_DETACHED: bool = false;
@@ -4301,9 +4301,17 @@ fn marker() -> Result<&'static Marker, String> {
                         let request = text.lines().next().unwrap_or("").to_string();
                         let path = request.split(' ').nth(1).unwrap_or("").to_string();
                         let body = marker_body(&path);
+                        // SR-B3: a session marker must not be cached, or a
+                        // restored tab loads it from the HTTP cache (session
+                        // history loads prefer the cache) and never hits.
+                        let no_store = if path.starts_with(crate::session::SEED_PATH_PREFIX) {
+                            "Cache-Control: no-store\r\n"
+                        } else {
+                            ""
+                        };
                         let _ = write!(
                             s,
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{no_store}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         h3.lock().unwrap().push(MarkerHitRaw { at, path, request, chain });

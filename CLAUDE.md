@@ -71,6 +71,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --n
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE per step, session-status.txt
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -310,7 +311,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Eleven modules; `main.rs` orchestrates the pipeline and the others are the
+Twelve modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -415,6 +416,21 @@ building blocks.
   SessionStore debug log on stdout, first-run pages off) never holds a pref
   under test. Console in `<profile's parent>/console-<label>.txt`.
   `--session-launch` (`session_launch_test`) is the acceptance driver.
+  SR-B3: `expect` (the URLs whose hits settle the launch, a seed's for a
+  URL-less launch; once settled without them, `Clean` / `KillAfterWrite` act
+  on any recovery write), the downgrade window recorded and closed
+  (`lockout()`). Session marker pages are served `Cache-Control: no-store`:
+  a restored tab otherwise loads from the HTTP cache and never hits.
+- **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
+  `prefs.js` before the first launch: `browser.startup.page`, optionally
+  `resume_session_once`, and FROM's `homepage_override.mstone` / `.buildID`
+  so a later URL-less launch does not take the new-profile branch,
+  `SEED_MSTONE_NOTE`; then a visible FROM launch with the marker URLs, `Clean`
+  or `KillAfterWrite`; `SeedInfo` = `session-seed.txt`), reusable by the
+  sweep (SR-D1); `SeqStep` (`<tree>:<exit>[+<mod>...]`, `StepTree` /
+  `StepMod`, room for SR-C1's `mix` / `nopage` / `strip`), `StepVerdict`
+  (launch outcome first, then the seed's hits), `copy_session_files`, and
+  `session_seq` (`--session-seq`, `work/[<tag>-]session-<n>/`, first free n).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -553,6 +569,10 @@ work/swap/                     --swap-test tree, profile, swap-test.txt and
 work/relaunch-probe/           --relaunch profile copy
 work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), profile-<i>-<exit>/,
                                console-<i>-<exit>.txt, session-launch.txt, environment.txt
+work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first free): install/ (the
+                               last step's tree), ffprofile/, seed/ + step<N>/ (session files, prefs.js,
+                               sessionCheckpoints.json, compatibility.ini), console-*.txt,
+                               session-seed.txt, session-status.txt, environment.txt
 ```
 
 Every attempt survives as a snapshot, so `work/` grows with each sweep (~420 MB

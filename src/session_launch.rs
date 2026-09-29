@@ -157,7 +157,11 @@ pub struct SessionLaunch {
     pub label: String,
     pub exit_mode: SessionExit,
     pub visible: bool,
+    /// URLs on the command line (one tab each).
     pub urls: Vec<String>,
+    /// URLs whose marker hits are expected (the command-line ones, or a
+    /// seed's for a launch that should restore it, SR-B3).
+    pub expected: Vec<String>,
     /// Exit code of the launched process; `None` if the harness killed it.
     pub exit: Option<i32>,
     /// The harness killed the tree (`KillAfterWrite`, `Wait`, or a failed clean exit).
@@ -178,7 +182,13 @@ pub struct SessionLaunch {
     /// `recovery.jsonlz4` written after the launch (holding the URLs) at (ms),
     /// first seen by the poll (every 100 ms).
     pub recovery_ms: Option<u64>,
+    /// `recovery.jsonlz4` written after the launch, with or without the URLs,
+    /// first seen at (ms).
+    pub recovery_any_ms: Option<u64>,
     pub recovery_written: bool,
+    /// SR-B3: the visible downgrade window (`profileDowngrade.xhtml`, "You've
+    /// launched an older version"), closed by the harness (WM_CLOSE = quit).
+    pub downgrade_window: Option<String>,
     /// Visible Gecko top-level windows seen (`class: title`).
     pub windows: Vec<String>,
     /// Message boxes seen (then closed).
@@ -211,7 +221,10 @@ impl SessionLaunch {
             self.exit_mode.label(),
             self.end_ms
         );
-        let expected: BTreeSet<String> = self.urls.iter().filter_map(|u| seed_path(u)).collect();
+        if self.urls != self.expected {
+            let _ = writeln!(s, "  URLs on the command line: {}; expected hits: the seed's {}", self.urls.len(), self.expected.len());
+        }
+        let expected: BTreeSet<String> = self.expected.iter().filter_map(|u| seed_path(u)).collect();
         let got: BTreeSet<&str> = self.hits.iter().map(|h| h.path.as_str()).filter(|p| expected.contains(*p)).collect();
         let _ = writeln!(
             s,
@@ -245,12 +258,17 @@ impl SessionLaunch {
         let _ = writeln!(
             s,
             "  recovery.jsonlz4 written after the launch: {}",
-            match (self.recovery_written, self.recovery_ms) {
-                (_, Some(ms)) => format!("yes, with the URLs, first seen at {ms} ms"),
-                (true, None) => "yes".to_string(),
-                (false, _) => "no".to_string(),
+            match (self.recovery_written, self.recovery_ms, self.recovery_any_ms) {
+                (_, Some(ms), _) if !self.expected.is_empty() => format!("yes, with the URLs, first seen at {ms} ms"),
+                (_, Some(ms), _) => format!("yes, first seen at {ms} ms"),
+                (_, None, Some(ms)) => format!("yes, WITHOUT every expected URL, first seen at {ms} ms"),
+                (true, None, None) => "yes".to_string(),
+                (false, _, _) => "no".to_string(),
             }
         );
+        if let Some(w) = &self.downgrade_window {
+            let _ = writeln!(s, "  downgrade window (closed = quit): {w}");
+        }
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
             let _ = writeln!(s, "  message boxes (closed): {}", self.dialogs.join("; "));
@@ -278,8 +296,20 @@ impl SessionLaunch {
 
     /// The expected seeded paths all hit.
     pub fn all_hit(&self) -> bool {
-        let expected: BTreeSet<String> = self.urls.iter().filter_map(|u| seed_path(u)).collect();
-        expected.iter().all(|p| self.hits.iter().any(|h| &h.path == p))
+        let (got, of) = self.hit_count();
+        got == of
+    }
+
+    /// (expected seeded paths hit, expected seeded paths).
+    pub fn hit_count(&self) -> (usize, usize) {
+        let expected: BTreeSet<String> = self.expected.iter().filter_map(|u| seed_path(u)).collect();
+        (expected.iter().filter(|p| self.hits.iter().any(|h| &h.path == *p)).count(), expected.len())
+    }
+
+    /// The downgrade lockout: the headless message box ("last used with a
+    /// newer version") or the visible downgrade window.
+    pub fn lockout(&self) -> bool {
+        self.downgrade_window.is_some() || self.dialogs.iter().any(|d| d.contains(updater::LOCKOUT_MESSAGE))
     }
 }
 
@@ -298,12 +328,17 @@ fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
 /// Launch `install\firefox.exe` on `profile` with `urls` (one tab each) and
 /// end it as `exit` says (module doc). `visible` = `--wait-for-browser`
 /// instead of `--headless` (`Clean` needs a window: refused headless).
+/// `expect` = the URLs whose marker hits settle the launch (`urls` for a
+/// launch that opens them, a seed's for one that should restore it). Once
+/// settled without every expected hit (a launch that did not restore them
+/// all), `Clean` / `KillAfterWrite` act on any recovery write after the start.
 /// `label` names the console file, `<profile's parent>/console-<label>.txt`.
 /// `SESSION_USER_JS` is added to the profile's `user.js` if missing.
 pub fn session_launch(
     install: &Path,
     profile: &Path,
     urls: &[String],
+    expect: &[String],
     exit: SessionExit,
     visible: bool,
     label: &str,
@@ -320,7 +355,7 @@ pub fn session_launch(
     let console = profile.parent().unwrap_or(profile).join(format!("console-{label}.txt"));
     let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
-    let expected: BTreeSet<String> = urls.iter().filter_map(|u| seed_path(u)).collect();
+    let expected: BTreeSet<String> = expect.iter().filter_map(|u| seed_path(u)).collect();
     let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
     let clean = profile.join("sessionstore.jsonlz4");
 
@@ -348,6 +383,8 @@ pub fn session_launch(
     let mut close_reposted = false;
     let mut clean_exit_failed: Option<String> = None;
     let mut recovery_ms: Option<u64> = None;
+    let mut recovery_any_ms: Option<u64> = None;
+    let mut downgrade_window: Option<String> = None;
     let mut windows: Vec<String> = Vec::new();
     let mut dialogs: Vec<String> = Vec::new();
     let mut killed = false;
@@ -365,7 +402,20 @@ pub fn session_launch(
             }
             updater::close_dialog(hwnd);
         }
-        let moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
+        let mut moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
+        // The downgrade window: record and close it (WM_CLOSE = its cancel =
+        // quit, never "Create New Profile"); it is not a browser window.
+        moz.retain(|(hwnd, class, title)| {
+            if title.contains(updater::DOWNGRADE_TITLE) {
+                if downgrade_window.is_none() {
+                    downgrade_window = Some(format!("{class}: {title}"));
+                }
+                updater::close_dialog(*hwnd);
+                false
+            } else {
+                true
+            }
+        });
         for (_, class, title) in &moz {
             let w = format!("{class}: {title}");
             if !title.trim().is_empty() && !windows.contains(&w) {
@@ -385,12 +435,18 @@ pub fn session_launch(
         {
             recovery_ms = Some(ms(now));
         }
+        if recovery_any_ms.is_none() && written_since(&recovery, start_sys) {
+            recovery_any_ms = Some(ms(now));
+        }
+        // The write to act on: the one holding the expected URLs; once settled
+        // without every expected hit, any write after the start.
+        let write_ms = if settled && settled_ms.is_none() { recovery_ms.or(recovery_any_ms) } else { recovery_ms };
         let mut kill = false;
         match exit {
             SessionExit::Clean => {
                 // Settled, then the first recovery write (+ CLOSE_AFTER_WRITE), or 20 s.
                 let ready = settled
-                    && (recovery_ms.is_some_and(|w| ms(now) >= w + CLOSE_AFTER_WRITE.as_millis() as u64)
+                    && (write_ms.is_some_and(|w| ms(now) >= w + CLOSE_AFTER_WRITE.as_millis() as u64)
                         || elapsed >= SETTLE_TIMEOUT);
                 let browser: Vec<usize> =
                     moz.iter().filter(|(_, class, _)| class == "MozillaWindowClass").map(|(h, _, _)| *h).collect();
@@ -421,7 +477,7 @@ pub fn session_launch(
                     }
                 }
             }
-            SessionExit::KillAfterWrite => kill = recovery_ms.is_some() || elapsed >= WRITE_TIMEOUT,
+            SessionExit::KillAfterWrite => kill = write_ms.is_some() || elapsed >= WRITE_TIMEOUT,
             SessionExit::Wait(d) => kill = elapsed >= d,
         }
         if kill {
@@ -469,6 +525,7 @@ pub fn session_launch(
         exit_mode: exit,
         visible,
         urls: urls.to_vec(),
+        expected: expect.to_vec(),
         exit: code,
         killed,
         settled_ms,
@@ -480,7 +537,9 @@ pub fn session_launch(
         clean_exit_failed,
         clean_written: written_since(&clean, start_sys),
         recovery_ms,
+        recovery_any_ms,
         recovery_written: written_since(&recovery, start_sys),
+        downgrade_window,
         windows,
         dialogs,
         crashreporter,
@@ -584,7 +643,7 @@ pub fn session_launch_test(
         let profile = dir.join(format!("profile-{label}"));
         new_session_profile(&profile)?;
         log(format!("\n[{}] {} launch, exit {} on {}\n", i + 1, if *visible { "visible" } else { "headless" }, exit.label(), profile.display()));
-        let r = session_launch(&install, &profile, &urls, *exit, *visible, &label, &[])?;
+        let r = session_launch(&install, &profile, &urls, &urls, *exit, *visible, &label, &[])?;
         log(r.render());
         let ps = ProfileSessions::read(&profile);
         let file_seeded = |key: &str| {

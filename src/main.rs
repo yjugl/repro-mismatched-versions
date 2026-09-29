@@ -11,6 +11,7 @@ mod profile;
 mod scanner;
 mod session;
 mod session_launch;
+mod session_seq;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -408,6 +409,16 @@ struct Config {
     session_urls: usize,
     /// `--marker-port <P>` (SR-B2): fixed port for the loopback marker listener.
     marker_port: Option<u16>,
+    /// `--seed-session <N>` (SR-B3): seed a profile with N marker URLs.
+    seed_session: Option<usize>,
+    /// `--startup-page <V>` (SR-B3): the seed's `browser.startup.page` (default 3).
+    startup_page: Option<i64>,
+    /// `--resume-session-once` (SR-B3): the seed also sets `resume_session_once`.
+    resume_session_once: bool,
+    /// `--seed-exit clean|kill` (SR-B3, default clean).
+    seed_exit: Option<session_launch::SessionExit>,
+    /// `--session-seq STEP,...` (SR-B3): launches on the seeded profile.
+    session_seq: Option<Vec<session_seq::SeqStep>>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
     /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
     scanner: Option<u64>,
@@ -519,6 +530,11 @@ impl Default for Config {
             session_launch: None,
             session_urls: 3,
             marker_port: None,
+            seed_session: None,
+            startup_page: None,
+            resume_session_once: false,
+            seed_exit: None,
+            session_seq: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
             scanner_retry: 0,
@@ -1084,6 +1100,36 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           no sessionstore.jsonlz4, crash checkpoints; no
                           process left) and each profile's --session-report;
                           writes session-launch.txt. Exit 0 if every check holds.
+    --seed-session <N>    (SR-B3, with --session-seq) Seed a fresh profile
+                          (work/[<tag>-]session-<n>/ffprofile, n = first free)
+                          with N session-marker URLs: prefs.js written before
+                          the first launch (browser.startup.page, FROM's
+                          browser.startup.homepage_override.mstone / .buildID
+                          so later launches take no new-profile branch), then
+                          the --from build, copied to <dir>/install, launched
+                          visible with the URLs and exited clean (or
+                          --seed-exit kill). Writes session-seed.txt (URLs,
+                          marker port, FROM version and build IDs, exit mode,
+                          the session report after the seed) and seed/.
+    --startup-page <V>    Seed browser.startup.page (default 3; 1 = default user).
+    --resume-session-once Seed also sets browser.sessionstore.resume_session_once.
+    --seed-exit clean|kill  How the seed launch ends (default clean; kill =
+                          once recovery.jsonlz4 holds the URLs, a crash).
+    --session-seq STEP,...  (SR-B3, needs --seed-session) Race-free, updater-free
+                          launches on the seeded profile, in order. STEP =
+                          <tree>:<exit>[+<mod>...]; tree = from, to, or a path
+                          to an install directory (copied to <dir>/install in
+                          turn, an update in place); exit = clean, kill,
+                          wait<secs>; mods: +headless (kill / wait only),
+                          +allow-downgrade. No URL on the command line: per
+                          step the marker hits of the seed, the verdict
+                          (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
+                          CRASHED / EXITED / NO-EXE), the stamp, the session
+                          report, and a copy of the session files, prefs.js,
+                          sessionCheckpoints.json and compatibility.ini in
+                          <dir>/step<N>/. All in session-status.txt (with a
+                          summary table). Exit 0 if the seed worked and every
+                          step ran.
     --marker-port <P>     Bind the loopback marker listener (O13 / session
                           markers) on port P instead of an ephemeral port
                           (error if taken), so a later invocation can serve
@@ -1128,6 +1174,38 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if let Some(port) = cfg.marker_port {
         updater::set_marker_port(port);
         updater::marker_port()?;
+    }
+    // SR-B3: --seed-session and its options, --session-seq.
+    if cfg.seed_session.is_none() {
+        for (set, flag) in [
+            (cfg.startup_page.is_some(), "--startup-page"),
+            (cfg.resume_session_once, "--resume-session-once"),
+            (cfg.seed_exit.is_some(), "--seed-exit"),
+            (cfg.session_seq.is_some(), "--session-seq"),
+        ] {
+            if set {
+                return Err(format!("{flag} requires --seed-session"));
+            }
+        }
+    } else if cfg.session_seq.is_none() {
+        return Err("--seed-session requires --session-seq (a seeded sweep comes with SR-D1)".to_string());
+    }
+    if cfg.session_seq.is_some() {
+        for (set, flag) in [
+            (cfg.session_launch.is_some(), "--session-launch"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.classify.is_some(), "--classify"),
+            (cfg.profile_status.is_some(), "--profile-status"),
+            (cfg.relaunch.is_some(), "--relaunch"),
+            (cfg.prepare_only, "--prepare-only"),
+            (cfg.install_root.is_some(), "--install-root"),
+        ] {
+            if set {
+                return Err(format!("--session-seq cannot be combined with {flag}"));
+            }
+        }
     }
     if cfg.session_launch.is_some() {
         for (set, flag) in [
@@ -1943,7 +2021,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if cfg.custom_updater_inplace { None } else { cfg.custom_updater.as_deref() };
 
     // --- G3: the environment, printed once and written into every attempt ---
-    let env_src = if cfg.swap_test || cfg.session_launch.is_some() {
+    let env_src = if cfg.swap_test || cfg.session_launch.is_some() || cfg.session_seq.is_some() {
         env::UpdaterSource::None
     } else if let Some(ref p) = cfg.custom_updater {
         if cfg.custom_updater_inplace {
@@ -1972,6 +2050,22 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     if let Some(exits) = &cfg.session_launch {
         let dir = work.join(tagged(&cfg, "session-launch"));
         let code = session_launch::session_launch_test(&dir, &install_base_path, exits, cfg.session_urls)?;
+        if let Some(w) = probe_env().write_into(&dir) {
+            print!("{w}");
+        }
+        return Ok(code);
+    }
+
+    // --- SR-B3: a seeded profile and a launch sequence on it (no updater) ---
+    if let (Some(steps), Some(n)) = (&cfg.session_seq, cfg.seed_session) {
+        let dir = session_seq::first_free_dir(&work, &tagged(cfg, "session"));
+        let spec = session_seq::SeedSpec {
+            n,
+            startup_page: cfg.startup_page.unwrap_or(3),
+            resume_session_once: cfg.resume_session_once,
+            exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
+        };
+        let code = session_seq::session_seq(&dir, &install_base_path, &to_base, &from_label, &to_label, &spec, steps)?;
         if let Some(w) = probe_env().write_into(&dir) {
             print!("{w}");
         }
@@ -4545,6 +4639,35 @@ fn parse_args() -> Result<Option<Config>, String> {
                     return Err("--session-launch requires at least one exit mode".to_string());
                 }
                 cfg.session_launch = Some(exits);
+            }
+            "--seed-session" => {
+                let v = next_val(&mut args, "--seed-session")?;
+                let n: usize = v.parse().map_err(|_| format!("bad --seed-session {v:?}"))?;
+                if n == 0 {
+                    return Err("--seed-session: at least 1 URL".to_string());
+                }
+                cfg.seed_session = Some(n);
+            }
+            "--startup-page" => {
+                let v = next_val(&mut args, "--startup-page")?;
+                let page: i64 = v.parse().map_err(|_| format!("bad --startup-page {v:?}"))?;
+                if !(0..=3).contains(&page) {
+                    return Err(format!("--startup-page {page}: 0 (blank), 1 (home), 2 (last page visited, legacy) or 3 (restore)"));
+                }
+                cfg.startup_page = Some(page);
+            }
+            "--resume-session-once" => cfg.resume_session_once = true,
+            "--seed-exit" => {
+                let v = next_val(&mut args, "--seed-exit")?;
+                cfg.seed_exit = Some(match v.as_str() {
+                    "clean" => session_launch::SessionExit::Clean,
+                    "kill" => session_launch::SessionExit::KillAfterWrite,
+                    _ => return Err(format!("--seed-exit {v:?}: clean or kill")),
+                });
+            }
+            "--session-seq" => {
+                let v = next_val(&mut args, "--session-seq")?;
+                cfg.session_seq = Some(session_seq::SeqStep::parse_list(&v).map_err(|e| format!("--session-seq: {e}"))?);
             }
             "--session-urls" => {
                 let v = next_val(&mut args, "--session-urls")?;
