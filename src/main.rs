@@ -10,6 +10,7 @@ mod mozilla;
 mod profile;
 mod scanner;
 mod session;
+mod session_launch;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -400,6 +401,13 @@ struct Config {
     session_report: Option<PathBuf>,
     /// Hidden `--mozlz4 decode|encode <IN> <OUT>` / `--mozlz4 check <PATH>...`.
     mozlz4: Option<(String, Vec<PathBuf>)>,
+    /// `--session-launch <EXIT>[,<EXIT>...]` (SR-B2): one session launch of the
+    /// FROM tree per exit mode (`clean`, `kill`, `wait<secs>`, `+headless`).
+    session_launch: Option<Vec<(session_launch::SessionExit, bool)>>,
+    /// `--session-urls <N>` (SR-B2): marker URLs per session launch (default 3).
+    session_urls: usize,
+    /// `--marker-port <P>` (SR-B2): fixed port for the loopback marker listener.
+    marker_port: Option<u16>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
     /// `install/` open (GENERIC_READ, FILE_SHARE_READ) for this long.
     scanner: Option<u64>,
@@ -508,6 +516,9 @@ impl Default for Config {
             scan_logs: Vec::new(),
             session_report: None,
             mozlz4: None,
+            session_launch: None,
+            session_urls: 3,
+            marker_port: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
             scanner_retry: 0,
@@ -1051,6 +1062,32 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           (/bug1681745-repro/session/, any host and port); the
                           expected set is DIR's (or its parent's)
                           session-seed.txt, else the largest set in any file.
+    --session-launch <EXIT>[,<EXIT>...]  (SR-B2) Copy the --from build to
+                          work/[<tag>-]session-launch/install and launch it once
+                          per EXIT on a fresh profile (profile-<i>-<exit>/) with
+                          --session-urls marker URLs (default 3; one tab each,
+                          http://127.0.0.1:<port>/bug1681745-repro/session/
+                          <dir>/<i>, titled `seed <i>`). Visible
+                          (--wait-for-browser; the windows appear on the
+                          desktop and the harness closes them) unless
+                          +headless. EXIT: clean (WM_CLOSE to the browser
+                          window 2 s after the first recovery.jsonlz4 write,
+                          30 s for the exit), kill (kill the tree once
+                          recovery.jsonlz4 holds the URLs), wait<secs> (kill
+                          after that long). Test-speed prefs are appended to
+                          user.js (2 s save interval, also when idle; no close
+                          prompts; first-run pages off; console on stdout, to
+                          console-<i>-<exit>.txt). Prints the marker hits, the
+                          timings, the checks (hits, clean: exit 0 +
+                          sessionstore.jsonlz4 with the URLs + clean
+                          checkpoints; kill: recovery.jsonlz4 with the URLs,
+                          no sessionstore.jsonlz4, crash checkpoints; no
+                          process left) and each profile's --session-report;
+                          writes session-launch.txt. Exit 0 if every check holds.
+    --marker-port <P>     Bind the loopback marker listener (O13 / session
+                          markers) on port P instead of an ephemeral port
+                          (error if taken), so a later invocation can serve
+                          URLs seeded by an earlier one.
     --relaunch <RUN>      Relaunch <RUN>/install on a copy of <RUN>/ffprofile
                           (in work/relaunch-probe/, so the run's stamp is kept)
                           and print the verdict (LOCKOUT / STARTED / ...), then
@@ -1086,6 +1123,27 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if let Some((mode, paths)) = &cfg.mozlz4 {
         return session::mozlz4_cmd(mode, paths);
+    }
+    // --marker-port (SR-B2): bind now, so a taken port fails before any work.
+    if let Some(port) = cfg.marker_port {
+        updater::set_marker_port(port);
+        updater::marker_port()?;
+    }
+    if cfg.session_launch.is_some() {
+        for (set, flag) in [
+            (cfg.swap_test, "--swap-test"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.classify.is_some(), "--classify"),
+            (cfg.profile_status.is_some(), "--profile-status"),
+            (cfg.relaunch.is_some(), "--relaunch"),
+            (cfg.prepare_only, "--prepare-only"),
+            (cfg.install_root.is_some(), "--install-root"),
+        ] {
+            if set {
+                return Err(format!("--session-launch cannot be combined with {flag}"));
+            }
+        }
     }
     if !mozilla::VALID_PLATFORMS.contains(&cfg.platform.as_str()) {
         return Err(format!(
@@ -1885,7 +1943,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         if cfg.custom_updater_inplace { None } else { cfg.custom_updater.as_deref() };
 
     // --- G3: the environment, printed once and written into every attempt ---
-    let env_src = if cfg.swap_test {
+    let env_src = if cfg.swap_test || cfg.session_launch.is_some() {
         env::UpdaterSource::None
     } else if let Some(ref p) = cfg.custom_updater {
         if cfg.custom_updater_inplace {
@@ -1905,6 +1963,16 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         let swap = work.join(tagged(&cfg, "swap"));
         let code = swap_test(&swap, &install_base_path, &to_base, &expected)?;
         if let Some(w) = probe_env().write_into(&swap) {
+            print!("{w}");
+        }
+        return Ok(code);
+    }
+
+    // --- SR-B2: session launches of the FROM tree (no updater, no race) ---
+    if let Some(exits) = &cfg.session_launch {
+        let dir = work.join(tagged(&cfg, "session-launch"));
+        let code = session_launch::session_launch_test(&dir, &install_base_path, exits, cfg.session_urls)?;
+        if let Some(w) = probe_env().write_into(&dir) {
             print!("{w}");
         }
         return Ok(code);
@@ -4459,6 +4527,37 @@ fn parse_args() -> Result<Option<Config>, String> {
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): relaunch <run-dir>/install on a copy of <run-dir>/ffprofile.
             "--relaunch" => cfg.relaunch = Some(PathBuf::from(next_val(&mut args, "--relaunch")?)),
             "--swap-test" => cfg.swap_test = true,
+            "--session-launch" => {
+                let v = next_val(&mut args, "--session-launch")?;
+                let mut exits = Vec::new();
+                for item in v.split(',').filter(|s| !s.is_empty()) {
+                    let (mode, headless) = match item.strip_suffix("+headless") {
+                        Some(m) => (m, true),
+                        None => (item, false),
+                    };
+                    let exit = session_launch::SessionExit::parse(mode).map_err(|e| format!("--session-launch: {e}"))?;
+                    if headless && exit == session_launch::SessionExit::Clean {
+                        return Err("--session-launch: clean+headless: a clean exit needs a window (WM_CLOSE)".to_string());
+                    }
+                    exits.push((exit, !headless));
+                }
+                if exits.is_empty() {
+                    return Err("--session-launch requires at least one exit mode".to_string());
+                }
+                cfg.session_launch = Some(exits);
+            }
+            "--session-urls" => {
+                let v = next_val(&mut args, "--session-urls")?;
+                cfg.session_urls = v.parse().map_err(|_| format!("bad --session-urls {v:?}"))?;
+            }
+            "--marker-port" => {
+                let v = next_val(&mut args, "--marker-port")?;
+                let port: u16 = v.parse().map_err(|_| format!("bad --marker-port {v:?}"))?;
+                if port == 0 {
+                    return Err("--marker-port: 0 is the default (an ephemeral port); give a fixed port".to_string());
+                }
+                cfg.marker_port = Some(port);
+            }
             "--relaunch-check" => cfg.relaunch_check = true,
             "--relaunch-visible" => cfg.relaunch_visible = true,
             "--callback-remote" => cfg.callback_remote = true,

@@ -1,0 +1,651 @@
+//! SR-B2: a Firefox launch for session-restore tests. `session_launch`
+//! starts `install\firefox.exe` on a profile (built like
+//! `updater::relaunch_on_profile_ui`: `--new-instance --profile`,
+//! `MOZ_NO_REMOTE=1`, message boxes closed, the tree killed and its startup
+//! registrations removed afterwards) with session-marker URLs on the command
+//! line (one tab each), waits until it has settled (every expected marker
+//! request arrived, or 20 s), and ends it:
+//! - `Clean`: `WM_CLOSE` to each visible `MozillaWindowClass` window (the
+//!   last-window close = quit, a real clean shutdown), wait 30 s for the exit;
+//! - `KillAfterWrite`: wait until `sessionstore-backups/recovery.jsonlz4` was
+//!   written after the start (holding the URLs), then kill the tree (a crash,
+//!   as far as session restore can tell: no `final-state-write-complete`);
+//! - `Wait(d)`: kill after `d` (a tree that never settles).
+//!
+//! Session markers are the harness's loopback listener (`updater::marker`),
+//! path `/bug1681745-repro/session/<run>/<i>`, page title `seed <i>`;
+//! `--marker-port` fixes its port. The test-speed prefs (`SESSION_USER_JS`)
+//! go to `user.js`, never the prefs under test.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::session::{self, seed_path, ExpectedSeed, ProfileSessions, SEED_PATH_PREFIX};
+use crate::updater;
+
+/// "Settled" = every expected marker hit arrived, or this long.
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// `Clean`: close this long after the first recovery write (a window closed
+/// during startup, before that write, hung in shutdown in the first SR-B2
+/// run: `profile-before-change` reached, no exit in 30 s).
+const CLOSE_AFTER_WRITE: Duration = Duration::from_secs(2);
+/// `Clean`: wait for the exit after `WM_CLOSE`, then kill.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `Clean`: re-post `WM_CLOSE` if a window is still there after this.
+const CLOSE_REPOST: Duration = Duration::from_secs(10);
+/// `Clean`: no browser window this long after settling: give up (kill).
+const NO_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// `KillAfterWrite`: longest wait for the recovery write.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// After the exit: wait for the tree's other processes (content processes) to go.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// First line of `SESSION_USER_JS` (also the marker that it is present).
+const SESSION_USER_JS_HEAD: &str = "// SR-B2 session-test prefs (bug1681745-repro).";
+
+/// Test-speed and test-hygiene prefs appended to `user.js` for session
+/// launches (SR-B2 step 3). Never the prefs under test (`browser.startup.page`,
+/// `resume_session_once`, `resume_from_crash`, `upgradeBackup.*`).
+/// - Write every 2 s, also after 180 s without user input (`interval.idle`
+///   is 1 h by default, SR-A1).
+/// - Restore every tab at once (each one then requests its marker URL).
+/// - No close / quit prompts (a `WM_CLOSE` on a 3-tab window must quit).
+/// - Chrome console and `dump()` on stdout, with the SessionStore logger's
+///   debug lines on the dump appender (`SessionLogger.sys.mjs:23-24`).
+/// - First-run pages off: about:welcome (the `startup.homepage_welcome_url`
+///   of a new profile), the privacy notice tab (`datareporting.policy.
+///   firstRunURL`) and the Terms of Use modal (`termsofuse.bypassNotification`,
+///   false in official builds). The upgrade "What's new" page
+///   (`startup.homepage_override_url`) is left alone: realistic, and it only
+///   adds an unseeded tab.
+pub const SESSION_USER_JS: &str = "// SR-B2 session-test prefs (bug1681745-repro).\r\n\
+user_pref(\"browser.sessionstore.interval\", 2000);\r\n\
+user_pref(\"browser.sessionstore.interval.idle\", 2000);\r\n\
+user_pref(\"browser.sessionstore.restore_on_demand\", false);\r\n\
+user_pref(\"browser.tabs.warnOnClose\", false);\r\n\
+user_pref(\"browser.warnOnQuit\", false);\r\n\
+user_pref(\"browser.warnOnQuitShortcut\", false);\r\n\
+user_pref(\"devtools.console.stdout.chrome\", true);\r\n\
+user_pref(\"browser.dom.window.dump.enabled\", true);\r\n\
+user_pref(\"browser.sessionstore.loglevel\", \"Debug\");\r\n\
+user_pref(\"browser.sessionstore.log.appender.dump\", \"Debug\");\r\n\
+user_pref(\"browser.aboutwelcome.enabled\", false);\r\n\
+user_pref(\"startup.homepage_welcome_url\", \"\");\r\n\
+user_pref(\"startup.homepage_welcome_url.additional\", \"\");\r\n\
+user_pref(\"datareporting.policy.firstRunURL\", \"\");\r\n\
+user_pref(\"termsofuse.bypassNotification\", true);\r\n";
+
+/// Append `SESSION_USER_JS` to `profile/user.js` unless it is there already.
+pub fn ensure_session_user_js(profile: &Path) -> Result<(), String> {
+    let path = profile.join("user.js");
+    let mut js = fs::read_to_string(&path).unwrap_or_default();
+    if js.contains(SESSION_USER_JS_HEAD) {
+        return Ok(());
+    }
+    if !js.is_empty() && !js.ends_with('\n') {
+        js.push_str("\r\n");
+    }
+    js.push_str(SESSION_USER_JS);
+    fs::write(&path, js).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// The pref names `SESSION_USER_JS` sets.
+pub fn session_user_js_prefs() -> Vec<&'static str> {
+    SESSION_USER_JS
+        .lines()
+        .filter_map(|l| l.strip_prefix("user_pref(\""))
+        .filter_map(|l| l.split('"').next())
+        .collect()
+}
+
+/// A fresh harness profile (`updater::new_harness_profile`) with the session prefs.
+pub fn new_session_profile(profile: &Path) -> Result<(), String> {
+    updater::new_harness_profile(profile)?;
+    ensure_session_user_js(profile)
+}
+
+/// `n` session-marker URLs for `run`: `http://127.0.0.1:<port>/bug1681745-repro/session/<run>/<i>`.
+pub fn session_urls(run: &str, n: usize) -> Result<Vec<String>, String> {
+    let port = updater::marker_port()?;
+    Ok((1..=n).map(|i| format!("http://127.0.0.1:{port}{SEED_PATH_PREFIX}{run}/{i}")).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionExit {
+    Clean,
+    KillAfterWrite,
+    Wait(Duration),
+}
+
+impl SessionExit {
+    /// `clean`, `kill` (KillAfterWrite) or `wait<secs>`.
+    pub fn parse(s: &str) -> Result<SessionExit, String> {
+        match s {
+            "clean" => Ok(SessionExit::Clean),
+            "kill" => Ok(SessionExit::KillAfterWrite),
+            _ => match s.strip_prefix("wait").map(str::parse::<u64>) {
+                Some(Ok(secs)) => Ok(SessionExit::Wait(Duration::from_secs(secs))),
+                _ => Err(format!("unknown session exit '{s}' (clean, kill, wait<secs>)")),
+            },
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            SessionExit::Clean => "clean".to_string(),
+            SessionExit::KillAfterWrite => "kill".to_string(),
+            SessionExit::Wait(d) => format!("wait{}", d.as_secs()),
+        }
+    }
+}
+
+/// One session-marker request during the launch.
+pub struct SessionHit {
+    /// Milliseconds from the launch.
+    pub ms: u64,
+    pub path: String,
+    pub owner: String,
+}
+
+/// What a session launch did.
+pub struct SessionLaunch {
+    pub label: String,
+    pub exit_mode: SessionExit,
+    pub visible: bool,
+    pub urls: Vec<String>,
+    /// Exit code of the launched process; `None` if the harness killed it.
+    pub exit: Option<i32>,
+    /// The harness killed the tree (`KillAfterWrite`, `Wait`, or a failed clean exit).
+    pub killed: bool,
+    /// Every expected hit arrived at (ms); `None` = settled by the 20 s timeout.
+    pub settled_ms: Option<u64>,
+    pub hits: Vec<SessionHit>,
+    /// `Clean`: `WM_CLOSE` posted at (ms), to how many windows, re-posted.
+    pub close_ms: Option<u64>,
+    pub closed_windows: usize,
+    pub close_reposted: bool,
+    /// The launched process exited (or was killed) at (ms).
+    pub end_ms: u64,
+    /// `Clean`: the process did not exit by itself (killed) or no window was found.
+    pub clean_exit_failed: Option<String>,
+    /// `sessionstore.jsonlz4` written after the launch.
+    pub clean_written: bool,
+    /// `recovery.jsonlz4` written after the launch (holding the URLs) at (ms),
+    /// first seen by the poll (every 100 ms).
+    pub recovery_ms: Option<u64>,
+    pub recovery_written: bool,
+    /// Visible Gecko top-level windows seen (`class: title`).
+    pub windows: Vec<String>,
+    /// Message boxes seen (then closed).
+    pub dialogs: Vec<String>,
+    pub crashreporter: bool,
+    pub console: PathBuf,
+    pub console_lines: usize,
+    /// Console lines mentioning SessionStore / SessionFile / SessionStartup / SessionWriter.
+    pub session_lines: usize,
+    /// Processes still running from the install dir after the cleanup.
+    pub leftover: Vec<String>,
+    /// Processes that were still running from the install dir after the
+    /// launched process's exit (before the harness cleanup).
+    pub drained: Vec<String>,
+}
+
+impl SessionLaunch {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let exit = match self.exit {
+            Some(c) => format!("exit {c}"),
+            None if self.killed => "killed by the harness".to_string(),
+            None => "exit code unknown".to_string(),
+        };
+        let _ = writeln!(
+            s,
+            "session launch [{}] ({}, exit mode {}): {exit}, ended at {} ms",
+            self.label,
+            if self.visible { "visible" } else { "headless" },
+            self.exit_mode.label(),
+            self.end_ms
+        );
+        let expected: BTreeSet<String> = self.urls.iter().filter_map(|u| seed_path(u)).collect();
+        let got: BTreeSet<&str> = self.hits.iter().map(|h| h.path.as_str()).filter(|p| expected.contains(*p)).collect();
+        let _ = writeln!(
+            s,
+            "  settled: {}",
+            match self.settled_ms {
+                Some(ms) => format!("{ms} ms (every expected marker hit arrived)"),
+                None => format!("by the {} s timeout", SETTLE_TIMEOUT.as_secs()),
+            }
+        );
+        let _ = writeln!(s, "  marker hits: {}/{} expected URL(s), {} request(s)", got.len(), expected.len(), self.hits.len());
+        for h in &self.hits {
+            let _ = writeln!(s, "    +{} ms {} ({})", h.ms, h.path, h.owner);
+        }
+        if let Some(ms) = self.close_ms {
+            let _ = writeln!(
+                s,
+                "  WM_CLOSE at {ms} ms to {} window(s){}; close -> exit {} ms",
+                self.closed_windows,
+                if self.close_reposted { " (re-posted)" } else { "" },
+                self.end_ms.saturating_sub(ms)
+            );
+        }
+        if let Some(f) = &self.clean_exit_failed {
+            let _ = writeln!(s, "  clean exit failed: {f}");
+        }
+        let _ = writeln!(
+            s,
+            "  sessionstore.jsonlz4 written after the launch: {}",
+            if self.clean_written { "yes" } else { "no" }
+        );
+        let _ = writeln!(
+            s,
+            "  recovery.jsonlz4 written after the launch: {}",
+            match (self.recovery_written, self.recovery_ms) {
+                (_, Some(ms)) => format!("yes, with the URLs, first seen at {ms} ms"),
+                (true, None) => "yes".to_string(),
+                (false, _) => "no".to_string(),
+            }
+        );
+        let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
+        if !self.dialogs.is_empty() {
+            let _ = writeln!(s, "  message boxes (closed): {}", self.dialogs.join("; "));
+        }
+        if self.crashreporter {
+            let _ = writeln!(s, "  crashreporter.exe seen");
+        }
+        let _ = writeln!(
+            s,
+            "  console: {} ({} line(s), {} mentioning SessionStore/SessionFile/SessionStartup/SessionWriter)",
+            self.console.display(),
+            self.console_lines,
+            self.session_lines
+        );
+        if !self.drained.is_empty() {
+            let _ = writeln!(s, "  still running {} s after the exit (then killed): {}", DRAIN_TIMEOUT.as_secs(), self.drained.join(", "));
+        }
+        let _ = writeln!(
+            s,
+            "  processes left from the tree after the cleanup: {}",
+            if self.leftover.is_empty() { "none".to_string() } else { self.leftover.join(", ") }
+        );
+        s
+    }
+
+    /// The expected seeded paths all hit.
+    pub fn all_hit(&self) -> bool {
+        let expected: BTreeSet<String> = self.urls.iter().filter_map(|u| seed_path(u)).collect();
+        expected.iter().all(|p| self.hits.iter().any(|h| &h.path == p))
+    }
+}
+
+fn written_since(path: &Path, since: SystemTime) -> bool {
+    fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t >= since)
+}
+
+/// The seeded paths of a session file's open tabs, if it decodes.
+fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
+    let data = fs::read(path).ok()?;
+    let json = session::mozlz4_decode(&data).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    Some(session::summarize(&v).state.seeded())
+}
+
+/// Launch `install\firefox.exe` on `profile` with `urls` (one tab each) and
+/// end it as `exit` says (module doc). `visible` = `--wait-for-browser`
+/// instead of `--headless` (`Clean` needs a window: refused headless).
+/// `label` names the console file, `<profile's parent>/console-<label>.txt`.
+/// `SESSION_USER_JS` is added to the profile's `user.js` if missing.
+pub fn session_launch(
+    install: &Path,
+    profile: &Path,
+    urls: &[String],
+    exit: SessionExit,
+    visible: bool,
+    label: &str,
+    extra_args: &[&str],
+) -> Result<SessionLaunch, String> {
+    if exit == SessionExit::Clean && !visible {
+        return Err("a clean exit needs a visible launch (WM_CLOSE on its window)".to_string());
+    }
+    let firefox = install.join("firefox.exe");
+    if !firefox.exists() {
+        return Err(format!("{} does not exist", firefox.display()));
+    }
+    ensure_session_user_js(profile)?;
+    let console = profile.parent().unwrap_or(profile).join(format!("console-{label}.txt"));
+    let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
+    let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
+    let expected: BTreeSet<String> = urls.iter().filter_map(|u| seed_path(u)).collect();
+    let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
+    let clean = profile.join("sessionstore.jsonlz4");
+
+    let mut cmd = Command::new(&firefox);
+    cmd.current_dir(install)
+        .arg(if visible { "--wait-for-browser" } else { "--headless" })
+        .args(["--new-instance", "--profile", &profile.to_string_lossy()])
+        .args(extra_args)
+        .args(urls)
+        .env("MOZ_NO_REMOTE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    // Marker port first (a `--marker-port` bind error must not leave a Firefox behind).
+    updater::marker_port()?;
+    let start_sys = SystemTime::now();
+    let start = Instant::now();
+    let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;
+    let pid = proc.id();
+    let ms = |t: Instant| t.saturating_duration_since(start).as_millis() as u64;
+
+    let mut settled_ms: Option<u64> = None;
+    let mut close_at: Option<Instant> = None;
+    let mut closed_windows = 0usize;
+    let mut close_reposted = false;
+    let mut clean_exit_failed: Option<String> = None;
+    let mut recovery_ms: Option<u64> = None;
+    let mut windows: Vec<String> = Vec::new();
+    let mut dialogs: Vec<String> = Vec::new();
+    let mut killed = false;
+    let code = loop {
+        match proc.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(start);
+        if let Some((hwnd, t)) = updater::find_dialog(pid) {
+            if !dialogs.contains(&t) {
+                dialogs.push(t);
+            }
+            updater::close_dialog(hwnd);
+        }
+        let moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
+        for (_, class, title) in &moz {
+            let w = format!("{class}: {title}");
+            if !title.trim().is_empty() && !windows.contains(&w) {
+                windows.push(w);
+            }
+        }
+        if settled_ms.is_none() && !expected.is_empty() {
+            let hits = updater::marker_hits(SEED_PATH_PREFIX, start);
+            if expected.iter().all(|p| hits.iter().any(|h| &h.path == p)) {
+                settled_ms = Some(ms(now));
+            }
+        }
+        let settled = settled_ms.is_some() || elapsed >= SETTLE_TIMEOUT;
+        if recovery_ms.is_none()
+            && written_since(&recovery, start_sys)
+            && (expected.is_empty() || seeded_in(&recovery).is_some_and(|s| expected.is_subset(&s)))
+        {
+            recovery_ms = Some(ms(now));
+        }
+        let mut kill = false;
+        match exit {
+            SessionExit::Clean => {
+                // Settled, then the first recovery write (+ CLOSE_AFTER_WRITE), or 20 s.
+                let ready = settled
+                    && (recovery_ms.is_some_and(|w| ms(now) >= w + CLOSE_AFTER_WRITE.as_millis() as u64)
+                        || elapsed >= SETTLE_TIMEOUT);
+                let browser: Vec<usize> =
+                    moz.iter().filter(|(_, class, _)| class == "MozillaWindowClass").map(|(h, _, _)| *h).collect();
+                match close_at {
+                    None if ready && !browser.is_empty() => {
+                        for h in &browser {
+                            updater::close_dialog(*h);
+                        }
+                        closed_windows = browser.len();
+                        close_at = Some(now);
+                    }
+                    None if ready && elapsed >= SETTLE_TIMEOUT + NO_WINDOW_TIMEOUT => {
+                        clean_exit_failed = Some("no browser window to close".to_string());
+                        kill = true;
+                    }
+                    None => {}
+                    Some(at) => {
+                        let since = now.duration_since(at);
+                        if since >= CLOSE_TIMEOUT {
+                            clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            kill = true;
+                        } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
+                            for h in &browser {
+                                updater::close_dialog(*h);
+                            }
+                            close_reposted = true;
+                        }
+                    }
+                }
+            }
+            SessionExit::KillAfterWrite => kill = recovery_ms.is_some() || elapsed >= WRITE_TIMEOUT,
+            SessionExit::Wait(d) => kill = elapsed >= d,
+        }
+        if kill {
+            updater::kill_tree(pid);
+            let _ = proc.wait();
+            killed = true;
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let end_ms = ms(Instant::now());
+    // A clean exit: let the content processes go by themselves first.
+    let mut drained = Vec::new();
+    if !killed {
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        loop {
+            drained = processes_in(install);
+            if drained.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let crashreporter = updater::kill_firefox_in(install);
+    updater::cleanup_firefox_registrations(install);
+    let mut leftover = processes_in(install);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !leftover.is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        leftover = processes_in(install);
+    }
+
+    let hits = updater::marker_hits(SEED_PATH_PREFIX, start)
+        .into_iter()
+        .map(|h| SessionHit { ms: ms(h.at), path: h.path, owner: h.owner })
+        .collect();
+    let text = fs::read(&console).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let console_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let session_lines = text
+        .lines()
+        .filter(|l| ["SessionStore", "SessionFile", "SessionStartup", "SessionWriter"].iter().any(|k| l.contains(k)))
+        .count();
+    Ok(SessionLaunch {
+        label: label.to_string(),
+        exit_mode: exit,
+        visible,
+        urls: urls.to_vec(),
+        exit: code,
+        killed,
+        settled_ms,
+        hits,
+        close_ms: close_at.map(ms),
+        closed_windows,
+        close_reposted,
+        end_ms,
+        clean_exit_failed,
+        clean_written: written_since(&clean, start_sys),
+        recovery_ms,
+        recovery_written: written_since(&recovery, start_sys),
+        windows,
+        dialogs,
+        crashreporter,
+        console,
+        console_lines,
+        session_lines,
+        leftover,
+        drained,
+    })
+}
+
+/// Processes whose image is under `dir` ("name (pid N)"), none killed.
+fn processes_in(dir: &Path) -> Vec<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut prefix = dir.to_string_lossy().to_lowercase();
+    if !prefix.ends_with('\\') {
+        prefix.push('\\');
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
+                if !h.is_null() {
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
+                        && OsString::from_wide(&buf[..len as usize]).to_string_lossy().to_lowercase().starts_with(&prefix)
+                    {
+                        let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                        out.push(format!("{} (pid {})", String::from_utf16_lossy(&e.szExeFile[..n]), e.th32ProcessID));
+                    }
+                    CloseHandle(h);
+                }
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// Which of `SESSION_USER_JS`'s prefs `prefs.js` holds (SR-B2 step 5:
+/// "user.js prefs are copied into prefs.js").
+fn user_js_in_prefs(profile: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+    let prefs = session::PrefsFile::read(&profile.join("prefs.js"));
+    session_user_js_prefs().into_iter().partition(|p| prefs.raw(p).is_some())
+}
+
+/// `--session-launch <EXIT>[,<EXIT>...]` (SR-B2): copy the FROM tree to
+/// `<dir>/install`, then one launch per exit mode, each on a fresh session
+/// profile `<dir>/profile-<i>-<exit>/` with `n` marker URLs. Checks per mode
+/// (the SR-B2 acceptance), `session-launch.txt`; exit 0 if every check holds.
+pub fn session_launch_test(
+    dir: &Path,
+    from_base: &Path,
+    exits: &[(SessionExit, bool)],
+    n: usize,
+) -> Result<std::process::ExitCode, String> {
+    println!("\n== Session launches (SR-B2) in {} ==", dir.display());
+    updater::remove_tree_retry(dir)?;
+    let install = dir.join("install");
+    updater::copy_tree(from_base, &install)?;
+    let run = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let urls = session_urls(&run, n)?;
+    let mut out = String::new();
+    let mut log = |s: String| {
+        print!("{s}");
+        out.push_str(&s);
+    };
+    log(format!(
+        "install: {} (copy of {})\nmarker port: {}\nURLs:\n{}",
+        install.display(),
+        from_base.display(),
+        updater::marker_port()?,
+        urls.iter().map(|u| format!("  {u}\n")).collect::<String>()
+    ));
+    let expected = ExpectedSeed {
+        paths: urls.iter().filter_map(|u| seed_path(u)).collect(),
+        source: "the launch's URLs".to_string(),
+    };
+    let mut pass = true;
+    let mut prefs_fact: Option<String> = None;
+    for (i, (exit, visible)) in exits.iter().enumerate() {
+        let label = format!("{}-{}{}", i + 1, exit.label(), if *visible { "" } else { "-headless" });
+        let profile = dir.join(format!("profile-{label}"));
+        new_session_profile(&profile)?;
+        log(format!("\n[{}] {} launch, exit {} on {}\n", i + 1, if *visible { "visible" } else { "headless" }, exit.label(), profile.display()));
+        let r = session_launch(&install, &profile, &urls, *exit, *visible, &label, &[])?;
+        log(r.render());
+        let ps = ProfileSessions::read(&profile);
+        let file_seeded = |key: &str| {
+            ps.files
+                .iter()
+                .find(|f| f.key == key)
+                .and_then(|f| f.summary.as_ref().ok())
+                .map(|s| s.state.seeded())
+                .unwrap_or_default()
+        };
+        let crashed = ps.checkpoints.as_ref().map(|c| c.crashed());
+        let mut checks: Vec<(String, bool)> = Vec::new();
+        checks.push((format!("{} marker hit(s) of {}", r.hits.iter().filter(|h| expected.paths.contains(&h.path)).count(), n), r.all_hit()));
+        match exit {
+            SessionExit::Clean => {
+                checks.push(("exit 0".to_string(), r.exit == Some(0) && r.clean_exit_failed.is_none()));
+                checks.push((
+                    "sessionstore.jsonlz4 written after the launch, holding every URL".to_string(),
+                    r.clean_written && expected.paths.is_subset(&file_seeded("clean")),
+                ));
+                checks.push((
+                    "sessionCheckpoints.json: clean exit (final-state-write-complete)".to_string(),
+                    crashed == Some(false),
+                ));
+            }
+            SessionExit::KillAfterWrite => {
+                checks.push((
+                    "recovery.jsonlz4 written after the launch, holding every URL".to_string(),
+                    r.recovery_ms.is_some() && expected.paths.is_subset(&file_seeded("recovery")),
+                ));
+                checks.push(("no sessionstore.jsonlz4".to_string(), !profile.join("sessionstore.jsonlz4").exists()));
+                checks.push((
+                    "sessionCheckpoints.json: crash (no final-state-write-complete)".to_string(),
+                    crashed == Some(true),
+                ));
+            }
+            SessionExit::Wait(_) => {}
+        }
+        checks.push(("no process left from the tree".to_string(), r.leftover.is_empty()));
+        let mut c = String::from("  checks:\n");
+        for (what, ok) in &checks {
+            let _ = writeln!(c, "    [{}] {what}", if *ok { "ok" } else { "FAIL" });
+            pass &= ok;
+        }
+        log(c);
+        if prefs_fact.is_none() && profile.join("prefs.js").exists() {
+            let (inp, missing) = user_js_in_prefs(&profile);
+            prefs_fact = Some(format!(
+                "user.js -> prefs.js (after launch {}): {} of {} SESSION_USER_JS prefs in prefs.js{}\n",
+                i + 1,
+                inp.len(),
+                inp.len() + missing.len(),
+                if missing.is_empty() { String::new() } else { format!(" (missing: {})", missing.join(", ")) }
+            ));
+            log(format!("  {}", prefs_fact.as_deref().unwrap_or("")));
+        }
+        log(ps.report(&expected).lines().map(|l| format!("  {l}\n")).collect());
+    }
+    log(format!("\nSession launches: {}\n", if pass { "PASS" } else { "FAIL" }));
+    let summary = dir.join("session-launch.txt");
+    fs::write(&summary, &out).map_err(|e| format!("write {}: {e}", summary.display()))?;
+    println!("Wrote {}", summary.display());
+    Ok(if pass { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE })
+}

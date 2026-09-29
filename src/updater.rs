@@ -3442,7 +3442,7 @@ fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Optio
 }
 
 /// `pid` followed by all its descendants (one Toolhelp snapshot).
-fn process_tree(pid: u32) -> Vec<u32> {
+pub(crate) fn process_tree(pid: u32) -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -3538,7 +3538,7 @@ pub fn resume_process(pid: u32) -> Result<usize, String> {
 /// Terminate `pid` and its descendants and wait (bounded, 5 s in all) until
 /// each one has exited: `TerminateProcess` is asynchronous, and a process's
 /// open file handles close only once it is gone (O6).
-fn kill_tree(pid: u32) {
+pub(crate) fn kill_tree(pid: u32) {
     let handles: Vec<_> = process_tree(pid).into_iter().filter_map(terminate_pid).collect();
     wait_exited(handles, Duration::from_secs(5));
 }
@@ -3656,7 +3656,7 @@ pub fn reap_processes_in(dir: &Path, limit: Duration) -> Vec<String> {
 
 /// A visible Win32 dialog (`#32770`, e.g. a `MessageBoxW`) owned by `pid` or
 /// one of its descendants: `(hwnd, "title: text of its child controls")`.
-fn find_dialog(pid: u32) -> Option<(usize, String)> {
+pub(crate) fn find_dialog(pid: u32) -> Option<(usize, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
@@ -3706,7 +3706,7 @@ fn find_dialog(pid: u32) -> Option<(usize, String)> {
     s.found
 }
 
-fn close_dialog(hwnd: usize) {
+pub(crate) fn close_dialog(hwnd: usize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     unsafe {
         PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_CLOSE, 0, 0);
@@ -3716,7 +3716,7 @@ fn close_dialog(hwnd: usize) {
 /// `--relaunch-visible` (G16, O5): visible top-level Gecko windows
 /// (`MozillaDialogClass` / `MozillaWindowClass`) owned by `pid` or one of its
 /// descendants: `(hwnd, class, title)`.
-fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
+pub(crate) fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -4244,6 +4244,14 @@ struct Marker {
 }
 
 static MARKER: std::sync::OnceLock<Result<Marker, String>> = std::sync::OnceLock::new();
+/// `--marker-port <P>` (SR-B2): the fixed port the marker binds (0 = ephemeral).
+static MARKER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// `--marker-port <P>` (SR-B2): bind `P` instead of an ephemeral port. Must
+/// be called before the first `marker()`.
+pub fn set_marker_port(port: u16) {
+    MARKER_PORT.store(port, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// A loopback HTTP listener (started once per harness process) that
 /// records every request with the owning process of the connection: a
@@ -4251,7 +4259,14 @@ static MARKER: std::sync::OnceLock<Result<Marker, String>> = std::sync::OnceLock
 fn marker() -> Result<&'static Marker, String> {
     MARKER
         .get_or_init(|| {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("marker listener: {e}"))?;
+            let want = MARKER_PORT.load(std::sync::atomic::Ordering::SeqCst);
+            let l = std::net::TcpListener::bind(("127.0.0.1", want)).map_err(|e| {
+                if want != 0 {
+                    format!("marker listener: --marker-port {want}: {e}")
+                } else {
+                    format!("marker listener: {e}")
+                }
+            })?;
             let port = l.local_addr().map_err(|e| format!("marker listener: {e}"))?.port();
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let h2 = hits.clone();
@@ -4285,7 +4300,7 @@ fn marker() -> Result<&'static Marker, String> {
                         let text = String::from_utf8_lossy(&buf);
                         let request = text.lines().next().unwrap_or("").to_string();
                         let path = request.split(' ').nth(1).unwrap_or("").to_string();
-                        let body = "<!DOCTYPE html><title>bug1681745-repro O13 marker</title>O13 marker";
+                        let body = marker_body(&path);
                         let _ = write!(
                             s,
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4299,6 +4314,51 @@ fn marker() -> Result<&'static Marker, String> {
         })
         .as_ref()
         .map_err(|e| e.clone())
+}
+
+/// The page served for `path`: a session marker (SR-B2,
+/// `/bug1681745-repro/session/<run>/<i>`) is titled `seed <i>`, anything
+/// else is the O13 marker.
+fn marker_body(path: &str) -> String {
+    match path.strip_prefix(crate::session::SEED_PATH_PREFIX) {
+        Some(rest) => {
+            let i = rest.split(['?', '#']).next().unwrap_or(rest).rsplit('/').next().unwrap_or("");
+            let i: String = i.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+            format!("<!DOCTYPE html><title>seed {i}</title>bug1681745-repro session marker {i}")
+        }
+        None => "<!DOCTYPE html><title>bug1681745-repro O13 marker</title>O13 marker".to_string(),
+    }
+}
+
+/// The marker listener's port (starts it if needed).
+pub fn marker_port() -> Result<u16, String> {
+    Ok(marker()?.port)
+}
+
+/// One marker request (SR-B2): when it arrived, its path, and the connecting
+/// process chain ("pid N name < ...").
+pub struct MarkerHit {
+    pub at: Instant,
+    pub path: String,
+    pub owner: String,
+}
+
+/// Marker requests since `since` whose path starts with `prefix`.
+pub fn marker_hits(prefix: &str, since: Instant) -> Vec<MarkerHit> {
+    let Ok(m) = marker() else { return Vec::new() };
+    let hits = m.hits.lock().unwrap();
+    hits.iter()
+        .filter(|h| h.at >= since && h.path.starts_with(prefix))
+        .map(|h| MarkerHit {
+            at: h.at,
+            path: h.path.clone(),
+            owner: if h.chain.is_empty() {
+                "owner unknown".to_string()
+            } else {
+                h.chain.iter().map(|(p, n)| format!("pid {p} {n}")).collect::<Vec<_>>().join(" < ")
+            },
+        })
+        .collect()
 }
 
 /// `http://127.0.0.1:<port>/bug1681745-repro/o13/<run>`.
@@ -4436,7 +4496,7 @@ fn process_entries() -> Vec<(u32, u32, String)> {
 
 /// Kill `firefox.exe` and `crashreporter.exe` processes whose image path is under `install_dir`.
 /// Returns `true` if a `crashreporter.exe` was found (indicates Firefox had a startup crash).
-fn kill_firefox_in(install_dir: &Path) -> bool {
+pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

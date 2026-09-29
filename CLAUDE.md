@@ -70,6 +70,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --n
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --no-stray --install-root Y:\i2b --fill-to firefox.exe --fill-slack 768K  # I2b: the 156 partial runs out at firefox.exe's draft (default target: one action early); with --stale-backup S restored
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -309,7 +310,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Ten modules; `main.rs` orchestrates the pipeline and the others are the
+Eleven modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -398,6 +399,22 @@ building blocks.
   `key(last)` = only in its `lastSessionState` / `HIDDEN` / `LOST` /
   `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
   from `session-seed.txt` else the largest seen). `--session-report`.
+- **`session_launch.rs`** — SR-B2: `session_launch(install, profile, urls,
+  exit, visible, label, extra_args)`, a launch built like
+  `relaunch_on_profile_ui` (`--wait-for-browser` or `--headless`,
+  `--new-instance --profile`, `MOZ_NO_REMOTE=1`, message boxes closed, then
+  `kill_firefox_in` + `cleanup_firefox_registrations`) with the marker URLs
+  on the command line (one tab each). "Settled" = every expected marker hit
+  (`updater::marker_hits`, path `/bug1681745-repro/session/<run>/<i>`, page
+  title `seed <i>`) or 20 s. `SessionExit::Clean` = `WM_CLOSE` to the
+  `MozillaWindowClass` windows 2 s after the first `recovery.jsonlz4` write
+  (a close during startup hung in shutdown), 30 s for the exit;
+  `KillAfterWrite` = `kill_tree` once `recovery.jsonlz4` holds the URLs;
+  `Wait(d)`. `SESSION_USER_JS` (appended to `user.js`: 2 s save interval also
+  when idle, `restore_on_demand` off, no close/quit prompts, chrome console +
+  SessionStore debug log on stdout, first-run pages off) never holds a pref
+  under test. Console in `<profile's parent>/console-<label>.txt`.
+  `--session-launch` (`session_launch_test`) is the acceptance driver.
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -534,6 +551,8 @@ work/swap/                     --swap-test tree, profile, swap-test.txt and
                                environment.txt (also written into work/interrupt*/
                                and the lock-test snapshot)
 work/relaunch-probe/           --relaunch profile copy
+work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), profile-<i>-<exit>/,
+                               console-<i>-<exit>.txt, session-launch.txt, environment.txt
 ```
 
 Every attempt survives as a snapshot, so `work/` grows with each sweep (~420 MB
