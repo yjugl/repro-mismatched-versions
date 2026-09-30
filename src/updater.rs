@@ -999,6 +999,8 @@ pub fn chain_step2(
     kill: Option<&KillAtDiscard>,
 ) -> Result<Outcome, String> {
     let install_dir = install_path(run_dir);
+    // SR-O6: the step's callback cannot update itself.
+    let _update_lock = crate::update_lock::hold(&install_dir);
     let patch_dir = run_dir.join("patch");
     remove_tree_retry(&patch_dir)?;
     fs::create_dir_all(&patch_dir).map_err(|e| format!("create patch dir: {e}"))?;
@@ -1305,6 +1307,8 @@ fn launch_during_update_inner(
     let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
     let profile_dir = run_dir.join("ffprofile");
+    // SR-O6: no Firefox of this attempt (stray, callback, seed) can update itself.
+    let _update_lock = crate::update_lock::hold(&install_dir);
 
     if run_dir.exists() {
         fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;
@@ -2797,6 +2801,7 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     }
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(profile_dir)?;
+    let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
     let mut proc = match firefox_command(&firefox, install_dir, profile_dir).spawn() {
         Ok(p) => p,
         Err(e) => return Ok(StartupCheck::SpawnFailed(e.to_string())),
@@ -2993,6 +2998,7 @@ pub fn relaunch_on_profile_ui(
         });
     }
 
+    let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
     let mut cmd = Command::new(&firefox);
     cmd.current_dir(install_dir)
         .arg(if visible { "--wait-for-browser" } else { "--headless" })
@@ -3153,6 +3159,7 @@ pub fn stamp_profile(
     linger: Duration,
 ) -> Result<Option<u64>, String> {
     let firefox = install_dir.join("firefox.exe");
+    let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
     let start = Instant::now();
     let mut proc = firefox_command(&firefox, install_dir, profile_dir)
         .spawn()
@@ -4855,6 +4862,8 @@ pub fn interrupt_update(
     let install_dir = run_dir.join("install");
     let patch_dir = run_dir.join("patch");
     let profile_dir = run_dir.join("ffprofile");
+    // SR-O6: the callback and the verify launch cannot update themselves.
+    let _update_lock = crate::update_lock::hold(&install_dir);
 
     if run_dir.exists() {
         fs::remove_dir_all(run_dir).map_err(|e| format!("clean {}: {e}", run_dir.display()))?;

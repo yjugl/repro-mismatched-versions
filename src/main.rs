@@ -17,6 +17,7 @@ mod session_seq;
 mod session_sweep;
 mod stray_session;
 mod uia;
+mod update_lock;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -412,6 +413,8 @@ struct Config {
     session_report: Option<PathBuf>,
     /// Hidden `--mozlz4 decode|encode <IN> <OUT>` / `--mozlz4 check <PATH>...`.
     mozlz4: Option<(String, Vec<PathBuf>)>,
+    /// Hidden `--update-lock-check [<INSTALL>...]` (SR-O6).
+    update_lock_check: Option<Vec<String>>,
     /// `--session-launch <EXIT>[,<EXIT>...]` (SR-B2): one session launch of the
     /// FROM tree per exit mode (`clean`, `kill`, `wait<secs>`, `+headless`).
     session_launch: Option<Vec<(session_launch::SessionExit, bool)>>,
@@ -553,6 +556,7 @@ impl Default for Config {
             scan_logs: Vec::new(),
             session_report: None,
             mozlz4: None,
+            update_lock_check: None,
             session_launch: None,
             session_urls: 3,
             marker_port: None,
@@ -1356,6 +1360,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if let Some((mode, paths)) = &cfg.mozlz4 {
         return session::mozlz4_cmd(mode, paths);
+    }
+    if let Some(paths) = &cfg.update_lock_check {
+        return Ok(ExitCode::from(update_lock::self_check(paths) as u8));
     }
     // --marker-port (SR-B2): bind now, so a taken port fails before any work.
     if let Some(port) = cfg.marker_port {
@@ -3340,6 +3347,8 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             };
             let run_name = tagged(cfg, &run_name);
             let run_dir = work.join(&run_name);
+            // SR-O6: held until the snapshot rename (which reaps a kept stray).
+            let _update_lock = update_lock::hold(&updater::install_path(&run_dir));
             println!("\n[{n}/{total}] delay={delay_label} iter={iter}");
 
             let mut outcome = updater::launch_during_update(
@@ -5036,6 +5045,16 @@ fn parse_args() -> Result<Option<Config>, String> {
                     return Err("--mozlz4 requires paths".to_string());
                 }
                 cfg.mozlz4 = Some((mode, paths));
+            }
+            // Hidden (not in USAGE, debugging, SR-O6): --update-lock-check [<INSTALL>...]:
+            // the computed install hashes against the registry's TaskBarIDs, and each
+            // path's update root.
+            "--update-lock-check" => {
+                let mut paths = Vec::new();
+                while let Some(p) = args.next_if(|a| !a.starts_with("--")) {
+                    paths.push(p);
+                }
+                cfg.update_lock_check = Some(paths);
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): profile verdict of <run-dir>/ffprofile against <run-dir>/install.
             "--profile-status" => {

@@ -321,7 +321,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Seventeen modules; `main.rs` orchestrates the pipeline and the others are the
+Eighteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -531,6 +531,21 @@ building blocks.
   `WM_CLOSE` (`WM_CLOSE` still if the click fails or the window stays 10 s),
   or the button of an `about:sessionrestore` browser window (title `Restore
   Session ...`), once; `--session-seq`'s `+click=<NAME>` (`SeqStep.click`).
+- **`update_lock.rs`** — SR-O6: **no harness-launched Firefox can check for,
+  download, stage or apply an application update.** `hold(install)` takes
+  Firefox's per-install update mutex (`parent.lock`, no sharing, in
+  `%ProgramData%\Mozilla-1de4eec8-...\updates\<hash>\`; hash = the
+  `TaskBarIDs` registry cache, else `city_hash64` of the UTF-16 path) and
+  keeps it until the guard drops (refcounted, per process); without it
+  `UpdateService` refuses the check, `#asyncInit` and staging. Held by every
+  sweep attempt (main loop, until the snapshot rename, and
+  `launch_during_update_inner` / `chain_step2` / `interrupt_update`: stray,
+  callback, seed) and by `relaunch_on_profile_ui`, `verify_startup`,
+  `stamp_profile`, `session_launch`; a pending update found there is
+  deleted, an update root it created is removed. Nothing is written into the
+  install tree (152+ updaters read `distribution/policies.json`) or the
+  profile. Hidden `--update-lock-check [<INSTALL>...]`: computed hashes vs
+  the registry's `TaskBarIDs`, and each path's update root.
 - **`docs/sr-vm/`** (PowerShell, not Rust) — SR1-prep, the SR1 / SR8 VM
   scripts: `Prepare-SrPayload.ps1` (host),
   `SrCommon.ps1` (dot-sourced: the guard `BUG1681745_VM=1` + VM model,

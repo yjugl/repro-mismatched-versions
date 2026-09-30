@@ -497,6 +497,8 @@ pub fn session_launch(
     let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
     let clean = profile.join("sessionstore.jsonlz4");
 
+    // SR-O6: this launch cannot check for, download, stage or apply an update.
+    let _update_lock = crate::update_lock::hold(install);
     let mut cmd = Command::new(&firefox);
     cmd.current_dir(install)
         .arg(if visible { "--wait-for-browser" } else { "--headless" })
