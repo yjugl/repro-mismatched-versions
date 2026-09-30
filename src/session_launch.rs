@@ -216,6 +216,9 @@ pub struct SessionLaunch {
     /// Processes that were still running from the install dir after the
     /// launched process's exit (before the harness cleanup).
     pub drained: Vec<String>,
+    /// SR2-run `--drop-window-geometry`: the `main-window` entry removed from
+    /// the profile's `xulstore.json` before the launch (its JSON), if any.
+    pub dropped_geometry: Option<String>,
 }
 
 impl SessionLaunch {
@@ -306,6 +309,9 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
                 );
             }
             (None, None) => {}
+        }
+        if let Some(g) = &self.dropped_geometry {
+            let _ = writeln!(s, "  xulstore.json main-window removed before the launch (--drop-window-geometry): {g}");
         }
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
@@ -403,6 +409,35 @@ pub(crate) fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
 /// very write errors under test). Set once, by `--session-seq`.
 static CONSOLE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// SR2-run `--drop-window-geometry`: remove the `main-window` entry of
+/// `browser.xhtml` from the profile's `xulstore.json` before every session
+/// launch. SR-O5: a launch whose profile holds the persisted geometry
+/// (`screenX`/`screenY`/`width`/`height`/`sizemode`, written by a visible
+/// launch closed with `WM_CLOSE`, e.g. a `--stray-visible` stray) may open a
+/// window that never finishes delayed startup on this host (SessionStore
+/// never initializes); the same profile without the entry starts normally.
+static DROP_GEOMETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_drop_window_geometry() {
+    DROP_GEOMETRY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Remove `main-window` from `profile/xulstore.json`; returns the removed
+/// entry's JSON (`None` if there was none or the file is absent / unreadable).
+pub fn drop_main_window(profile: &Path) -> Result<Option<String>, String> {
+    let path = profile.join("xulstore.json");
+    let Ok(bytes) = fs::read(&path) else { return Ok(None) };
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(None) };
+    let removed = v
+        .get_mut("chrome://browser/content/browser.xhtml")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|doc| doc.remove("main-window"));
+    let Some(removed) = removed else { return Ok(None) };
+    let text = serde_json::to_string(&v).map_err(|e| format!("{}: {e}", path.display()))?;
+    fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(Some(removed.to_string()))
+}
+
 pub fn set_console_dir(dir: PathBuf) {
     let _ = CONSOLE_DIR.set(dir);
 }
@@ -453,6 +488,8 @@ pub fn session_launch(
         return Err(format!("{} does not exist", firefox.display()));
     }
     ensure_session_user_js(profile)?;
+    let dropped_geometry =
+        if DROP_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed) { drop_main_window(profile)? } else { None };
     let console = console_dir(profile).join(format!("console-{label}.txt"));
     let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
@@ -700,6 +737,7 @@ pub fn session_launch(
         session_lines,
         leftover,
         drained,
+        dropped_geometry,
     })
 }
 

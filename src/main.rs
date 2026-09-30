@@ -1237,7 +1237,14 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           seed verdicts still work). Not with --seed-session,
                           --startup-page, --resume-session-once, --seed-exit.
     --startup-page <V>    Seed browser.startup.page (default 3; 1 = default user).
-    --resume-session-once Seed also sets browser.sessionstore.resume_session_once.
+    --resume-session-once Seed also sets browser.sessionstore.resume_session_once,
+                          written into prefs.js after the seed's exit (as a
+                          Restart-to-update quit leaves it).
+    --drop-window-geometry  (SR2-run) Before every session launch (seed,
+                          --session-seq step, --session-relaunch), remove the
+                          main-window entry from the profile's xulstore.json
+                          (SR-O5: a persisted window geometry can make a
+                          visible launch stall before SessionStore starts).
     --seed-exit clean|kill  How the seed launch ends (default clean; kill =
                           once recovery.jsonlz4 holds the URLs, a crash).
     --session-relaunch tree|to|from|all  (SR-D1, needs a seeded sweep; comma
@@ -5112,6 +5119,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.marker_port = Some(port);
             }
             "--relaunch-check" => cfg.relaunch_check = true,
+            "--drop-window-geometry" => session_launch::set_drop_window_geometry(),
             "--relaunch-visible" => cfg.relaunch_visible = true,
             "--relaunch-click" => {
                 let v = next_val(&mut args, "--relaunch-click")?;

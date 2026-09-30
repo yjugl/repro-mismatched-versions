@@ -75,6 +75,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-se
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
+cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iterations 3 --pause-at commit:browser/confused_fox.pdf --hold-draft --stray-exit close --stray-visible --relaunch-check --seed-session 5 --startup-page 1 --resume-session-once --session-relaunch tree --drop-window-geometry --tag sr2-s-b-close  # SR2-run: same-major rollback (157 updater fails there too); --resume-session-once = the pref written after the seed's exit (Restart to update); --drop-window-geometry drops xulstore.json main-window before each session launch (SR-O5)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --delays 0 --iterations 1 --no-stray --seed-from work/sr-e1-r1-pause-iter1-ROLLBACK-AHEAD-LOCKOUT/ffprofile-session-to --marker-port 62400 --session-relaunch tree --tag sr-e1-r2  # SR-E1: a second round on an earlier run's profile: ffprofile/ = a copy of DIR (no seed launch), the seed (URLs, port, FROM, prefs) from DIR's parent's session-seed.txt (copied next to it), seed-from.txt; the marker takes the seed's port if --marker-port is not given (warning if taken / different); also with --session-seq (a launch between two sweep rounds)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --profile-root Y:\sr-e2 --fill-profile free=1M --tag sr-e2  # SR-E2: the --session-seq profile in Y:\sr-e2\<run>\ffprofile (seed included; consoles, step<N>\ and records stay in work\<run>\), --fill-profile BYTES|free=BYTES plants Y:\sr-e2\<run>\fill-profile.filler after the seed; per step the free space around the launch and the console's write-failure lines; profile moved/copied home at the end, profile-root.txt (--session-seq only)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
@@ -431,12 +432,18 @@ building blocks.
   on any recovery write), the downgrade window recorded and closed
   (`lockout()`). Session marker pages are served `Cache-Control: no-store`:
   a restored tab otherwise loads from the HTTP cache and never hits.
+  SR2-run `--drop-window-geometry` (`set_drop_window_geometry`,
+  `drop_main_window`): the `main-window` entry of `xulstore.json` removed
+  before every session launch, recorded in its render (SR-O5 stall cascade).
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
-  `prefs.js` before the first launch: `browser.startup.page`, optionally
-  `resume_session_once`, and FROM's `homepage_override.mstone` / `.buildID`
-  so a later URL-less launch does not take the new-profile branch,
-  `SEED_MSTONE_NOTE`; then a visible FROM launch with the marker URLs, `Clean`
-  or `KillAfterWrite`; `SeedInfo` = `session-seed.txt`), reusable by the
+  `prefs.js` before the first launch: `browser.startup.page` and FROM's
+  `homepage_override.mstone` / `.buildID` so a later URL-less launch does not
+  take the new-profile branch, `SEED_MSTONE_NOTE`; then a visible FROM launch
+  with the marker URLs, `Clean` or `KillAfterWrite`; SR2-run:
+  `--resume-session-once` writes `resume_session_once = true` into `prefs.js`
+  *after* the seed's exit, as a "Restart to update" quit leaves it (set
+  before, the seed's own `initSession` cleared it; `SeedInfo.prefs_after`);
+  `SeedInfo` = `session-seed.txt`), reusable by the
   sweep (SR-D1); `SeqStep` (`<tree>:<exit>[+<mod>...]`, `StepTree` /
   `StepMod`), `StepVerdict`
   (launch outcome first, then the seed's hits), `copy_session_files`, and

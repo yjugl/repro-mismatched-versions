@@ -2,11 +2,12 @@
 //! updater-free launch sequence on it (`--session-seq`), like `--swap-test`.
 //!
 //! Seed: a fresh session profile (`session_launch::new_session_profile`), its
-//! `prefs.js` written before the first launch (`browser.startup.page`,
-//! optionally `browser.sessionstore.resume_session_once`, and FROM's
-//! `browser.startup.homepage_override.mstone` / `.buildID`: see
+//! `prefs.js` written before the first launch (`browser.startup.page` and
+//! FROM's `browser.startup.homepage_override.mstone` / `.buildID`: see
 //! `SEED_MSTONE_NOTE`), then FROM launched visible with N session-marker URLs
-//! and ended `Clean` (or `KillAfterWrite`). `session-seed.txt` records it.
+//! and ended `Clean` (or `KillAfterWrite`); optionally (SR2-run)
+//! `browser.sessionstore.resume_session_once = true` written after its exit.
+//! `session-seed.txt` records it.
 //!
 //! Sequence: each step copies its tree (`from`, `to` or a path) to the same
 //! `<dir>/install` (an update in place), launches it on the seeded profile
@@ -74,7 +75,11 @@ pub struct SeedSpec {
     pub n: usize,
     /// `browser.startup.page` (`--startup-page`, default 3).
     pub startup_page: i64,
-    /// `--resume-session-once`: `browser.sessionstore.resume_session_once = true`.
+    /// `--resume-session-once`: `browser.sessionstore.resume_session_once = true`,
+    /// written into `prefs.js` after the seed's exit (SR2-run: set before the
+    /// launch, the seed's own `initSession` cleared it,
+    /// `SessionStore.sys.mjs:810-816` at 157.0b1), as a "Restart to update"
+    /// quit leaves it (`#onQuitApplication("restart")`, `:2448-2462`).
     pub resume_session_once: bool,
     /// `--seed-exit clean|kill`.
     pub exit: SessionExit,
@@ -127,6 +132,9 @@ pub struct SeedInfo {
     /// The seed's `prefs.js` before its first launch (for a carried seed: the
     /// `user_pref` lines the original `session-seed.txt` lists).
     pub prefs_js: String,
+    /// `user_pref` lines written into `prefs.js` after the seed's exit
+    /// (`--resume-session-once`, SR2-run).
+    pub prefs_after: Vec<String>,
     pub origin: SeedOrigin,
     pub checks: Vec<(String, bool)>,
     pub report: String,
@@ -219,6 +227,16 @@ impl SeedInfo {
             let _ = writeln!(s, "  {l}");
         }
         let _ = writeln!(s, "  ({SEED_MSTONE_NOTE})");
+        if !self.prefs_after.is_empty() {
+            let _ = writeln!(
+                s,
+                "prefs.js lines written after the seed's exit (as a \"Restart to update\" quit leaves them; \
+set before the launch, the seed's own initSession would clear it):"
+            );
+            for l in &self.prefs_after {
+                let _ = writeln!(s, "  {l}");
+            }
+        }
         let _ = writeln!(s, "URLs ({}):", self.urls.len());
         for u in &self.urls {
             let _ = writeln!(s, "  {u}");
@@ -484,6 +502,7 @@ Re-run with --marker-port {}.",
         from_stamp: rec.from_stamp,
         milestone: rec.milestone,
         prefs_js: rec.prefs_js,
+        prefs_after: Vec::new(),
         origin: SeedOrigin::Carried(CarriedSeed { source: src.to_path_buf(), seed_txt, seed_text, port_now, stamp, run_from, warnings }),
         checks,
         report: ps.report(&expected),
@@ -494,9 +513,6 @@ Re-run with --marker-port {}.",
 fn seed_prefs_js(spec: &SeedSpec, milestone: &str, build_id: &str) -> String {
     let mut js = format!("{SEED_PREFS_HEAD}\r\n");
     let _ = write!(js, "user_pref(\"browser.startup.page\", {});\r\n", spec.startup_page);
-    if spec.resume_session_once {
-        js.push_str("user_pref(\"browser.sessionstore.resume_session_once\", true);\r\n");
-    }
     let _ = write!(js, "user_pref(\"browser.startup.homepage_override.mstone\", \"{milestone}\");\r\n");
     let _ = write!(js, "user_pref(\"browser.startup.homepage_override.buildID\", \"{build_id}\");\r\n");
     js
@@ -558,6 +574,21 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
             checks.push(("sessionCheckpoints.json: crash".to_string(), crashed == Some(true)));
         }
     }
+    // SR2-run: resume_session_once after the exit, as a restart quit leaves it.
+    let mut prefs_after = Vec::new();
+    let ps = if spec.resume_session_once {
+        set_pref_line(&prefs_path, ONCE_PREF, Some("true"))?;
+        prefs_after.push(format!("user_pref(\"{ONCE_PREF}\", true);"));
+        let ps = ProfileSessions::read(profile);
+        let once = ps.prefs.raw(ONCE_PREF).map(str::trim).map(str::to_string);
+        checks.push((
+            format!("prefs.js {ONCE_PREF} = true after the seed (found {})", once.as_deref().unwrap_or("(unset)")),
+            once.as_deref() == Some("true"),
+        ));
+        ps
+    } else {
+        ps
+    };
     let page = ps.prefs.raw("browser.startup.page").map(str::trim).map(str::to_string);
     // A value equal to the default (1) is not written back by Firefox (SR-B2).
     let page_ok = page.as_deref() == Some(spec.startup_page.to_string().as_str()) || (spec.startup_page == 1 && page.is_none());
@@ -574,6 +605,7 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
         from_stamp,
         milestone,
         prefs_js,
+        prefs_after,
         origin: SeedOrigin::Launch(launch),
         checks,
         report: String::new(),
@@ -832,6 +864,7 @@ pub fn first_free_dir(work: &Path, name: &str) -> PathBuf {
 // SR-C1: +nopage and +strip
 
 const PAGE_PREF: &str = "browser.startup.page";
+const ONCE_PREF: &str = "browser.sessionstore.resume_session_once";
 
 /// Set (`Some(raw value)`) or remove (`None`) the `user_pref` line of `name`
 /// in the prefs file `path`, every other line kept as it is.
