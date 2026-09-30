@@ -79,6 +79,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --delays 0 --iterations 1 --n
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --profile-root Y:\sr-e2 --fill-profile free=1M --tag sr-e2  # SR-E2: the --session-seq profile in Y:\sr-e2\<run>\ffprofile (seed included; consoles, step<N>\ and records stay in work\<run>\), --fill-profile BYTES|free=BYTES plants Y:\sr-e2\<run>\fill-profile.filler after the seed; per step the free space around the launch and the console's write-failure lines; profile moved/copied home at the end, profile-root.txt (--session-seq only)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
 cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
+powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -523,6 +524,21 @@ building blocks.
   `WM_CLOSE` (`WM_CLOSE` still if the click fails or the window stays 10 s),
   or the button of an `about:sessionrestore` browser window (title `Restore
   Session ...`), once; `--session-seq`'s `+click=<NAME>` (`SeqStep.click`).
+- **`docs/sr-vm/`** (PowerShell, not Rust) — SR1-prep, the SR1 / SR8 VM
+  scripts: `Prepare-SrPayload.ps1` (host),
+  `SrCommon.ps1` (dot-sourced: the guard `BUG1681745_VM=1` + VM model,
+  `installs.ini` / `profiles.ini` discovery, window watching, UI Automation
+  clicks as `uia.rs`, `Invoke-SrLaunch`: a launch with no profile argument,
+  `launches\<label>.txt`), `Serve-Markers.ps1` (the session markers as
+  `marker_body`, `markers.log` with the requesting pid), `Install-Firefox.ps1`
+  (full installers, uninstall), `Set-InstallTree.ps1` (a payload tree over the
+  install: the lockout's TO / FROM swap, SR8's D7 tree), `Start-Firefox.ps1`,
+  `Seed-DefaultProfile.ps1` (the default profile seeded, `session-seed.txt` in
+  `SeedInfo`'s layout), `Invoke-Stray.ps1` (the D1 stray in place: headless,
+  no profile argument, killed at the stamp), `Collect-SrState.ps1`
+  (`collect\<step>\`, read by `--session-report`). `-DryRunRoot <dir under
+  work\>` runs them on the host with a fake profile root and explicit
+  `--profile` (never Create New Profile / Refresh).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -680,6 +696,10 @@ work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first 
                                --profile-root (SR-E2): profile-root.txt, ffprofile/ back from <DIR>\<run>\
 work/mix-<from>-<to>-<hash8>/  --mix (SR-C1): install/ (FROM + the listed files from TO),
                                file-status.txt, mix.txt (reused across runs)
+work/sr-payload/               SR1-prep payload (Prepare-SrPayload.ps1), copied into the VM as C:\sr
+work/sr-vm/<variant>/          SR1 / SR8 results copied back from the VM (collect\<step>\, launches\,
+                               markers.log, session-seed.txt)
+work/sr-dryrun/                -DryRunRoot of the VM scripts on the host (fxroot\, install\, collect\)
 ```
 
 Every attempt survives as a snapshot, so `work/` grows with each sweep (~420 MB
