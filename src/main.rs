@@ -346,6 +346,9 @@ struct Config {
     stray_exit: Option<updater::StrayExit>,
     /// `--stray-visible` (SR-D2): the `--pause-at` stray without `--headless`.
     stray_visible: bool,
+    /// `--stray-write-any` (SR5-run): `kill-after-write` / `close` act on the
+    /// stray's first `recovery.jsonlz4` write whatever it holds.
+    stray_write_any: bool,
     /// `--probe-open FILE` (G12): with `--pause-at`, try a shared read open
     /// of FILE at the pause instead of launching a stray.
     probe_open: Option<String>,
@@ -531,6 +534,7 @@ impl Default for Config {
             pause_at: None,
             stray_exit: None,
             stray_visible: false,
+            stray_write_any: false,
             probe_open: None,
             hold_at_trigger: None,
             stray_before: false,
@@ -837,6 +841,13 @@ OPTIONS:
                           --new-instance --profile ffprofile, MOZ_NO_REMOTE);
                           its window appears on the desktop, the harness
                           closes it
+    --stray-write-any     With --stray-exit kill-after-write|close (SR5-run):
+                          act on the stray's first recovery.jsonlz4 write
+                          after its launch whatever it holds (default: the
+                          write holding the seed's URLs, else any write from
+                          20 s, which is too late for an unflushed
+                          latestBuildID when the carried session no longer
+                          holds the seed)
     --hold-draft          With --pause-at commit:FILE: on resume, keep the
                           draft's handle (no FILE_SHARE_DELETE) open until the
                           updater exits, so FILE's commit rename fails
@@ -1636,6 +1647,10 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     if cfg.stray_visible && (cfg.pause_at.is_none() || pause_action || cfg.no_stray) {
         return Err("--stray-visible needs --pause-at with a stray (not --no-stray / --probe-open / --hold-at-trigger)".to_string());
     }
+    if cfg.stray_write_any && cfg.stray_exit.and_then(updater::StrayExit::session_end).is_none() {
+        return Err("--stray-write-any needs --stray-exit kill-after-write|close".to_string());
+    }
+    crate::stray_session::set_write_any(cfg.stray_write_any);
     if cfg.stray_exit == Some(updater::StrayExit::Close) && !cfg.stray_visible {
         return Err("--stray-exit close needs --stray-visible (WM_CLOSE on the stray's window)".to_string());
     }
@@ -5331,6 +5346,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 });
             }
             "--stray-visible" => cfg.stray_visible = true,
+            "--stray-write-any" => cfg.stray_write_any = true,
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             "--from-version" => cfg.from_version = Some(next_val(&mut args, "--from-version")?),

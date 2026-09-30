@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,6 +27,21 @@ use crate::updater;
 
 /// The longest wait for the stray's first `recovery.jsonlz4` write, from its launch.
 pub const STRAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `--stray-write-any` (SR5-run): act on the first `recovery.jsonlz4` write
+/// after the launch whatever it holds, instead of waiting for the seed's URLs
+/// (or `SETTLE_TIMEOUT`). For a carried profile whose session no longer holds
+/// the seed, where the default rule kills the stray only at 20 s (after
+/// `latestBuildID` was flushed).
+static WRITE_ANY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_write_any(on: bool) {
+    WRITE_ANY.store(on, Ordering::Relaxed);
+}
+
+fn write_any() -> bool {
+    WRITE_ANY.load(Ordering::Relaxed)
+}
 
 /// How the pause stray ends once it has written its session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +265,9 @@ impl StraySession {
                     "no seed expected".to_string()
                 } else if all {
                     "holding every seeded URL".to_string()
+                } else if write_any() {
+                    "not holding every seeded URL (--stray-write-any: the first write after the launch is accepted)"
+                        .to_string()
                 } else {
                     format!("not holding every seeded URL (any write accepted from {} s)", SETTLE_TIMEOUT.as_secs())
                 }
@@ -412,7 +431,7 @@ pub fn end_stray(
                     last_checked = Some(t);
                     expected.is_empty() || seeded_in(&recovery).is_some_and(|s| expected.is_subset(&s))
                 };
-                if all || elapsed >= SETTLE_TIMEOUT {
+                if all || write_any() || elapsed >= SETTLE_TIMEOUT {
                     acted_on = Some((ms(now), mtime_ms(&recovery, start_sys), all));
                 }
             } else if elapsed >= STRAY_WRITE_TIMEOUT {
