@@ -76,6 +76,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-se
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --delays 0 --iterations 1 --no-stray --seed-from work/sr-e1-r1-pause-iter1-ROLLBACK-AHEAD-LOCKOUT/ffprofile-session-to --marker-port 62400 --session-relaunch tree --tag sr-e1-r2  # SR-E1: a second round on an earlier run's profile: ffprofile/ = a copy of DIR (no seed launch), the seed (URLs, port, FROM, prefs) from DIR's parent's session-seed.txt (copied next to it), seed-from.txt; the marker takes the seed's port if --marker-port is not given (warning if taken / different); also with --session-seq (a launch between two sweep rounds)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --profile-root Y:\sr-e2 --fill-profile free=1M --tag sr-e2  # SR-E2: the --session-seq profile in Y:\sr-e2\<run>\ffprofile (seed included; consoles, step<N>\ and records stay in work\<run>\), --fill-profile BYTES|free=BYTES plants Y:\sr-e2\<run>\fill-profile.filler after the seed; per step the free space around the launch and the console's write-failure lines; profile moved/copied home at the end, profile-root.txt (--session-seq only)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -316,7 +317,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Fifteen modules; `main.rs` orchestrates the pipeline and the others are the
+Sixteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -495,6 +496,16 @@ building blocks.
   `file-status.txt`, `mix.txt` written last as the completion marker; reused
   when `mix.txt` exists and the tree still classifies as the mix). Built
   before the diagnostics, with the pristine manifests.
+- **`profile_root.rs`** — SR-E2 `--profile-root <DIR>` / `--fill-profile
+  <BYTES|free=BYTES>` (`--session-seq` only): `ProfileVolume` (`prepare`:
+  `<DIR>\<run>\`, a leftover removed; `profile()` = its `ffprofile`;
+  `plant` = `fill-profile.filler` after the seed, `set_len`; `point` = free
+  space at a named point; `bring_home` via `updater::bring_dir_home`, shared
+  with `--install-root`'s `bring_install_home`; `render` =
+  `profile-root.txt`), `write_failure_lines` / `render_write_failures` (console
+  lines of failed writes: `SessionWriter.write, Caught exception`,
+  `NS_ERROR_FILE_NO_DEVICE_SPACE`, ...). `session_launch::set_console_dir`
+  keeps the consoles in `work\<run>\` (a full volume would lose them).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
@@ -648,7 +659,8 @@ work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first 
                                sessionCheckpoints.json, compatibility.ini), console-*.txt,
                                session-seed.txt, session-status.txt, environment.txt;
                                +nopage adds step<N>/nopage/prefs.before.js, prefs.after-launch.js (SR-C1);
-                               --seed-from (SR-E1): ffprofile/ copied, seed-from.txt, session-seed.txt copied
+                               --seed-from (SR-E1): ffprofile/ copied, seed-from.txt, session-seed.txt copied;
+                               --profile-root (SR-E2): profile-root.txt, ffprofile/ back from <DIR>\<run>\
 work/mix-<from>-<to>-<hash8>/  --mix (SR-C1): install/ (FROM + the listed files from TO),
                                file-status.txt, mix.txt (reused across runs)
 ```

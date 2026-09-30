@@ -369,6 +369,21 @@ pub(crate) fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
     Some(session::summarize(&v).state.seeded())
 }
 
+/// SR-E2 `--profile-root`: where the console files go when the profile's
+/// parent is on the small volume (a console on a full volume would lose the
+/// very write errors under test). Set once, by `--session-seq`.
+static CONSOLE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_console_dir(dir: PathBuf) {
+    let _ = CONSOLE_DIR.set(dir);
+}
+
+/// The directory of `profile`'s console files: `set_console_dir`'s, else the
+/// profile's parent.
+pub fn console_dir(profile: &Path) -> PathBuf {
+    CONSOLE_DIR.get().cloned().unwrap_or_else(|| profile.parent().unwrap_or(profile).to_path_buf())
+}
+
 /// Launch `install\firefox.exe` on `profile` with `urls` (one tab each) and
 /// end it as `exit` says (module doc). `visible` = `--wait-for-browser`
 /// instead of `--headless` (`Clean` needs a window: refused headless).
@@ -376,7 +391,8 @@ pub(crate) fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
 /// launch that opens them, a seed's for one that should restore it). Once
 /// settled without every expected hit (a launch that did not restore them
 /// all), `Clean` / `KillAfterWrite` act on any recovery write after the start.
-/// `label` names the console file, `<profile's parent>/console-<label>.txt`.
+/// `label` names the console file, `<profile's parent>/console-<label>.txt`
+/// (`console_dir`: SR-E2 moves it off a `--profile-root` volume).
 /// `SESSION_USER_JS` is added to the profile's `user.js` if missing.
 pub fn session_launch(
     install: &Path,
@@ -396,7 +412,7 @@ pub fn session_launch(
         return Err(format!("{} does not exist", firefox.display()));
     }
     ensure_session_user_js(profile)?;
-    let console = profile.parent().unwrap_or(profile).join(format!("console-{label}.txt"));
+    let console = console_dir(profile).join(format!("console-{label}.txt"));
     let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
     let expected: BTreeSet<String> = expect.iter().filter_map(|u| seed_path(u)).collect();

@@ -9,6 +9,7 @@ mod mar;
 mod mix;
 mod mozilla;
 mod profile;
+mod profile_root;
 mod scanner;
 mod session;
 mod session_launch;
@@ -448,6 +449,12 @@ struct Config {
     /// `--fill-slack <bytes>` (I2b-run): signed bytes added to the free
     /// space `--fill-to` leaves (positive: space runs out later).
     fill_slack: i64,
+    /// `--profile-root <dir>` (SR-E2): a `--session-seq` run's profile in
+    /// `<dir>\<run>\ffprofile`, brought home at the end.
+    profile_root: Option<PathBuf>,
+    /// `--fill-profile <BYTES|free=BYTES>` (SR-E2): a filler on the
+    /// `--profile-root` volume after the seed.
+    fill_profile: Option<profile_root::FillProfile>,
     /// `--trim` (O27): drop `install\` and the profiles' contents (but
     /// `compatibility.ini`) from kept snapshots, except each delay's iter1
     /// and every DAMAGED / LOCKOUT one.
@@ -558,6 +565,8 @@ impl Default for Config {
             install_root: None,
             fill_to: None,
             fill_slack: 0,
+            profile_root: None,
+            fill_profile: None,
             trim: false,
             min_free: DEFAULT_MIN_FREE,
         }
@@ -1074,6 +1083,29 @@ OPTIONS:
                           later (positive) or earlier (negative). For small
                           targets, where half of FILE is below the metadata
                           and rounding error of the budget.
+    --profile-root <DIR>  (SR-E2, with --session-seq) Put the run's profile in
+                          <DIR>\\<run>\\ffprofile instead of work\\<run>\\ffprofile
+                          (e.g. on Y:), the seed
+                          launch included; the console files, step<N>\\ copies
+                          and records stay in work\\<run>\\. At the end (also
+                          after an error) the profile is moved (same volume)
+                          or copied back into work\\<run>\\ and <DIR>\\<run>\\
+                          removed (<DIR> too if this run created it and it is
+                          empty); profile-root.txt: the volume, the filler,
+                          the free space before the seed, after it and
+                          around each launch, and how the profile came home.
+                          DIR is created if missing, made absolute; not
+                          inside work\\.
+    --fill-profile <BYTES|free=BYTES>  (SR-E2, with --profile-root) After the
+                          seed, create <DIR>\\<run>\\fill-profile.filler: BYTES
+                          long, or (free=BYTES) sized so that BYTES stay free
+                          on the volume (K/M/G suffixes). Each step then logs
+                          the free space around its launch and the console
+                          lines that look like failed writes (IOUtils /
+                          SessionWriter exceptions,
+                          NS_ERROR_FILE_NO_DEVICE_SPACE, ...) in
+                          session-status.txt, their count in the summary's
+                          end column. Deleted before the copy back.
     --trim                (O27) After each attempt's records are written,
                           delete the snapshot's install\\ (and install.bak\\)
                           and everything in its *profile\\ directories but
@@ -1868,26 +1900,43 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
         }
     }
 
+    // SR-E2: --profile-root / --fill-profile, --session-seq only.
+    if cfg.fill_profile.is_some() && cfg.profile_root.is_none() {
+        return Err("--fill-profile requires --profile-root (the filler fills the profile volume, never the repo's)".to_string());
+    }
+    if cfg.profile_root.is_some() && cfg.session_seq.is_none() {
+        return Err("--profile-root is for a --session-seq run (sweep attempts keep their profiles in work\\<run>\\)".to_string());
+    }
+
     let root = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let downloads = root.join("downloads");
     let install_base_root = root.join("install-base");
     let work = root.join("work");
 
+    // --- --profile-root (SR-E2): absolute, canonical, outside work\ ---
+    let mut profile_root_created = RemoveIfEmpty(None, "--profile-root");
+    let profile_root_spec = match &cfg.profile_root {
+        None => None,
+        Some(dir) => {
+            let (canon, created) = canonical_root(dir, &root, &work, "--profile-root")?;
+            let (free, cluster, volume) = updater::volume_space(&canon)?;
+            println!(
+                "--profile-root: {} (volume {volume}, {} free, cluster {cluster} bytes)",
+                canon.display(),
+                updater::mb(free)
+            );
+            if created {
+                profile_root_created.0 = Some(canon.clone());
+            }
+            Some(profile_root::ProfileRootSpec { root: canon, fill: cfg.fill_profile })
+        }
+    };
+
     // --- --install-root (I1): absolute and canonical (the updater refuses a
     // path that canonicalizes differently), outside work\ ---
-    let mut install_root_created = RemoveIfEmpty(None);
+    let mut install_root_created = RemoveIfEmpty(None, "--install-root");
     if let Some(dir) = &cfg.install_root {
-        let abs = if dir.is_absolute() { dir.clone() } else { root.join(dir) };
-        let created = !abs.exists();
-        if created {
-            std::fs::create_dir_all(&abs).map_err(|e| format!("--install-root: create {}: {e}", abs.display()))?;
-        }
-        let canon = std::fs::canonicalize(&abs).map_err(|e| format!("--install-root: {}: {e}", abs.display()))?;
-        let text = canon.to_string_lossy().into_owned();
-        let canon = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
-        if canon.starts_with(&work) || work.starts_with(&canon) {
-            return Err(format!("--install-root {}: must be outside {} (and not contain it)", canon.display(), work.display()));
-        }
+        let (canon, created) = canonical_root(dir, &root, &work, "--install-root")?;
         let (free, cluster, volume) = updater::volume_space(&canon)?;
         println!(
             "--install-root: {} (volume {volume}, {} free, cluster {cluster} bytes)",
@@ -2319,6 +2368,7 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             &source,
             steps,
             mix_install.as_deref(),
+            profile_root_spec.as_ref(),
         )?;
         if let Some(w) = probe_env().write_into(&dir) {
             print!("{w}");
@@ -3558,18 +3608,41 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     Ok(lockout_code)
 }
 
-/// `--install-root` (I1): a root directory this run created is removed when
-/// the run ends (also on an error, e.g. a `--fill-to` refusal) if it is empty.
-struct RemoveIfEmpty(Option<PathBuf>);
+/// `--install-root` (I1) / `--profile-root` (SR-E2): a root directory this
+/// run created is removed when the run ends (also on an error, e.g. a
+/// `--fill-to` refusal) if it is empty. `.1` = the flag, for the message.
+struct RemoveIfEmpty(Option<PathBuf>, &'static str);
 
 impl Drop for RemoveIfEmpty {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
             if std::fs::remove_dir(&dir).is_ok() {
-                println!("\n--install-root: removed {} (created by this run, now empty)", dir.display());
+                println!("\n{}: removed {} (created by this run, now empty)", self.1, dir.display());
             }
         }
     }
+}
+
+/// `--install-root` / `--profile-root`: `dir` made absolute (against `root`),
+/// created if missing, canonical without the `\\?\` prefix (the updater
+/// refuses a path that canonicalizes differently), and outside `work`.
+/// Returns (path, created by this call).
+fn canonical_root(dir: &Path, root: &Path, work: &Path, flag: &str) -> Result<(PathBuf, bool), String> {
+    let abs = if dir.is_absolute() { dir.to_path_buf() } else { root.join(dir) };
+    let created = !abs.exists();
+    if created {
+        std::fs::create_dir_all(&abs).map_err(|e| format!("{flag}: create {}: {e}", abs.display()))?;
+    }
+    let canon = std::fs::canonicalize(&abs).map_err(|e| format!("{flag}: {}: {e}", abs.display()))?;
+    let text = canon.to_string_lossy().into_owned();
+    let canon = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+    if canon.starts_with(work) || work.starts_with(&canon) {
+        if created {
+            let _ = std::fs::remove_dir(&canon);
+        }
+        return Err(format!("{flag} {}: must be outside {} (and not contain it)", canon.display(), work.display()));
+    }
+    Ok((canon, created))
 }
 
 /// H1 `--expect-signature-failure` (M0 negative control): did the stock
@@ -5172,6 +5245,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.min_free = parse_signed_bytes(&v)
                     .and_then(|n| u64::try_from(n).ok())
                     .ok_or_else(|| format!("bad --min-free: {v} (bytes, K/M/G suffix)"))?;
+            }
+            "--profile-root" => cfg.profile_root = Some(PathBuf::from(next_val(&mut args, "--profile-root")?)),
+            "--fill-profile" => {
+                let v = next_val(&mut args, "--fill-profile")?;
+                cfg.fill_profile = Some(profile_root::FillProfile::parse(&v, parse_signed_bytes)?);
             }
             "--fill-slack" => {
                 let v = next_val(&mut args, "--fill-slack")?;

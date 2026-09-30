@@ -3251,19 +3251,29 @@ pub fn bring_install_home(run_dir: &Path) -> Result<Option<String>, String> {
     if !parent.exists() {
         return Ok(None);
     }
-    let filler = parent.join(FILLER_NAME);
+    let how = bring_dir_home(&parent, run_dir, FILLER_NAME, "--install-root")?;
+    Ok(Some(format!("  install-root: {how} back from {} (now removed)\n", parent.display())))
+}
+
+/// `--install-root` (I1) / `--profile-root` (SR-E2): delete `parent`'s filler
+/// (`filler`, if there), then move (same volume) or copy and delete (another
+/// volume) everything in `parent` into `run_dir` (never overwriting: `flag`
+/// names the option in that error), and remove `parent`. Returns what was
+/// moved / copied.
+pub fn bring_dir_home(parent: &Path, run_dir: &Path, filler: &str, flag: &str) -> Result<String, String> {
+    let filler = parent.join(filler);
     if filler.exists() {
         fs::remove_file(&filler).map_err(|e| format!("delete {}: {e}", filler.display()))?;
     }
     let mut moved = Vec::new();
     let mut copied = Vec::new();
-    for entry in fs::read_dir(&parent).map_err(|e| format!("read {}: {e}", parent.display()))? {
+    for entry in fs::read_dir(parent).map_err(|e| format!("read {}: {e}", parent.display()))? {
         let entry = entry.map_err(|e| format!("read entry: {e}"))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let src = entry.path();
         let dst = run_dir.join(&name);
         if dst.exists() {
-            return Err(format!("--install-root: {} already exists, not overwriting it", dst.display()));
+            return Err(format!("{flag}: {} already exists, not overwriting it", dst.display()));
         }
         if fs::rename(&src, &dst).is_ok() {
             moved.push(name);
@@ -3276,7 +3286,7 @@ pub fn bring_install_home(run_dir: &Path) -> Result<Option<String>, String> {
             copied.push(name);
         }
     }
-    remove_tree_retry(&parent)?;
+    remove_tree_retry(parent)?;
     let mut how = Vec::new();
     if !moved.is_empty() {
         how.push(format!("moved {}", moved.join(", ")));
@@ -3284,11 +3294,7 @@ pub fn bring_install_home(run_dir: &Path) -> Result<Option<String>, String> {
     if !copied.is_empty() {
         how.push(format!("copied {}", copied.join(", ")));
     }
-    Ok(Some(format!(
-        "  install-root: {} back from {} (now removed)\n",
-        if how.is_empty() { "nothing".to_string() } else { how.join("; ") },
-        parent.display()
-    )))
+    Ok(if how.is_empty() { "nothing".to_string() } else { how.join("; ") })
 }
 
 /// (free bytes available to the caller, cluster size, volume root) of the

@@ -39,9 +39,10 @@ use serde_json::Value;
 
 use crate::mar::read_ini_value;
 use crate::profile::Stamp;
+use crate::profile_root::{self, ProfileRootSpec, ProfileVolume};
 use crate::session::{self, seed_path, ExpectedSeed, PrefsFile, ProfileSessions};
 use crate::session_launch::{self, SessionExit, SessionLaunch};
-use crate::updater;
+use crate::updater::{self, mb};
 
 /// Why the seed sets FROM's milestone prefs (SR-B2 finding): a launch with
 /// URLs on the command line never calls `getFirstWindowArgs`, so it never
@@ -1109,7 +1110,8 @@ struct StepRow {
 /// `--session-seq` (SR-B3): FROM copied to `<dir>/install` and seeded on
 /// `<dir>/ffprofile`, then each step (module doc). `mix` = the `--mix` tree
 /// (SR-C1), for `mix` steps. Exit 0 if the seed worked, every step ran and
-/// every `+nopage` / `+strip` did its job.
+/// every `+nopage` / `+strip` did its job. SR-E2 `profile_root`: the profile
+/// on that volume (`profile_root.rs`), brought home at the end.
 #[allow(clippy::too_many_arguments)]
 pub fn session_seq(
     dir: &Path,
@@ -1120,6 +1122,7 @@ pub fn session_seq(
     source: &SeedSource,
     steps: &[SeqStep],
     mix: Option<&Path>,
+    profile_root: Option<&ProfileRootSpec>,
 ) -> Result<ExitCode, String> {
     for s in steps {
         match &s.tree {
@@ -1132,9 +1135,50 @@ pub fn session_seq(
     }
     println!("\n== Session sequence (SR-B3) in {} ==", dir.display());
     fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let install = dir.join("install");
-    let profile = dir.join("ffprofile");
     let run = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // SR-E2: the profile on the --profile-root volume, the consoles here.
+    let mut pvol = match profile_root {
+        Some(spec) => {
+            session_launch::set_console_dir(dir.to_path_buf());
+            Some(ProfileVolume::prepare(spec, &run)?)
+        }
+        None => None,
+    };
+    let result = session_seq_run(dir, &run, from_base, to_base, from_label, to_label, source, steps, mix, pvol.as_mut());
+    let Some(v) = pvol.as_mut() else { return result };
+    let line = v.bring_home(dir);
+    print!("\n{line}");
+    let rec = dir.join("profile-root.txt");
+    fs::write(&rec, v.render()).map_err(|e| format!("write {}: {e}", rec.display()))?;
+    println!("Wrote {}", rec.display());
+    let summary = dir.join("session-status.txt");
+    if summary.exists() {
+        let mut text = fs::read_to_string(&summary).map_err(|e| format!("read {}: {e}", summary.display()))?;
+        text.push('\n');
+        text.push_str(&line);
+        fs::write(&summary, text).map_err(|e| format!("write {}: {e}", summary.display()))?;
+    }
+    match (&v.home, result) {
+        (Some(Err(e)), Ok(_)) => Err(format!("--profile-root: the profile was not brought home: {e}")),
+        (_, r) => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_seq_run(
+    dir: &Path,
+    run: &str,
+    from_base: &Path,
+    to_base: &Path,
+    from_label: &str,
+    to_label: &str,
+    source: &SeedSource,
+    steps: &[SeqStep],
+    mix: Option<&Path>,
+    mut pvol: Option<&mut ProfileVolume>,
+) -> Result<ExitCode, String> {
+    let install = dir.join("install");
+    let profile = pvol.as_deref().map_or_else(|| dir.join("ffprofile"), ProfileVolume::profile);
     let mut out = String::new();
     let mut log = |s: String| {
         print!("{s}");
@@ -1150,10 +1194,21 @@ pub fn session_seq(
     if let Some(m) = mix {
         log(format!("mix: {} (--mix, SR-C1)\n", m.display()));
     }
+    if let Some(v) = pvol.as_deref() {
+        log(format!(
+            "profile: {} (--profile-root, SR-E2: volume {}, {} free; --fill-profile {}; consoles in {}; \
+profile-root.txt)\n",
+            profile.display(),
+            v.volume,
+            mb(v.points[0].1),
+            v.spec.fill.map_or("none".to_string(), |f| f.label()),
+            dir.display()
+        ));
+    }
 
     // The seed: FROM at the same path the steps use.
     updater::copy_tree(from_base, &install)?;
-    let seed = seed_from_source(source, &install, &profile, &run, from_label)?;
+    let seed = seed_from_source(source, &install, &profile, run, from_label)?;
     let seed_txt = seed.render();
     let seed_path_txt = write_seed_records(&seed, dir)?;
     let seed_copy = copy_session_files(&profile, &dir.join("seed"))?;
@@ -1177,6 +1232,19 @@ pub fn session_seq(
         fs::write(&summary, &out).map_err(|e| format!("write {}: {e}", summary.display()))?;
         println!("Wrote {}", summary.display());
         return Ok(ExitCode::FAILURE);
+    }
+    // SR-E2 --fill-profile: the filler, after the seed.
+    if let Some(v) = pvol.as_deref_mut() {
+        match v.plant() {
+            Ok(Some(line)) => log(format!("\n[profile-root]\n{line}")),
+            Ok(None) => {}
+            Err(e) => {
+                log(format!("\n[profile-root] {e}\nSession sequence: filler FAILED, steps not run\n"));
+                fs::write(&summary, &out).map_err(|e| format!("write {}: {e}", summary.display()))?;
+                println!("Wrote {}", summary.display());
+                return Ok(ExitCode::FAILURE);
+            }
+        }
     }
 
     let mut current: PathBuf = from_base.to_path_buf();
@@ -1220,6 +1288,8 @@ pub fn session_seq(
             None
         };
         let launch_start = SystemTime::now();
+        let free_before = pvol.as_deref_mut().map(|v| v.point(&format!("step {n}: before the launch")));
+        let mut console: Option<PathBuf> = None;
         let (verdict, hits, end) = if !launched {
             log("  install\\firefox.exe absent: not launched\n".to_string());
             (StepVerdict::NoExe, "-".to_string(), "-".to_string())
@@ -1227,6 +1297,7 @@ pub fn session_seq(
             match session_launch::session_launch(&install, &profile, &[], &seed.urls, step.exit, visible, &label, &extra) {
                 Ok(r) => {
                     log(r.render());
+                    console = Some(r.console.clone());
                     let (got, of) = r.hit_count();
                     (StepVerdict::of(&r), format!("{got}/{of}"), r.end_label())
                 }
@@ -1252,6 +1323,16 @@ pub fn session_seq(
             log(np.render(n));
             all_ran &= np.ok();
             mod_notes.push(format!("nopage {}", if np.ok() { "ok" } else { "FAIL" }));
+        }
+        // SR-E2: the free space around the launch, and its write failures.
+        if let (Some(v), Some(before)) = (pvol.as_deref_mut(), free_before) {
+            let after = v.point(&format!("step {n}: after the launch"));
+            log(format!("  profile volume free: {} before the launch, {} after\n", mb(before), mb(after)));
+            if let Some(c) = &console {
+                let text = fs::read(c).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                mod_notes.push(format!("{} write-fail line(s)", profile_root::write_failure_lines(&text).len()));
+                log(profile_root::render_write_failures(c, 40));
+            }
         }
         let stamp_after = Stamp::read(&profile);
         let st = |s: &Option<Stamp>| s.as_ref().map_or("(none)".to_string(), |s| s.to_string());
