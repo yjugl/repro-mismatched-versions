@@ -46,7 +46,7 @@ use serde_json::Value;
 
 use crate::mar::read_ini_value;
 use crate::profile::Stamp;
-use crate::profile_root::{self, ProfileRootSpec, ProfileVolume};
+use crate::profile_root::{self, ProfileRootSpec, ProfileVolume, StepFill};
 use crate::session::{self, seed_path, ExpectedSeed, PrefsFile, ProfileSessions};
 use crate::session_launch::{self, SessionExit, SessionLaunch};
 use crate::uia::ClickSpec;
@@ -687,6 +687,8 @@ pub struct SeqStep {
     /// SR-F1 `+click=<name>`: a button clicked through UI Automation (the
     /// downgrade window's, or `about:sessionrestore`'s).
     pub click: Option<ClickSpec>,
+    /// SR6b-run `+free=<BYTES>` / `+hold=<BYTES>` / `+unfill` (`--profile-root`).
+    pub fill: Option<StepFill>,
 }
 
 impl SeqStep {
@@ -704,7 +706,30 @@ impl SeqStep {
         let exit = SessionExit::parse(parts.next().unwrap_or("")).map_err(|e| format!("step '{s}': {e}"))?;
         let mut mods = Vec::new();
         let mut click: Option<ClickSpec> = None;
+        let mut fill: Option<StepFill> = None;
         for m in parts {
+            let bytes = |v: &str| {
+                crate::parse_signed_bytes(v)
+                    .filter(|n| *n >= 0)
+                    .map(|n| n as u64)
+                    .ok_or_else(|| format!("step '{s}': bad byte count in '+{m}' (K/M/G suffix)"))
+            };
+            let f = if let Some(v) = m.strip_prefix("free=") {
+                Some(StepFill::Free(bytes(v)?))
+            } else if let Some(v) = m.strip_prefix("hold=") {
+                Some(StepFill::Hold(bytes(v)?))
+            } else if m == "unfill" {
+                Some(StepFill::Unfill)
+            } else {
+                None
+            };
+            if let Some(f) = f {
+                if fill.is_some() {
+                    return Err(format!("step '{s}': one of +free= / +hold= / +unfill per step"));
+                }
+                fill = Some(f);
+                continue;
+            }
             if let Some(name) = m.strip_prefix("click=") {
                 if click.is_some() {
                     return Err(format!("step '{s}': one +click=<name> per step"));
@@ -719,7 +744,8 @@ impl SeqStep {
                 "strip" => StepMod::Strip,
                 _ => {
                     return Err(format!(
-                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, click=<name>)"
+                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, click=<name>, \
+free=<BYTES>, hold=<BYTES>, unfill)"
                     ))
                 }
             };
@@ -733,7 +759,7 @@ impl SeqStep {
         if mods.contains(&StepMod::Headless) && click.is_some() {
             return Err(format!("step '{s}': +click needs a visible launch (not +headless)"));
         }
-        Ok(SeqStep { text: s.to_string(), tree, exit, mods, click })
+        Ok(SeqStep { text: s.to_string(), tree, exit, mods, click, fill })
     }
 
     pub fn parse_list(v: &str) -> Result<Vec<SeqStep>, String> {
@@ -764,8 +790,133 @@ impl SeqStep {
             l.push('-');
             l.push_str(&c.label());
         }
+        if let Some(f) = &self.fill {
+            l.push('-');
+            l.push_str(&f.label());
+        }
         l
     }
+}
+
+/// SR6b-run: `size B, mtime <ms since the epoch>` of a file (`None` if absent).
+fn file_stamp(path: &Path) -> Option<String> {
+    let m = fs::metadata(path).ok()?;
+    let t = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
+    Some(format!("{} B, mtime {t}", m.len()))
+}
+
+/// SR6b-run: temp files a failed write may leave (`*.tmp` in the profile and
+/// `sessionstore-backups`, `prefs*.js` other than `prefs.js`), with sizes.
+fn leftover_tmp(profile: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for (dir, rel) in [(profile.to_path_buf(), ""), (profile.join("sessionstore-backups"), "sessionstore-backups/")] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let prefs_tmp = rel.is_empty() && lower.starts_with("prefs") && lower.ends_with(".js") && lower != "prefs.js";
+            if lower.ends_with(".tmp") || prefs_tmp {
+                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(format!("{rel}{name} ({len} B)"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// SR6b-run `--seed-pad [top:]<BYTES>`: where the padding goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedPad {
+    /// In `global` (`GlobalState`, carried into every later write by any
+    /// build that loads the file: the session itself becomes large).
+    Global(u64),
+    /// At the top level (dropped by the next write: only the file the next
+    /// launch copies to its upgrade backup is large).
+    Top(u64),
+}
+
+/// The key of the padding (`global.<key>` or `<key>`).
+pub const SEED_PAD_KEY: &str = "bug1681745-repro-pad";
+
+impl SeedPad {
+    pub fn parse(v: &str) -> Result<SeedPad, String> {
+        let (top, body) = match v.strip_prefix("top:") {
+            Some(b) => (true, b),
+            None => (false, v.strip_prefix("global:").unwrap_or(v)),
+        };
+        let n = crate::parse_signed_bytes(body)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("bad --seed-pad: {v} ([global:|top:]BYTES, K/M suffix)"))? as u64;
+        Ok(if top { SeedPad::Top(n) } else { SeedPad::Global(n) })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            SeedPad::Global(n) => format!("global:{n}"),
+            SeedPad::Top(n) => format!("top:{n}"),
+        }
+    }
+}
+
+static SEED_PAD: std::sync::OnceLock<SeedPad> = std::sync::OnceLock::new();
+
+pub fn set_seed_pad(p: SeedPad) {
+    let _ = SEED_PAD.set(p);
+}
+
+/// `n` pseudo-random base64-alphabet characters (xorshift, time-seeded):
+/// incompressible for LZ4, so the file grows by about `n` bytes.
+fn pad_string(n: u64) -> String {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut x: u64 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0x9E37_79B9, |d| d.as_nanos() as u64) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ALPHA[(x >> 58) as usize] as char
+        })
+        .collect()
+}
+
+/// SR6b-run: pad the seed's session files (`sessionstore.jsonlz4`,
+/// `recovery.jsonlz4`, `recovery.baklz4`, whichever exist) in place;
+/// each re-read to check. Returns one line per file.
+fn pad_seed_files(profile: &Path, pad: SeedPad) -> Result<Vec<String>, String> {
+    let n = match pad {
+        SeedPad::Global(n) | SeedPad::Top(n) => n,
+    };
+    let mut lines = Vec::new();
+    for rel in ["sessionstore.jsonlz4", "sessionstore-backups/recovery.jsonlz4", "sessionstore-backups/recovery.baklz4"] {
+        let path = profile.join(rel);
+        let Ok(data) = fs::read(&path) else { continue };
+        let json = session::mozlz4_decode(&data).map_err(|e| format!("--seed-pad: {}: {e}", path.display()))?;
+        let mut v: Value = serde_json::from_slice(&json).map_err(|e| format!("--seed-pad: {}: {e}", path.display()))?;
+        let obj = v.as_object_mut().ok_or_else(|| format!("--seed-pad: {}: not an object", path.display()))?;
+        match pad {
+            SeedPad::Top(_) => {
+                obj.insert(SEED_PAD_KEY.to_string(), Value::String(pad_string(n)));
+            }
+            SeedPad::Global(_) => {
+                let g = obj.entry("global").or_insert_with(|| Value::Object(Default::default()));
+                let g = g.as_object_mut().ok_or_else(|| format!("--seed-pad: {}: `global` is not an object", path.display()))?;
+                g.insert(SEED_PAD_KEY.to_string(), Value::String(pad_string(n)));
+            }
+        }
+        let text = serde_json::to_vec(&v).map_err(|e| format!("--seed-pad: {}: {e}", path.display()))?;
+        let enc = session::mozlz4_encode(&text).map_err(|e| format!("--seed-pad: {}: {e}", path.display()))?;
+        fs::write(&path, &enc).map_err(|e| format!("--seed-pad: write {}: {e}", path.display()))?;
+        // Re-read: it decodes and still holds the seed's tabs.
+        let back = fs::read(&path).map_err(|e| format!("--seed-pad: re-read {}: {e}", path.display()))?;
+        let ok = session::mozlz4_decode(&back)
+            .ok()
+            .and_then(|j| serde_json::from_slice::<Value>(&j).ok())
+            .map(|v| session::summarize(&v).state.seeded().len())
+            .unwrap_or(0);
+        lines.push(format!("{rel}: {} -> {} B ({} seeded URL(s) after)", data.len(), back.len(), ok));
+    }
+    Ok(lines)
 }
 
 /// The relaunch verdict of a step.
@@ -1187,6 +1338,9 @@ pub fn session_seq(
     profile_root: Option<&ProfileRootSpec>,
 ) -> Result<ExitCode, String> {
     for s in steps {
+        if s.fill.is_some() && profile_root.is_none() {
+            return Err(format!("--session-seq step '{}': +free= / +hold= / +unfill need --profile-root", s.text));
+        }
         match &s.tree {
             StepTree::Path(p) if !p.is_dir() => {
                 return Err(format!("--session-seq step '{}': {} is not a directory", s.text, p.display()));
@@ -1273,6 +1427,11 @@ profile-root.txt)\n",
     let seed = seed_from_source(source, &install, &profile, run, from_label)?;
     let seed_txt = seed.render();
     let seed_path_txt = write_seed_records(&seed, dir)?;
+    // SR6b-run --seed-pad: the seed's session files padded before anything reads them.
+    let pad_lines = match SEED_PAD.get() {
+        Some(p) if seed.ok() => Some((p.label(), pad_seed_files(&profile, *p)?)),
+        _ => None,
+    };
     let seed_copy = copy_session_files(&profile, &dir.join("seed"))?;
     match source {
         SeedSource::Fresh(spec) => log(format!(
@@ -1286,6 +1445,12 @@ profile-root.txt)\n",
         )),
     }
     log(seed_txt.lines().map(|l| format!("  {l}\n")).collect());
+    if let Some((label, lines)) = &pad_lines {
+        log(format!(
+            "  --seed-pad {label} (key {SEED_PAD_KEY}, SR6b-run): {}\n",
+            if lines.is_empty() { "no session file to pad".to_string() } else { lines.join("; ") }
+        ));
+    }
     log(format!("  copied to seed/: {}\n", seed_copy.join(", ")));
     let expected = ExpectedSeed { source: format!("from {}", seed_path_txt.display()), ..seed.expected() };
     let summary = dir.join("session-status.txt");
@@ -1351,6 +1516,36 @@ profile-root.txt)\n",
         };
         let launch_start = SystemTime::now();
         let free_before = pvol.as_deref_mut().map(|v| v.point(&format!("step {n}: before the launch")));
+        // SR6b-run: the step's filler level, set just before the spawn.
+        type FillSlot = std::sync::Arc<std::sync::Mutex<(Option<String>, Option<profile_root::Hold>, Option<u64>)>>;
+        let fill_slot: FillSlot = Default::default();
+        let prefs_before = file_stamp(&profile.join("prefs.js"));
+        if let (Some(f), Some(v)) = (step.fill, pvol.as_deref()) {
+            if launched {
+                let (parent, cluster, slot) = (v.parent.clone(), v.cluster, fill_slot.clone());
+                session_launch::set_pre_spawn(Box::new(move || {
+                    let note = match f {
+                        StepFill::Unfill => {
+                            let was = profile_root::unfill(&parent)?;
+                            slot.lock().unwrap_or_else(|e| e.into_inner()).2 =
+                                updater::volume_space(&parent).ok().map(|(free, _, _)| free);
+                            format!("+unfill: filler of {was} bytes deleted")
+                        }
+                        StepFill::Free(left) | StepFill::Hold(left) => {
+                            let (size, after) = profile_root::set_free(&parent, cluster, left)?;
+                            slot.lock().unwrap_or_else(|e| e.into_inner()).2 = Some(after);
+                            if let StepFill::Hold(_) = f {
+                                slot.lock().unwrap_or_else(|e| e.into_inner()).1 =
+                                    Some(profile_root::Hold::start(&parent, cluster, left)?);
+                            }
+                            format!("+{}: filler {size} bytes, {after} bytes free at the spawn", f.label())
+                        }
+                    };
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(note);
+                    Ok(())
+                }));
+            }
+        }
         let mut console: Option<PathBuf> = None;
         let mut click_note: Option<String> = None;
         let (verdict, hits, end) = if !launched {
@@ -1381,8 +1576,44 @@ profile-root.txt)\n",
                 }
             }
         };
-        // SR-C1 +strip, then +nopage's value put back (the launch has exited).
+        // SR6b-run: the hold stopped, the level recorded (a launch that never
+        // spawned leaves the hook armed: disarm it).
         let mut mod_notes: Vec<String> = click_note.into_iter().collect();
+        if step.fill.is_some() {
+            session_launch::clear_pre_spawn();
+            let (note, hold, at_spawn) = {
+                let mut g = fill_slot.lock().unwrap_or_else(|e| e.into_inner());
+                (g.0.take(), g.1.take(), g.2.take())
+            };
+            if let (Some(v), Some(free), Some(f)) = (pvol.as_deref_mut(), at_spawn, step.fill) {
+                v.points.push((format!("step {n}: at the spawn (+{})", f.label()), free));
+            }
+            match &note {
+                Some(t) => log(format!("  {t}\n")),
+                None => log("  filler level not applied (no spawn)\n".to_string()),
+            }
+            if let Some(h) = hold {
+                let st = h.finish();
+                log(st.render());
+                mod_notes.push(format!("hold {} min {}", st.target, st.min_free));
+            } else if let Some(f) = step.fill {
+                mod_notes.push(f.label());
+            }
+        }
+        if launched {
+            let after = file_stamp(&profile.join("prefs.js"));
+            log(format!(
+                "  prefs.js: {} (before {}, after {})\n",
+                if after == prefs_before { "NOT rewritten by the launch" } else { "rewritten by the launch" },
+                prefs_before.as_deref().unwrap_or("absent"),
+                after.as_deref().unwrap_or("absent")
+            ));
+            let tmp = leftover_tmp(&profile);
+            if !tmp.is_empty() {
+                log(format!("  leftover temp files: {}\n", tmp.join(", ")));
+            }
+        }
+        // SR-C1 +strip, then +nopage's value put back (the launch has exited).
         if step.has(StepMod::Strip) && launched {
             let (files, skipped) = strip_session_files(&profile, launch_start);
             log(render_strip(&files, &skipped));

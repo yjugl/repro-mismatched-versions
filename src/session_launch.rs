@@ -438,6 +438,22 @@ pub fn drop_main_window(profile: &Path) -> Result<Option<String>, String> {
     Ok(Some(removed.to_string()))
 }
 
+/// SR6b-run: a hook run once just before the next `session_launch`'s spawn,
+/// after the harness's own profile edits (`user.js`, `xulstore.json`, the
+/// console file): `--session-seq`'s per-step filler level (`+free=` /
+/// `+hold=` / `+unfill`, `profile_root::StepFill`). An error fails the launch.
+type PreSpawn = Box<dyn FnOnce() -> Result<(), String> + Send>;
+static PRE_SPAWN: std::sync::Mutex<Option<PreSpawn>> = std::sync::Mutex::new(None);
+
+pub fn set_pre_spawn(f: PreSpawn) {
+    *PRE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// Disarm a `set_pre_spawn` hook no launch took (a launch that never spawned).
+pub fn clear_pre_spawn() {
+    *PRE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn set_console_dir(dir: PathBuf) {
     let _ = CONSOLE_DIR.set(dir);
 }
@@ -511,6 +527,11 @@ pub fn session_launch(
         .stderr(Stdio::from(err));
     // Marker port first (a `--marker-port` bind error must not leave a Firefox behind).
     updater::marker_port()?;
+    // SR6b-run: the step's filler level, now that the profile edits are done.
+    let pre_spawn = PRE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(f) = pre_spawn {
+        f()?;
+    }
     let start_sys = SystemTime::now();
     let start = Instant::now();
     let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;

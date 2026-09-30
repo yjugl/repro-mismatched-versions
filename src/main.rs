@@ -465,6 +465,9 @@ struct Config {
     /// `--fill-profile <BYTES|free=BYTES>` (SR-E2): a filler on the
     /// `--profile-root` volume after the seed.
     fill_profile: Option<profile_root::FillProfile>,
+    /// `--seed-pad [top:]<BYTES>` (SR6b-run, `session_seq::set_seed_pad`):
+    /// the seed's session files padded; only checked here.
+    seed_pad: bool,
     /// `--trim` (O27): drop `install\` and the profiles' contents (but
     /// `compatibility.ini`) from kept snapshots, except each delay's iter1
     /// and every DAMAGED / LOCKOUT one.
@@ -580,6 +583,7 @@ impl Default for Config {
             fill_slack: 0,
             profile_root: None,
             fill_profile: None,
+            seed_pad: false,
             trim: false,
             min_free: DEFAULT_MIN_FREE,
         }
@@ -1134,6 +1138,26 @@ OPTIONS:
                           NS_ERROR_FILE_NO_DEVICE_SPACE, ...) in
                           session-status.txt, their count in the summary's
                           end column. Deleted before the copy back.
+                          SR6b-run, per step (with --profile-root): the step
+                          mods +free=<BYTES> (filler resized or created just
+                          before the spawn so that BYTES are free), +hold=<BYTES>
+                          (the same, then a thread keeps the free space at
+                          BYTES while the launch runs: filler grown when
+                          Firefox frees space, shrunk when it writes, so a
+                          single write call larger than BYTES fails; a file
+                          written in smaller calls, e.g. prefs.js, may get
+                          through call by call) and +unfill (filler
+                          deleted: the space back); each step also logs
+                          whether prefs.js was rewritten and leftover temp
+                          files (*.tmp, prefs*.js).
+    --seed-pad [global:|top:]<BYTES>  (SR6b-run, --session-seq) After the seed,
+                          add BYTES of incompressible text to its session
+                          files (sessionstore.jsonlz4, recovery.jsonlz4,
+                          recovery.baklz4) under the key bug1681745-repro-pad:
+                          in `global` (default; carried into every later
+                          write: a large session) or at the top level (top:,
+                          dropped by the next write: only the file the next
+                          launch copies to its upgrade backup is large).
     --trim                (O27) After each attempt's records are written,
                           delete the snapshot's install\\ (and install.bak\\)
                           and everything in its *profile\\ directories but
@@ -1959,6 +1983,9 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     // SR-E2: --profile-root / --fill-profile, --session-seq only.
     if cfg.fill_profile.is_some() && cfg.profile_root.is_none() {
         return Err("--fill-profile requires --profile-root (the filler fills the profile volume, never the repo's)".to_string());
+    }
+    if cfg.seed_pad && cfg.session_seq.is_none() {
+        return Err("--seed-pad is for a --session-seq run".to_string());
     }
     if cfg.profile_root.is_some() && cfg.session_seq.is_none() {
         return Err("--profile-root is for a --session-seq run (sweep attempts keep their profiles in work\\<run>\\)".to_string());
@@ -5155,6 +5182,11 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--relaunch-check" => cfg.relaunch_check = true,
             "--drop-window-geometry" => session_launch::set_drop_window_geometry(),
+            "--seed-pad" => {
+                let v = next_val(&mut args, "--seed-pad")?;
+                session_seq::set_seed_pad(session_seq::SeedPad::parse(&v)?);
+                cfg.seed_pad = true;
+            }
             "--relaunch-visible" => cfg.relaunch_visible = true,
             "--relaunch-click" => {
                 let v = next_val(&mut args, "--relaunch-click")?;

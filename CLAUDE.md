@@ -79,6 +79,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iteration
 cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --hold-draft --stray-exit kill-after-write --stray-write-any --session-relaunch tree --drop-window-geometry --marker-port 62451 --seed-from work/<prev>/ffprofile --tag sr5-k3-r2  # SR5-run retry-loop round (driver work/sr5-out/chain.sh): --stray-write-any kills at the first recovery write even without the seed (else at 20 s, after the latestBuildID flush)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --delays 0 --iterations 1 --no-stray --seed-from work/sr-e1-r1-pause-iter1-ROLLBACK-AHEAD-LOCKOUT/ffprofile-session-to --marker-port 62400 --session-relaunch tree --tag sr-e1-r2  # SR-E1: a second round on an earlier run's profile: ffprofile/ = a copy of DIR (no seed launch), the seed (URLs, port, FROM, prefs) from DIR's parent's session-seed.txt (copied next to it), seed-from.txt; the marker takes the seed's port if --marker-port is not given (warning if taken / different); also with --session-seq (a launch between two sweep rounds)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --profile-root Y:\sr-e2 --fill-profile free=1M --tag sr-e2  # SR-E2: the --session-seq profile in Y:\sr-e2\<run>\ffprofile (seed included; consoles, step<N>\ and records stay in work\<run>\), --fill-profile BYTES|free=BYTES plants Y:\sr-e2\<run>\fill-profile.filler after the seed; per step the free space around the launch and the console's write-failure lines; profile moved/copied home at the end, profile-root.txt (--session-seq only)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --seed-pad 64K --session-seq to:clean+hold=16K,to:clean+hold=16K,to:clean+unfill --profile-root Y:\sr6b --drop-window-geometry --tag sr6b-g64-h16k  # SR6b-run: per-step filler levels (--profile-root only): +free=<BYTES> (filler resized just before the spawn), +hold=<BYTES> (kept at BYTES during the launch by a thread: a single write call larger than BYTES fails, a file written in smaller calls such as prefs.js may get through), +unfill (space back); --seed-pad [global:|top:]<BYTES> pads the seed's session files (global = carried by every later write, top = only the file the next launch copies to its upgrade backup)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
 cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
 powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
@@ -521,6 +522,16 @@ building blocks.
   lines of failed writes: `SessionWriter.write, Caught exception`,
   `NS_ERROR_FILE_NO_DEVICE_SPACE`, ...). `session_launch::set_console_dir`
   keeps the consoles in `work\<run>\` (a full volume would lose them).
+  SR6b-run: `StepFill` (step mods `+free=` / `+hold=` / `+unfill`, applied
+  by `session_seq` through `session_launch::set_pre_spawn`, a hook run just
+  before the spawn, after the harness's own profile edits), `set_free` /
+  `unfill`, `Hold` (a thread polling `GetDiskFreeSpaceExW` every ~0.2 ms and
+  resizing the filler to keep the target; `HoldStats` = min / max free,
+  bytes Firefox wrote / freed, starved polls). `session_seq` also logs per
+  step whether `prefs.js` was rewritten and leftover `*.tmp` / `prefs*.js`,
+  and `--seed-pad` (`SeedPad`, `pad_seed_files`: key `bug1681745-repro-pad`,
+  xorshift base64 text, in `global` or at the top level of the seed's
+  clean / recovery / recoveryBackup files).
 - **`uia.rs`** — SR-F1, UI Automation clicks in Gecko windows (no Win32
   child controls): `ClickSpec` (`parse`: the name plus aliases, `Quit` /
   `Exit` / `accept` = the downgrade window's `Exit`, `extra1` / `create` =
