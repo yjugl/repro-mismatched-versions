@@ -8,6 +8,9 @@
 //! prefs.js with `browser.startup.page`, FROM's milestone prefs, N marker
 //! URLs, a visible clean exit). `install\` is listed before and after (sizes,
 //! mtimes: the seed must not change it) and classified by the caller.
+//! SR-E1 `--seed-from`: `ffprofile/` is a copy of an earlier run's profile
+//! instead (`session_seq::carry_seed`), so an attempt continues on the
+//! profile an earlier round left (its stamp, upgrade backups, prefs).
 //!
 //! Points: the profile's session report and `prefs.js` checks right after
 //! the seed (`session-seed/` copy), right after the updater (what the stray
@@ -30,7 +33,7 @@ use crate::mar::read_ini_value;
 use crate::profile::{self, Stamp};
 use crate::session::{self, ExpectedSeed, PrefsFile, ProfileSessions};
 use crate::session_launch::{self, SessionExit, SessionLaunch};
-use crate::session_seq::{copy_session_files, seed_profile, SeedInfo, SeedSpec, StepVerdict};
+use crate::session_seq::{copy_session_files, seed_from_source, seeded_page, write_seed_records, SeedInfo, SeedSource, StepVerdict};
 use crate::updater;
 
 const PAGE_PREF: &str = "browser.startup.page";
@@ -137,14 +140,21 @@ impl SweepSeed {
 }
 
 /// Seed `profile` (`<run>/ffprofile`) with the attempt's `install` (FROM),
-/// `install\` listed before and after. Writes `<run>/session-seed.txt` and
-/// copies the seeded session files to `<run>/session-seed/`.
-pub fn seed_attempt(install: &Path, profile: &Path, spec: &SeedSpec, from_label: &str) -> Result<SweepSeed, String> {
+/// or (SR-E1 `--seed-from`) replace it by a copy of an earlier run's profile;
+/// `install\` listed before and after. Writes `<run>/session-seed.txt` (and
+/// `seed-from.txt` for a carried seed) and copies the seeded session files to
+/// `<run>/session-seed/`.
+pub fn seed_attempt(install: &Path, profile: &Path, source: &SeedSource, from_label: &str) -> Result<SweepSeed, String> {
     let run_dir = profile.parent().ok_or_else(|| format!("{}: no parent", profile.display()))?;
     let run = run_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let before = tree_listing(install)?;
-    println!("    seed: FROM visible on ffprofile/ with {} marker URL(s), exit {} ...", spec.n, spec.exit.label());
-    let info = seed_profile(install, profile, &run, spec, from_label)?;
+    match source {
+        SeedSource::Fresh(spec) => {
+            println!("    seed: FROM visible on ffprofile/ with {} marker URL(s), exit {} ...", spec.n, spec.exit.label())
+        }
+        SeedSource::From(src) => println!("    seed: ffprofile/ = a copy of {} (--seed-from) ...", src.display()),
+    }
+    let info = seed_from_source(source, install, profile, &run, from_label)?;
     let done = Instant::now();
     let after = tree_listing(install)?;
     let mut tree_changes = Vec::new();
@@ -158,14 +168,17 @@ pub fn seed_attempt(install: &Path, profile: &Path, spec: &SeedSpec, from_label:
     for rel in after.keys().filter(|r| !before.contains_key(*r)) {
         tree_changes.push(format!("added: {rel}"));
     }
-    let seed_txt = run_dir.join("session-seed.txt");
-    fs::write(&seed_txt, info.render()).map_err(|e| format!("write {}: {e}", seed_txt.display()))?;
+    write_seed_records(&info, run_dir)?;
     copy_session_files(profile, &run_dir.join("session-seed"))?;
-    let (hit, of) = info.launch.hit_count();
+    if let Some(c) = info.carried() {
+        for w in &c.warnings {
+            println!("    seed: WARNING: {w}");
+        }
+    }
     println!(
-        "    seed: {} ({hit}/{of} hits, {}); install\\ {}",
+        "    seed: {} ({}); install\\ {}",
         if info.ok() { "OK" } else { "FAILED" },
-        info.launch.end_label(),
+        info.summary(),
         if tree_changes.is_empty() { "unchanged".to_string() } else { format!("CHANGED ({} files)", tree_changes.len()) }
     );
     Ok(SweepSeed { info, files: before.len(), tree_changes, at_from: None, done })
@@ -375,16 +388,22 @@ impl SweepSession {
     /// Starts with the "seed" point, read from `<run>/session-seed/`.
     pub fn new(seed: SweepSeed, run_dir: &Path) -> SweepSession {
         let expected = ExpectedSeed { source: "the attempt's session-seed.txt".to_string(), ..seed.info.expected() };
-        let page = seed
-            .info
-            .prefs_js
-            .lines()
-            .filter_map(session::parse_user_pref)
-            .find(|(n, _)| n == PAGE_PREF)
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .unwrap_or(3);
+        let page = seeded_page(&seed.info.prefs_js).unwrap_or(3);
         let seed_point = SessionPoint::read("seed", run_dir, "session-seed", &expected, page, None);
         SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, page }
+    }
+
+    /// The profile-verdict note: a fresh seed stamps FROM; a carried profile
+    /// keeps the stamp its earlier run left (SR-E1).
+    fn stamp_note(&self) -> String {
+        match self.seed.info.carried() {
+            None => SEEDED_STAMP_NOTE.to_string(),
+            Some(c) => format!(
+                "a carried ffprofile/ (--seed-from) starts with its earlier run's stamp, {}, not FROM's, so its \
+verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
+                c.stamp.as_ref().map_or("(none)".to_string(), |s| s.to_string())
+            ),
+        }
     }
 
     /// SR-D2: the pause stray's session, and a point on its copy of the
@@ -407,8 +426,8 @@ impl SweepSession {
 
     /// A point on `ffprofile/` (and the seed's marker hits so far).
     pub fn point(&mut self, label: &str, run_dir: &Path) {
-        let run = run_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let prefix = format!("{}{run}/", session::SEED_PATH_PREFIX);
+        // The seed's run (a carried seed's URLs name the original run).
+        let prefix = self.seed.info.path_prefix();
         self.update_hits = updater::marker_hits(&prefix, self.seed.done)
             .into_iter()
             .map(|h| (h.at.saturating_duration_since(self.seed.done).as_millis() as u64, h.path, h.owner))
@@ -502,14 +521,19 @@ impl SweepSession {
     /// The lines for the attempt's report.
     pub fn report_lines(&self) -> String {
         let mut s = String::new();
-        let (hit, of) = self.seed.info.launch.hit_count();
         let _ = writeln!(
             s,
-            "    session seed: {} ({hit}/{of} hits, {}; install\\ {}); {SEEDED_STAMP_NOTE}",
+            "    session seed: {} ({}; install\\ {}); {}",
             if self.seed.info.ok() { "OK" } else { "FAILED" },
-            self.seed.info.launch.end_label(),
-            if self.seed.tree_ok() { "still at FROM" } else { "CHANGED BY THE SEED" }
+            self.seed.info.summary(),
+            if self.seed.tree_ok() { "still at FROM" } else { "CHANGED BY THE SEED" },
+            self.stamp_note()
         );
+        if let Some(c) = self.seed.info.carried() {
+            for w in &c.warnings {
+                let _ = writeln!(s, "    session seed WARNING: {w}");
+            }
+        }
         let _ = writeln!(s, "    seed marker requests after the seed (stray, callback, chain / relaunch-check launches): {}", self.update_hits.len());
         if let Some((summary, _)) = &self.stray {
             let _ = writeln!(s, "    {summary}");
@@ -535,8 +559,20 @@ impl SweepSession {
     /// `session-status.txt`.
     pub fn render(&self) -> String {
         let mut s = String::from("SR-D1 seeded sweep attempt: session status\n");
-        let _ = writeln!(s, "Note: {SEEDED_STAMP_NOTE}.");
-        let _ = writeln!(s, "\n== Seed (session-seed.txt; its files in session-seed/) ==");
+        let _ = writeln!(s, "Note: {}.", self.stamp_note());
+        match self.seed.info.carried() {
+            None => {
+                let _ = writeln!(s, "\n== Seed (session-seed.txt; its files in session-seed/) ==");
+            }
+            Some(c) => {
+                let _ = writeln!(
+                    s,
+                    "\n== Seed carried from {} (SR-E1 --seed-from: seed-from.txt; the original session-seed.txt copied; \
+the copied files in session-seed/) ==",
+                    c.source.display()
+                );
+            }
+        }
         s.push_str(&self.seed.info.render());
         s.push_str(&self.seed.render_tree());
         let _ = writeln!(
@@ -571,10 +607,15 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
             let _ = writeln!(s, "  {:<36} {:<14} {:<6} {:<16} {:<40} {:<9} {}", label, v, h, p.pick, p.on_disk, size, p.flags());
         };
         let _ = writeln!(s, "  {:<36} {:<14} {:<6} {:<16} {:<40} {:<9} flags", "point", "verdict", "hits", "load pick", "seed on disk", "prefs.js");
-        let (hit, of) = self.seed.info.launch.hit_count();
+        let seed_verdict = match (self.seed.info.carried().is_some(), self.seed.info.ok()) {
+            (false, true) => "SEED-OK",
+            (false, false) => "SEED-FAILED",
+            (true, true) => "SEED-CARRIED",
+            (true, false) => "CARRY-FAILED",
+        };
         for (i, p) in self.points.iter().enumerate() {
             if i == 0 {
-                row(&mut s, &p.label, if self.seed.info.ok() { "SEED-OK" } else { "SEED-FAILED" }, &format!("{hit}/{of}"), p);
+                row(&mut s, &p.label, seed_verdict, &self.seed.info.hits_label(), p);
             } else {
                 row(&mut s, &p.label, "-", "-", p);
             }

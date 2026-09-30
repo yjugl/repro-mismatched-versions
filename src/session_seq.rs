@@ -21,6 +21,12 @@
 //! file the launch wrote (`lastSessionState`, and the seeded recently closed
 //! tabs / windows / group tabs, where a clean deferred exit keeps it), so the
 //! files hold the homepage-only session a broken tree would write.
+//!
+//! SR-E1: `--seed-from <DIR>` (`SeedSource::From`, `carry_seed`) replaces the
+//! seed launch by a copy of an earlier run's profile (without `parent.lock`);
+//! the seed (URLs, marker port, FROM, the seeded prefs) comes from its run's
+//! `session-seed.txt`, which is copied next to the new profile, and the carry
+//! is recorded in `seed-from.txt`. Used by the sweep and `--session-seq`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -66,16 +72,54 @@ pub struct SeedSpec {
     pub exit: SessionExit,
 }
 
-/// What the seed did (`session-seed.txt`).
+/// SR-E1: where a profile's seed comes from.
+#[derive(Clone, Debug)]
+pub enum SeedSource {
+    /// `--seed-session`: a FROM launch on a fresh profile.
+    Fresh(SeedSpec),
+    /// `--seed-from <DIR>`: an earlier run's profile, copied.
+    From(PathBuf),
+}
+
+/// How the seed got there.
+pub enum SeedOrigin {
+    /// `--seed-session`: the seed launch (SR-B3).
+    Launch(SessionLaunch),
+    /// `--seed-from` (SR-E1): the earlier profile copied, no launch.
+    Carried(CarriedSeed),
+}
+
+/// SR-E1 `--seed-from <DIR>`: the earlier profile and its run's seed record.
+pub struct CarriedSeed {
+    /// DIR, as given.
+    pub source: PathBuf,
+    /// Its run's `session-seed.txt` (DIR's parent's, else DIR's own).
+    pub seed_txt: PathBuf,
+    /// That file's text (copied next to the new profile as `session-seed.txt`).
+    pub seed_text: String,
+    /// This harness process's marker port (the seed's is `SeedInfo::port`).
+    pub port_now: u16,
+    /// The copied profile's stamp, and this run's FROM stamp.
+    pub stamp: Option<Stamp>,
+    pub run_from: Stamp,
+    /// Warnings (marker ports differ, ...): recorded, not failures.
+    pub warnings: Vec<String>,
+}
+
+/// What the seed did (`session-seed.txt`; `seed-from.txt` for a carried seed).
 pub struct SeedInfo {
     pub profile: PathBuf,
     pub urls: Vec<String>,
+    /// The marker port the seed's URLs point at.
     pub port: u16,
+    /// The seed's FROM (for a carried seed: the original seed's).
     pub from_label: String,
     pub from_stamp: Stamp,
     pub milestone: String,
+    /// The seed's `prefs.js` before its first launch (for a carried seed: the
+    /// `user_pref` lines the original `session-seed.txt` lists).
     pub prefs_js: String,
-    pub launch: SessionLaunch,
+    pub origin: SeedOrigin,
     pub checks: Vec<(String, bool)>,
     pub report: String,
 }
@@ -89,8 +133,65 @@ impl SeedInfo {
         ExpectedSeed { paths: self.urls.iter().filter_map(|u| seed_path(u)).collect(), source: "the seed".to_string() }
     }
 
-    /// `session-seed.txt` (SR-B1's `read_seed_file` takes every seeded URL in it).
+    /// The seed launch (none for a carried seed).
+    pub fn launch(&self) -> Option<&SessionLaunch> {
+        match &self.origin {
+            SeedOrigin::Launch(l) => Some(l),
+            SeedOrigin::Carried(_) => None,
+        }
+    }
+
+    pub fn carried(&self) -> Option<&CarriedSeed> {
+        match &self.origin {
+            SeedOrigin::Carried(c) => Some(c),
+            SeedOrigin::Launch(_) => None,
+        }
+    }
+
+    /// The seed launch's hits (`h/o`), or `carried`.
+    pub fn hits_label(&self) -> String {
+        match self.launch() {
+            Some(l) => {
+                let (h, o) = l.hit_count();
+                format!("{h}/{o}")
+            }
+            None => "carried".to_string(),
+        }
+    }
+
+    /// `<h>/<o> hits, <end>` for a seed launch, `carried from <DIR> (--seed-from)`.
+    pub fn summary(&self) -> String {
+        match self.launch() {
+            Some(_) => format!("{} hits, {}", self.hits_label(), self.end_label()),
+            None => self.end_label(),
+        }
+    }
+
+    /// How the seed launch ended, or where a carried seed comes from.
+    pub fn end_label(&self) -> String {
+        match &self.origin {
+            SeedOrigin::Launch(l) => l.end_label(),
+            SeedOrigin::Carried(c) => format!("carried from {} (--seed-from)", c.source.display()),
+        }
+    }
+
+    /// The marker path prefix of the seed's URLs,
+    /// `/bug1681745-repro/session/<the seed's run>/`.
+    pub fn path_prefix(&self) -> String {
+        self.urls
+            .first()
+            .and_then(|u| seed_path(u))
+            .and_then(|p| p.rsplit_once('/').map(|(d, _)| format!("{d}/")))
+            .unwrap_or_else(|| session::SEED_PATH_PREFIX.to_string())
+    }
+
+    /// `session-seed.txt` (SR-B1's `read_seed_file` takes every seeded URL in
+    /// it); for a carried seed, the `seed-from.txt` record.
     pub fn render(&self) -> String {
+        let launch = match &self.origin {
+            SeedOrigin::Launch(l) => l,
+            SeedOrigin::Carried(c) => return self.render_carried(c),
+        };
         let mut s = String::new();
         let _ = writeln!(s, "SR-B3 session seed: {}", if self.ok() { "OK" } else { "FAILED" });
         let _ = writeln!(s, "profile: {}", self.profile.display());
@@ -104,7 +205,7 @@ impl SeedInfo {
             self.milestone
         );
         let _ = writeln!(s, "marker port: {}", self.port);
-        let _ = writeln!(s, "exit mode: {}", self.launch.exit_mode.label());
+        let _ = writeln!(s, "exit mode: {}", launch.exit_mode.label());
         let _ = writeln!(s, "prefs.js written before the first launch:");
         for l in self.prefs_js.lines().filter(|l| l.starts_with("user_pref")) {
             let _ = writeln!(s, "  {l}");
@@ -114,7 +215,7 @@ impl SeedInfo {
         for u in &self.urls {
             let _ = writeln!(s, "  {u}");
         }
-        s.push_str(&self.launch.render());
+        s.push_str(&launch.render());
         let _ = writeln!(s, "  seed checks:");
         for (what, ok) in &self.checks {
             let _ = writeln!(s, "    [{}] {what}", if *ok { "ok" } else { "FAIL" });
@@ -125,6 +226,260 @@ impl SeedInfo {
         }
         s
     }
+
+    /// `seed-from.txt` (SR-E1): the copy, the checks and warnings, the copied
+    /// profile's report, then the original seed record.
+    fn render_carried(&self, c: &CarriedSeed) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "SR-E1 carried seed (--seed-from): {}", if self.ok() { "OK" } else { "FAILED" });
+        let _ = writeln!(s, "source profile: {} (copied without parent.lock)", c.source.display());
+        let _ = writeln!(s, "profile: {}", self.profile.display());
+        let _ = writeln!(s, "seed record: {} (copied next to the profile as session-seed.txt)", c.seed_txt.display());
+        let _ = writeln!(
+            s,
+            "original seed's FROM: {} (version {}, platform build ID {}); this run's FROM stamp: {}",
+            self.from_label, self.from_stamp.version, self.from_stamp.platform_build_id, c.run_from
+        );
+        let _ = writeln!(
+            s,
+            "marker port: the seed's URLs {}, this run's listener {}{}",
+            self.port,
+            c.port_now,
+            if self.port == c.port_now { " (same: restored tabs reach the marker)" } else { " (DIFFERENT, see the warnings)" }
+        );
+        let _ = writeln!(
+            s,
+            "carried profile stamp: {} ({})",
+            c.stamp.as_ref().map_or("(none)".to_string(), |s| s.to_string()),
+            stamp_relation(c.stamp.as_ref(), &c.run_from)
+        );
+        let _ = writeln!(
+            s,
+            "seeded browser.startup.page (the SR6 reference): {}",
+            seeded_page(&self.prefs_js).map_or("(unset)".to_string(), |p| p.to_string())
+        );
+        let _ = writeln!(s, "URLs ({}):", self.urls.len());
+        for u in &self.urls {
+            let _ = writeln!(s, "  {u}");
+        }
+        let _ = writeln!(s, "  seed checks:");
+        for (what, ok) in &self.checks {
+            let _ = writeln!(s, "    [{}] {what}", if *ok { "ok" } else { "FAIL" });
+        }
+        for w in &c.warnings {
+            let _ = writeln!(s, "  WARNING: {w}");
+        }
+        let _ = writeln!(s, "session report of the copied profile:");
+        for l in self.report.lines() {
+            let _ = writeln!(s, "  {l}");
+        }
+        let _ = writeln!(s, "the original seed record ({}):", c.seed_txt.display());
+        for l in c.seed_text.lines() {
+            let _ = writeln!(s, "  | {l}");
+        }
+        s
+    }
+}
+
+/// `browser.startup.page` in a seed's `prefs.js` text.
+pub fn seeded_page(prefs_js: &str) -> Option<i64> {
+    prefs_js.lines().filter_map(session::parse_user_pref).find(|(n, _)| n == PAGE_PREF).and_then(|(_, v)| v.trim().parse().ok())
+}
+
+/// A carried profile's stamp against this run's FROM.
+fn stamp_relation(stamp: Option<&Stamp>, from: &Stamp) -> String {
+    let Some(st) = stamp else { return "no stamp".to_string() };
+    let (a, b) = (crate::profile::major(&st.version), crate::profile::major(&from.version));
+    if st == from {
+        "this run's FROM build".to_string()
+    } else if a > b {
+        format!("AHEAD of this run's FROM (major {a} > {b}): FROM shows the downgrade window on it")
+    } else if a < b {
+        format!("older than this run's FROM (major {a} < {b})")
+    } else {
+        "same major as this run's FROM, another build".to_string()
+    }
+}
+
+/// What `carry_seed` takes from a `session-seed.txt` (`SeedInfo::render`'s
+/// format; a carried seed's run holds a copy of the original).
+struct SeedRecord {
+    urls: Vec<String>,
+    port: u16,
+    from_label: String,
+    from_stamp: Stamp,
+    milestone: String,
+    prefs_js: String,
+}
+
+fn parse_seed_record(text: &str) -> Result<SeedRecord, String> {
+    let mut port = None;
+    let mut from = None;
+    let mut urls = Vec::new();
+    let mut prefs = String::new();
+    let mut block = "";
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("marker port: ") {
+            port = port.or_else(|| v.trim().parse::<u16>().ok());
+        } else if let Some(v) = line.strip_prefix("FROM: ") {
+            from = from.or(Some(v.to_string()));
+        }
+        if line.starts_with("prefs.js written before the first launch:") {
+            block = "prefs";
+            continue;
+        }
+        if line.starts_with("URLs (") {
+            block = "urls";
+            continue;
+        }
+        if !line.starts_with("  ") {
+            block = "";
+            continue;
+        }
+        let t = line.trim();
+        match block {
+            "prefs" if t.starts_with("user_pref(") => {
+                prefs.push_str(t);
+                prefs.push_str("\r\n");
+            }
+            "urls" if seed_path(t).is_some() => urls.push(t.to_string()),
+            "urls" => block = "",
+            _ => {}
+        }
+    }
+    let port = port.ok_or("no `marker port:` line")?;
+    let from = from.ok_or("no `FROM:` line")?;
+    if urls.is_empty() {
+        return Err("no seeded URL under `URLs (N):`".to_string());
+    }
+    // `<label> (version V, app build ID A, platform build ID P, Milestone M)`
+    let (label, rest) = from.split_once(" (").ok_or_else(|| format!("FROM line {from:?}"))?;
+    let field = |key: &str| -> Result<String, String> {
+        rest.trim_end_matches(')')
+            .split(", ")
+            .find_map(|f| f.strip_prefix(key).map(|v| v.trim().to_string()))
+            .ok_or_else(|| format!("FROM line {from:?}: no {key}"))
+    };
+    Ok(SeedRecord {
+        urls,
+        port,
+        from_label: label.to_string(),
+        from_stamp: Stamp {
+            version: field("version ")?,
+            app_build_id: field("app build ID ")?,
+            platform_build_id: field("platform build ID ")?,
+        },
+        milestone: field("Milestone ")?,
+        prefs_js: prefs,
+    })
+}
+
+/// The `session-seed.txt` of a `--seed-from` profile's run: DIR's parent's
+/// (`<snapshot>/ffprofile-session-tree/`, `<session-n>/ffprofile/`), else
+/// DIR's own.
+pub fn seed_record_path(src: &Path) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(p) = src.parent() {
+        candidates.push(p.join("session-seed.txt"));
+    }
+    candidates.push(src.join("session-seed.txt"));
+    candidates.iter().find(|c| c.is_file()).cloned().ok_or_else(|| {
+        format!(
+            "--seed-from {}: no session-seed.txt in its parent nor in it (give the profile of a seeded run, \
+e.g. <snapshot>/ffprofile-session-tree or work/session-<n>/ffprofile)",
+            src.display()
+        )
+    })
+}
+
+/// The seed's marker port of a `--seed-from` profile's run (adopted when no
+/// `--marker-port` is given).
+pub fn seed_record_port(src: &Path) -> Result<u16, String> {
+    let path = seed_record_path(src)?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_seed_record(&text).map(|r| r.port).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// SR-E1: point the copied profile's `pkcs11.txt` at the profile itself.
+/// NSS records its database directory there as an absolute path
+/// (`configdir='sql:<dir>'`); a copy keeps the original's (for a snapshot's
+/// `ffprofile-session-*`, the run's `ffprofile` before the rename), so the
+/// carried profile would use another directory's (or no) `cert9.db` /
+/// `key4.db`. Returns what was done, for the seed checks.
+fn repoint_pkcs11(profile: &Path) -> Result<String, String> {
+    let path = profile.join("pkcs11.txt");
+    let Ok(text) = fs::read_to_string(&path) else { return Ok("pkcs11.txt: none in the copy".to_string()) };
+    let key = "configdir='sql:";
+    let Some(start) = text.find(key).map(|i| i + key.len()) else {
+        return Ok("pkcs11.txt: no configdir, left as it is".to_string());
+    };
+    let Some(len) = text[start..].find('\'') else { return Ok("pkcs11.txt: unterminated configdir, left as it is".to_string()) };
+    let old = &text[start..start + len];
+    // NSS writes the path with doubled backslashes.
+    let new = profile.to_string_lossy().replace('\\', "\\\\");
+    if old == new {
+        return Ok("pkcs11.txt: configdir already the copy's".to_string());
+    }
+    let out = format!("{}{new}{}", &text[..start], &text[start + len..]);
+    fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(format!("pkcs11.txt: NSS configdir {} -> the copy (NSS keeps an absolute path)", old.replace("\\\\", "\\")))
+}
+
+/// SR-E1 `--seed-from <DIR>`: `profile` replaced by a copy of `src` (without
+/// `parent.lock`), the seed taken from `src`'s run's `session-seed.txt`, no
+/// launch. `install` is this run's FROM (for the stamp comparison). The
+/// caller writes the original record next to the profile (`session-seed.txt`)
+/// and this one's `render()` as `seed-from.txt`.
+pub fn carry_seed(src: &Path, profile: &Path, install: &Path) -> Result<SeedInfo, String> {
+    if !src.is_dir() {
+        return Err(format!("--seed-from {}: not a directory", src.display()));
+    }
+    if !src.join("prefs.js").is_file() {
+        return Err(format!("--seed-from {}: no prefs.js (not a profile)", src.display()));
+    }
+    let seed_txt = seed_record_path(src)?;
+    let seed_text = fs::read_to_string(&seed_txt).map_err(|e| format!("read {}: {e}", seed_txt.display()))?;
+    let rec = parse_seed_record(&seed_text).map_err(|e| format!("{}: {e}", seed_txt.display()))?;
+    let run_from = Stamp::expected(install)?;
+    updater::remove_tree_retry(profile)?;
+    updater::copy_profile(src, profile)?;
+    // The session test prefs (already there in a seeded run's profile).
+    session_launch::ensure_session_user_js(profile)?;
+    let pkcs11 = repoint_pkcs11(profile)?;
+    let port_now = updater::marker_port()?;
+    let mut warnings = Vec::new();
+    if port_now != rec.port {
+        warnings.push(format!(
+            "the seed's URLs point at marker port {} but this run's listener is on {port_now}: restored tabs \
+do not reach it, so launch verdicts read NOT-RESTORED; the on-disk counts (seed verdicts) still work. \
+Re-run with --marker-port {}.",
+            rec.port, rec.port
+        ));
+    }
+    let stamp = Stamp::read(profile);
+    if stamp.as_ref().is_some_and(|s| crate::profile::major(&s.version) > crate::profile::major(&run_from.version)) {
+        warnings.push(format!("the carried profile is {}.", stamp_relation(stamp.as_ref(), &run_from)));
+    }
+    let expected = ExpectedSeed { paths: rec.urls.iter().filter_map(|u| seed_path(u)).collect(), source: "the seed".to_string() };
+    let ps = ProfileSessions::read(profile);
+    let checks = vec![
+        (format!("{}: {} seeded URL(s), marker port {}", seed_txt.display(), rec.urls.len(), rec.port), true),
+        (format!("profile copied from {}", src.display()), true),
+        (pkcs11, true),
+        (format!("the copied profile's seed on disk: {} (recorded, not a condition)", ps.verdict(&expected)), true),
+    ];
+    Ok(SeedInfo {
+        profile: profile.to_path_buf(),
+        urls: rec.urls,
+        port: rec.port,
+        from_label: rec.from_label,
+        from_stamp: rec.from_stamp,
+        milestone: rec.milestone,
+        prefs_js: rec.prefs_js,
+        origin: SeedOrigin::Carried(CarriedSeed { source: src.to_path_buf(), seed_txt, seed_text, port_now, stamp, run_from, warnings }),
+        checks,
+        report: ps.report(&expected),
+    })
 }
 
 /// The seed's `prefs.js` (before the first launch).
@@ -211,12 +566,38 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
         from_stamp,
         milestone,
         prefs_js,
-        launch,
+        origin: SeedOrigin::Launch(launch),
         checks,
         report: String::new(),
     };
     let report = ps.report(&info.expected());
     Ok(SeedInfo { report, ..info })
+}
+
+/// Seed `profile` (`--seed-session`, a FROM launch of `install`) or carry an
+/// earlier run's profile into it (`--seed-from`, SR-E1).
+pub fn seed_from_source(source: &SeedSource, install: &Path, profile: &Path, run: &str, from_label: &str) -> Result<SeedInfo, String> {
+    match source {
+        SeedSource::Fresh(spec) => seed_profile(install, profile, run, spec, from_label),
+        SeedSource::From(src) => carry_seed(src, profile, install),
+    }
+}
+
+/// The seed's records in `dir`: `session-seed.txt` (the seed's own record,
+/// or for a carried seed a copy of the original, whose URLs SR-B1 and the
+/// pause stray read) and, carried, `seed-from.txt`. Returns the path of
+/// `session-seed.txt`.
+pub fn write_seed_records(info: &SeedInfo, dir: &Path) -> Result<PathBuf, String> {
+    let seed_txt = dir.join("session-seed.txt");
+    let write = |p: &Path, text: &str| fs::write(p, text).map_err(|e| format!("write {}: {e}", p.display()));
+    match info.carried() {
+        None => write(&seed_txt, &info.render())?,
+        Some(c) => {
+            write(&seed_txt, &c.seed_text)?;
+            write(&dir.join("seed-from.txt"), &info.render())?;
+        }
+    }
+    Ok(seed_txt)
 }
 
 // ---------------------------------------------------------------------------
@@ -736,7 +1117,7 @@ pub fn session_seq(
     to_base: &Path,
     from_label: &str,
     to_label: &str,
-    spec: &SeedSpec,
+    source: &SeedSource,
     steps: &[SeqStep],
     mix: Option<&Path>,
 ) -> Result<ExitCode, String> {
@@ -772,12 +1153,21 @@ pub fn session_seq(
 
     // The seed: FROM at the same path the steps use.
     updater::copy_tree(from_base, &install)?;
-    let seed = seed_profile(&install, &profile, &run, spec, from_label)?;
+    let seed = seed_from_source(source, &install, &profile, &run, from_label)?;
     let seed_txt = seed.render();
-    let seed_path_txt = dir.join("session-seed.txt");
-    fs::write(&seed_path_txt, &seed_txt).map_err(|e| format!("write {}: {e}", seed_path_txt.display()))?;
+    let seed_path_txt = write_seed_records(&seed, dir)?;
     let seed_copy = copy_session_files(&profile, &dir.join("seed"))?;
-    log(format!("\n[seed] FROM on a fresh profile, {} URL(s), exit {} (session-seed.txt):\n", spec.n, spec.exit.label()));
+    match source {
+        SeedSource::Fresh(spec) => log(format!(
+            "\n[seed] FROM on a fresh profile, {} URL(s), exit {} (session-seed.txt):\n",
+            spec.n,
+            spec.exit.label()
+        )),
+        SeedSource::From(src) => log(format!(
+            "\n[seed] carried from {} (--seed-from, SR-E1; seed-from.txt, the original record copied as session-seed.txt):\n",
+            src.display()
+        )),
+    }
     log(seed_txt.lines().map(|l| format!("  {l}\n")).collect());
     log(format!("  copied to seed/: {}\n", seed_copy.join(", ")));
     let expected = ExpectedSeed { source: format!("from {}", seed_path_txt.display()), ..seed.expected() };

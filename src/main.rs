@@ -416,6 +416,9 @@ struct Config {
     marker_port: Option<u16>,
     /// `--seed-session <N>` (SR-B3): seed a profile with N marker URLs.
     seed_session: Option<usize>,
+    /// `--seed-from <DIR>` (SR-E1): instead of seeding, copy an earlier run's
+    /// seeded profile (and its run's `session-seed.txt`).
+    seed_from: Option<PathBuf>,
     /// `--startup-page <V>` (SR-B3): the seed's `browser.startup.page` (default 3).
     startup_page: Option<i64>,
     /// `--resume-session-once` (SR-B3): the seed also sets `resume_session_once`.
@@ -542,6 +545,7 @@ impl Default for Config {
             session_urls: 3,
             marker_port: None,
             seed_session: None,
+            seed_from: None,
             startup_page: None,
             resume_session_once: false,
             seed_exit: None,
@@ -1170,6 +1174,23 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           seed, after the updater (after a --chain, after
                           the --relaunch-check relaunch) and after each
                           --session-relaunch, and a summary table.
+    --seed-from <DIR>     (SR-E1, instead of --seed-session; in a seeded sweep
+                          or with --session-seq) No seed launch: ffprofile\\
+                          is a copy of DIR, an earlier seeded run's profile
+                          (e.g. <snapshot>\\ffprofile-session-tree,
+                          work\\session-<n>\\ffprofile; parent.lock skipped,
+                          pkcs11.txt's absolute NSS configdir re-pointed),
+                          and the seed (URLs, marker port, FROM, seeded
+                          prefs) is read from DIR's parent's (else DIR's)
+                          session-seed.txt, copied next to the profile;
+                          seed-from.txt records the copy (stamp against this
+                          run's FROM, the copied profile's session report,
+                          the original record). The marker listener takes
+                          the seed's port when --marker-port is not given
+                          (warning if it is taken or --marker-port differs:
+                          launch verdicts then read NOT-RESTORED, the on-disk
+                          seed verdicts still work). Not with --seed-session,
+                          --startup-page, --resume-session-once, --seed-exit.
     --startup-page <V>    Seed browser.startup.page (default 3; 1 = default user).
     --resume-session-once Seed also sets browser.sessionstore.resume_session_once.
     --seed-exit clean|kill  How the seed launch ends (default clean; kill =
@@ -1189,8 +1210,9 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           Verdicts as --session-seq (RESTORED / DEGRADED /
                           NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE),
                           in the report and session-status.txt.
-    --session-seq STEP,...  (SR-B3, needs --seed-session) Race-free, updater-free
-                          launches on the seeded profile, in order. STEP =
+    --session-seq STEP,...  (SR-B3, needs --seed-session or --seed-from) Race-free,
+                          updater-free launches on the seeded profile, in
+                          order. STEP =
                           <tree>:<exit>[+<mod>...]; tree = from, to, mix (the
                           --mix tree), or a path to an install directory
                           (copied to <dir>/install in turn, an update in
@@ -1251,6 +1273,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// The seed of `--seed-session` (SR-B3 / SR-D1) or `--seed-from` (SR-E1).
+fn seed_source(cfg: &Config) -> Option<session_seq::SeedSource> {
+    if let Some(src) = &cfg.seed_from {
+        return Some(session_seq::SeedSource::From(src.clone()));
+    }
+    cfg.seed_session.map(|n| {
+        session_seq::SeedSource::Fresh(session_seq::SeedSpec {
+            n,
+            startup_page: cfg.startup_page.unwrap_or(3),
+            resume_session_once: cfg.resume_session_once,
+            exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
+        })
+    })
+}
+
 fn run(cfg: &Config) -> Result<ExitCode, String> {
     if !cfg.scan_logs.is_empty() {
         return scan_logs(&cfg.scan_logs);
@@ -1266,8 +1303,21 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         updater::set_marker_port(port);
         updater::marker_port()?;
     }
-    // SR-B3: --seed-session and its options, --session-seq.
-    if cfg.seed_session.is_none() {
+    // SR-E1: --seed-from replaces the seed launch, so not its options.
+    if cfg.seed_from.is_some() {
+        for (set, flag) in [
+            (cfg.seed_session.is_some(), "--seed-session"),
+            (cfg.startup_page.is_some(), "--startup-page"),
+            (cfg.resume_session_once, "--resume-session-once"),
+            (cfg.seed_exit.is_some(), "--seed-exit"),
+        ] {
+            if set {
+                return Err(format!("--seed-from carries an earlier run's seed: it cannot be combined with {flag}"));
+            }
+        }
+    }
+    // SR-B3: --seed-session (or SR-E1 --seed-from) and its options, --session-seq.
+    if cfg.seed_session.is_none() && cfg.seed_from.is_none() {
         for (set, flag) in [
             (cfg.startup_page.is_some(), "--startup-page"),
             (cfg.resume_session_once, "--resume-session-once"),
@@ -1276,7 +1326,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             (cfg.session_relaunch.is_some(), "--session-relaunch"),
         ] {
             if set {
-                return Err(format!("{flag} requires --seed-session"));
+                return Err(format!("{flag} requires --seed-session (or --seed-from)"));
             }
         }
     } else if cfg.session_seq.is_none() {
@@ -1293,11 +1343,36 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             (cfg.prepare_only, "--prepare-only"),
         ] {
             if set {
-                return Err(format!("--seed-session (a seeded sweep) cannot be combined with {flag}"));
+                let seed = if cfg.seed_from.is_some() { "--seed-from" } else { "--seed-session" };
+                return Err(format!("{seed} (a seeded sweep) cannot be combined with {flag}"));
             }
         }
     } else if cfg.session_relaunch.is_some() {
         return Err("--session-relaunch is for a seeded sweep, not --session-seq (use its steps instead)".to_string());
+    }
+    // SR-E1: the carried seed's URLs point at its run's marker port; adopt it
+    // when no --marker-port is given (and it is free), warn when they differ.
+    if let Some(src) = &cfg.seed_from {
+        let seed_port = session_seq::seed_record_port(src)?;
+        match cfg.marker_port {
+            Some(p) if p != seed_port => println!(
+                "warning: --seed-from: --marker-port {p} is not the seed's port {seed_port}: restored tabs will not \
+reach the marker (launch verdicts NOT-RESTORED); the on-disk seed verdicts still work"
+            ),
+            Some(_) => {}
+            None => match std::net::TcpListener::bind(("127.0.0.1", seed_port)) {
+                Ok(probe) => {
+                    drop(probe);
+                    updater::set_marker_port(seed_port);
+                    updater::marker_port()?;
+                    println!("--seed-from: marker listener on the seed's port {seed_port} (no --marker-port given)");
+                }
+                Err(e) => println!(
+                    "warning: --seed-from: the seed's marker port {seed_port} is taken ({e}); an ephemeral port is \
+used, so restored tabs will not reach the marker (the on-disk seed verdicts still work)"
+                ),
+            },
+        }
     }
     if cfg.session_seq.is_some() {
         for (set, flag) in [
@@ -2233,21 +2308,15 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
 
     // --- SR-B3: a seeded profile and a launch sequence on it (no updater) ---
-    if let (Some(steps), Some(n)) = (&cfg.session_seq, cfg.seed_session) {
+    if let (Some(steps), Some(source)) = (&cfg.session_seq, seed_source(cfg)) {
         let dir = session_seq::first_free_dir(&work, &tagged(cfg, "session"));
-        let spec = session_seq::SeedSpec {
-            n,
-            startup_page: cfg.startup_page.unwrap_or(3),
-            resume_session_once: cfg.resume_session_once,
-            exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
-        };
         let code = session_seq::session_seq(
             &dir,
             &install_base_path,
             &to_base,
             &from_label,
             &to_label,
-            &spec,
+            &source,
             steps,
             mix_install.as_deref(),
         )?;
@@ -3097,18 +3166,11 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
 
     // --- SR-D1: --seed-session in the sweep: FROM seeds ffprofile/ in every
     // attempt, on its staged install\ before the updater (updater::SeedHook).
-    let seed_spec = match (cfg.seed_session, &cfg.session_seq) {
-        (Some(n), None) => Some(session_seq::SeedSpec {
-            n,
-            startup_page: cfg.startup_page.unwrap_or(3),
-            resume_session_once: cfg.resume_session_once,
-            exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
-        }),
-        _ => None,
-    };
+    // SR-E1: --seed-from copies an earlier run's profile instead.
+    let seed_spec = if cfg.session_seq.is_none() { seed_source(cfg) } else { None };
     let seed_slot: std::cell::RefCell<Option<session_sweep::SweepSeed>> = std::cell::RefCell::new(None);
     let seed_fn = |install: &Path, prof: &Path| -> Result<(), String> {
-        let spec = seed_spec.as_ref().expect("--seed-session");
+        let spec = seed_spec.as_ref().expect("--seed-session or --seed-from");
         let mut seed = session_sweep::seed_attempt(install, prof, spec, &from_label)?;
         seed.at_from = Some(match from_manifest.classify(&to_manifest, install, false, classify_ignore) {
             Ok(r) => (
@@ -4903,6 +4965,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 }
                 cfg.seed_session = Some(n);
             }
+            "--seed-from" => cfg.seed_from = Some(PathBuf::from(next_val(&mut args, "--seed-from")?)),
             "--startup-page" => {
                 let v = next_val(&mut args, "--startup-page")?;
                 let page: i64 = v.parse().map_err(|_| format!("bad --startup-page {v:?}"))?;
