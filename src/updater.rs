@@ -367,6 +367,10 @@ impl PauseAt {
 pub enum StrayExit {
     Kill,
     Keep,
+    /// SR-D2: kept until its first `recovery.jsonlz4` write, then killed.
+    KillAfterWrite,
+    /// SR-D2 (`--stray-visible`): `WM_CLOSE` after that write, exit awaited.
+    Close,
 }
 
 impl StrayExit {
@@ -374,6 +378,17 @@ impl StrayExit {
         match self {
             StrayExit::Kill => "kill",
             StrayExit::Keep => "keep",
+            StrayExit::KillAfterWrite => "kill-after-write",
+            StrayExit::Close => "close",
+        }
+    }
+
+    /// The SR-D2 exits (`stray_session::end_stray`).
+    pub fn session_end(self) -> Option<crate::stray_session::StrayEnd> {
+        match self {
+            StrayExit::KillAfterWrite => Some(crate::stray_session::StrayEnd::KillAfterWrite),
+            StrayExit::Close => Some(crate::stray_session::StrayEnd::Close),
+            StrayExit::Kill | StrayExit::Keep => None,
         }
     }
 }
@@ -395,6 +410,8 @@ pub struct PauseSpec {
     /// `--no-stray` with `commit:FILE --hold-draft` (H4-run): the pause is a
     /// pure EXECUTE-failure injection, no stray is launched.
     pub no_stray: bool,
+    /// `--stray-visible` (SR-D2): the stray without `--headless`.
+    pub stray_visible: bool,
 }
 
 impl PauseSpec {
@@ -438,6 +455,10 @@ pub struct PauseInfo {
     /// absent: a complete MAR's precomplete `REMOVEFILE firefox.exe` moved it
     /// to its backup and its `add` has not been committed yet).
     pub stray_start_error: Option<String>,
+    /// `--stray-visible` (SR-D2).
+    pub stray_visible: bool,
+    /// `--stray-exit kill-after-write|close` (SR-D2): the stray's session.
+    pub stray_session: Option<crate::stray_session::StraySession>,
 }
 
 impl PauseInfo {
@@ -479,11 +500,15 @@ impl PauseInfo {
             };
             let exited = self.stray_exited.map_or(String::new(), |c| format!(" (exited on its own, code {c})"));
             s.push_str(&format!(
-                "\n    stamp observed: {stamp}; stray-exit={}; stray alive at resume: {}{exited}; suspended {} ms",
+                "\n    stamp observed: {stamp}; stray-exit={}{}; stray alive at resume: {}{exited}; suspended {} ms",
                 self.stray_exit.label(),
+                if self.stray_visible { " (visible stray)" } else { "" },
                 if self.stray_alive_at_resume { "yes" } else { "no" },
                 self.suspended_ms
             ));
+            if let Some(ss) = &self.stray_session {
+                s.push_str(&format!("\n    {}", ss.summary()));
+            }
         }
         s
     }
@@ -1587,6 +1612,8 @@ fn launch_during_update_inner(
             stray_exited: None,
             stray_alive_at_resume: false,
             stray_start_error: None,
+            stray_visible: spec.stray_visible,
+            stray_session: None,
             suspended_ms: 0,
             commit_release: None,
             stray_mode: spec.launches_stray(),
@@ -1697,7 +1724,25 @@ fn launch_during_update_inner(
                 // above) replace the stray; with --no-stray (H4-run) there is none.
             } else {
                 // 3. Launch the stray; wait up to 20 s for its stamp.
-                let spawned = stray_command(&firefox, &install_dir, &profile_dir).spawn();
+                // SR-D2: visible, or an exit that watches its session: the
+                // session command (console in <run>/console-stray.txt).
+                let session_end = spec.stray_exit.session_end();
+                let stray_console = run_dir.join("console-stray.txt");
+                let stray_before_names = crate::stray_session::session_names(&profile_dir);
+                let stray_start_sys = std::time::SystemTime::now();
+                let stray_start = Instant::now();
+                let spawned = if spec.stray_visible || session_end.is_some() {
+                    crate::stray_session::stray_session_command(
+                        &firefox, &install_dir, &profile_dir, spec.stray_visible, &stray_console,
+                    )
+                    .and_then(|mut c| c.spawn().map_err(|e| e.to_string()))
+                    .map_err(|e| std::io::Error::new(
+                        if firefox.exists() { std::io::ErrorKind::Other } else { std::io::ErrorKind::NotFound },
+                        e,
+                    ))
+                } else {
+                    stray_command(&firefox, &install_dir, &profile_dir).spawn()
+                };
                 let mut ff = match spawned {
                     Ok(ff) => Some(ff),
                     // H6-run (M19): firefox.exe absent at the pause (moved to
@@ -1747,6 +1792,17 @@ fn launch_during_update_inner(
                     if spec.stray_exit == StrayExit::Kill {
                         kill_tree(ff.id());
                         let _ = ff.wait();
+                        crashreporter_found |= kill_firefox_in(&install_dir);
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    // 4'. SR-D2: kill-after-write / close once it wrote its session.
+                    if let Some(end) = session_end {
+                        let ss = crate::stray_session::end_stray(
+                            ff, &install_dir, &profile_dir, end, spec.stray_visible,
+                            stray_start, stray_start_sys, &stray_console, &stray_before_names,
+                        );
+                        println!("    {}", ss.summary());
+                        info.stray_session = Some(ss);
                         crashreporter_found |= kill_firefox_in(&install_dir);
                         thread::sleep(Duration::from_millis(500));
                     }

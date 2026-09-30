@@ -14,6 +14,7 @@ mod session;
 mod session_launch;
 mod session_seq;
 mod session_sweep;
+mod stray_session;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -337,6 +338,8 @@ struct Config {
     no_stray: bool,
     pause_at: Option<updater::PauseAt>,
     stray_exit: Option<updater::StrayExit>,
+    /// `--stray-visible` (SR-D2): the `--pause-at` stray without `--headless`.
+    stray_visible: bool,
     /// `--probe-open FILE` (G12): with `--pause-at`, try a shared read open
     /// of FILE at the pause instead of launching a stray.
     probe_open: Option<String>,
@@ -509,6 +512,7 @@ impl Default for Config {
             tag: None,
             pause_at: None,
             stray_exit: None,
+            stray_visible: false,
             probe_open: None,
             hold_at_trigger: None,
             stray_before: false,
@@ -783,8 +787,26 @@ OPTIONS:
                           unless --probe-open / --hold-at-trigger is given
                           or it is commit:FILE --hold-draft (no stray: a pure
                           EXECUTE failure at FILE, any FILE, e.g. xul.dll).
-    --stray-exit <kill|keep>  With --pause-at: kill the stray before resuming
-                          the updater, or leave it running  [default: keep]
+    --stray-exit <kill|keep|kill-after-write|close>
+                          With --pause-at: kill the stray before resuming
+                          the updater, or leave it running  [default: keep].
+                          SR-D2: kill-after-write keeps it (updater still
+                          suspended) until it has written ffprofile/
+                          sessionstore-backups/recovery.jsonlz4 after its
+                          launch (the write holding the seed's URLs, or any
+                          write from 20 s; 30 s timeout), then kills it;
+                          close (needs --stray-visible) WM_CLOSEs its windows
+                          2 s after that write and waits for its exit. Both
+                          record the timings, the write-to-kill delay, the
+                          files, latestBuildID and upgrade backups
+                          (report, session-status.txt, stray-session.txt;
+                          files in session-after-stray/, console in
+                          console-stray.txt)
+    --stray-visible       With --pause-at (SR-D2): the stray without
+                          --headless (--wait-for-browser, still
+                          --new-instance --profile ffprofile, MOZ_NO_REMOTE);
+                          its window appears on the desktop, the harness
+                          closes it
     --hold-draft          With --pause-at commit:FILE: on resume, keep the
                           draft's handle (no FILE_SHARE_DELETE) open until the
                           updater exits, so FILE's commit rename fails
@@ -1468,6 +1490,18 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         }
     } else if cfg.stray_exit.is_some() {
         return Err("--stray-exit requires --pause-at".to_string());
+    }
+    // SR-D2: --stray-visible and the session exits.
+    if cfg.stray_visible && (cfg.pause_at.is_none() || pause_action || cfg.no_stray) {
+        return Err("--stray-visible needs --pause-at with a stray (not --no-stray / --probe-open / --hold-at-trigger)".to_string());
+    }
+    if cfg.stray_exit == Some(updater::StrayExit::Close) && !cfg.stray_visible {
+        return Err("--stray-exit close needs --stray-visible (WM_CLOSE on the stray's window)".to_string());
+    }
+    if cfg.callback_remote
+        && (cfg.stray_visible || cfg.stray_exit.and_then(updater::StrayExit::session_end).is_some())
+    {
+        return Err("--stray-visible / --stray-exit kill-after-write|close cannot be combined with --callback-remote".to_string());
     }
     if cfg.stray_before {
         for (set, flag) in [
@@ -2754,6 +2788,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         probe_open: cfg.probe_open.clone(),
         hold_at_trigger: cfg.hold_at_trigger.clone(),
         no_stray: cfg.no_stray,
+        stray_visible: cfg.stray_visible,
     });
     // --pause-at, --kill-at-discard, --staged, --stray-before and
     // --expect-signature-failure imply --delays 0.
@@ -3193,6 +3228,14 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             // SR-D1: the seeded profile right after the updater (what the
             // stray and the callback wrote), with a copy of its session files.
             let mut sweep_session = seed_slot.borrow_mut().take().map(|s| session_sweep::SweepSession::new(s, &run_dir));
+            // SR-D2: the pause stray's session (--stray-exit kill-after-write|close).
+            if let Some(st) = outcome.pause.as_ref().and_then(|p| p.stray_session.as_ref()) {
+                let path = run_dir.join("stray-session.txt");
+                std::fs::write(&path, st.render()).map_err(|e| format!("write {}: {e}", path.display()))?;
+                if let Some(ss) = sweep_session.as_mut() {
+                    ss.stray_point(st, &run_dir);
+                }
+            }
             if let Some(ss) = sweep_session.as_mut() {
                 ss.point(if chain_ctx.is_some() { "after step 1's updater (--chain)" } else { "after the updater" }, &run_dir);
                 session_seq::copy_session_files(&run_dir.join("ffprofile"), &run_dir.join("session-after-updater"))?;
@@ -5084,9 +5127,12 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.stray_exit = Some(match next_val(&mut args, "--stray-exit")?.as_str() {
                     "kill" => updater::StrayExit::Kill,
                     "keep" => updater::StrayExit::Keep,
-                    other => return Err(format!("bad --stray-exit: {other} (kill|keep)")),
+                    "kill-after-write" => updater::StrayExit::KillAfterWrite,
+                    "close" => updater::StrayExit::Close,
+                    other => return Err(format!("bad --stray-exit: {other} (kill|keep|kill-after-write|close)")),
                 });
             }
+            "--stray-visible" => cfg.stray_visible = true,
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             "--from-version" => cfg.from_version = Some(next_val(&mut args, "--from-version")?),

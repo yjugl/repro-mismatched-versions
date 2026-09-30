@@ -33,17 +33,17 @@ pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// `Clean`: close this long after the first recovery write (a window closed
 /// during startup, before that write, hung in shutdown in the first SR-B2
 /// run: `profile-before-change` reached, no exit in 30 s).
-const CLOSE_AFTER_WRITE: Duration = Duration::from_secs(2);
+pub(crate) const CLOSE_AFTER_WRITE: Duration = Duration::from_secs(2);
 /// `Clean`: wait for the exit after `WM_CLOSE`, then kill.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `Clean`: re-post `WM_CLOSE` if a window is still there after this.
-const CLOSE_REPOST: Duration = Duration::from_secs(10);
+pub(crate) const CLOSE_REPOST: Duration = Duration::from_secs(10);
 /// `Clean`: no browser window this long after settling: give up (kill).
-const NO_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const NO_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// `KillAfterWrite`: longest wait for the recovery write.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// After the exit: wait for the tree's other processes (content processes) to go.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// First line of `SESSION_USER_JS` (also the marker that it is present).
 const SESSION_USER_JS_HEAD: &str = "// SR-B2 session-test prefs (bug1681745-repro).";
@@ -345,13 +345,13 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
     }
 }
 
-fn written_since(path: &Path, since: SystemTime) -> bool {
+pub(crate) fn written_since(path: &Path, since: SystemTime) -> bool {
     fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t >= since)
 }
 
 /// `sessionCheckpoints.json` written after `since` and holding
 /// `sessionstore-final-state-write-complete: true` (SR-C1).
-fn final_write_complete_since(profile: &Path, since: SystemTime) -> bool {
+pub(crate) fn final_write_complete_since(profile: &Path, since: SystemTime) -> bool {
     let path = profile.join("sessionCheckpoints.json");
     written_since(&path, since)
         && fs::read(&path)
@@ -362,7 +362,7 @@ fn final_write_complete_since(profile: &Path, since: SystemTime) -> bool {
 }
 
 /// The seeded paths of a session file's open tabs, if it decodes.
-fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
+pub(crate) fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
     let data = fs::read(path).ok()?;
     let json = session::mozlz4_decode(&data).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
@@ -600,7 +600,7 @@ pub fn session_launch(
 }
 
 /// Processes whose image is under `dir` ("name (pid N)"), none killed.
-fn processes_in(dir: &Path) -> Vec<String> {
+pub(crate) fn processes_in(dir: &Path) -> Vec<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

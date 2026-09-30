@@ -365,6 +365,9 @@ pub struct SweepSession {
     pub update_hits: Vec<(u64, String, String)>,
     pub points: Vec<SessionPoint>,
     pub relaunches: Vec<SessionRelaunch>,
+    /// SR-D2 (`--stray-exit kill-after-write|close`): the pause stray's
+    /// session, (summary line, full record).
+    pub stray: Option<(String, String)>,
     page: i64,
 }
 
@@ -381,7 +384,25 @@ impl SweepSession {
             .and_then(|(_, v)| v.trim().parse().ok())
             .unwrap_or(3);
         let seed_point = SessionPoint::read("seed", run_dir, "session-seed", &expected, page, None);
-        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), page }
+        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, page }
+    }
+
+    /// SR-D2: the pause stray's session, and a point on its copy of the
+    /// profile's session files (`<run>/session-after-stray/`, taken while
+    /// the updater was still suspended).
+    pub fn stray_point(&mut self, stray: &crate::stray_session::StraySession, run_dir: &Path) {
+        self.stray = Some((stray.summary(), stray.render()));
+        if run_dir.join("session-after-stray").is_dir() {
+            let p = SessionPoint::read(
+                "after the stray (updater suspended)",
+                run_dir,
+                "session-after-stray",
+                &self.expected,
+                self.page,
+                self.points.last(),
+            );
+            self.points.push(p);
+        }
     }
 
     /// A point on `ffprofile/` (and the seed's marker hits so far).
@@ -490,6 +511,9 @@ impl SweepSession {
             if self.seed.tree_ok() { "still at FROM" } else { "CHANGED BY THE SEED" }
         );
         let _ = writeln!(s, "    seed marker requests after the seed (stray, callback, chain / relaunch-check launches): {}", self.update_hits.len());
+        if let Some((summary, _)) = &self.stray {
+            let _ = writeln!(s, "    {summary}");
+        }
         for p in self.points.iter().skip(1) {
             let _ = writeln!(s, "    session [{}]: load pick {}, seed {}; prefs flags {}", p.label, p.pick, p.on_disk, p.flags());
         }
@@ -523,6 +547,10 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
         );
         for (ms, path, owner) in &self.update_hits {
             let _ = writeln!(s, "  +{ms} ms: {path} ({owner})");
+        }
+        if let Some((_, full)) = &self.stray {
+            let _ = writeln!(s, "\n== The pause stray's session (SR-D2, --stray-exit; its files in session-after-stray/) ==");
+            s.push_str(full);
         }
         let _ = writeln!(
             s,

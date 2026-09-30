@@ -74,6 +74,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill -
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE per step, session-status.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -314,7 +315,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Fourteen modules; `main.rs` orchestrates the pipeline and the others are the
+Fifteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -462,6 +463,19 @@ building blocks.
   = a reference copy in `<run>/repair-<kind>/`, deleted afterwards, `from`
   with `--allow-downgrade` when the copy is AHEAD of FROM; visible, `Clean`,
   `StepVerdict`); `render` = `session-status.txt`.
+- **`stray_session.rs`** — SR-D2, the `--pause-at` stray's session:
+  `--stray-exit kill-after-write|close` (`updater::StrayExit::session_end`
+  -> `StrayEnd`) and `--stray-visible` (`stray_session_command`:
+  `--wait-for-browser` or `--headless`, `--new-instance --profile`,
+  `MOZ_NO_REMOTE`, console `<run>/console-stray.txt`); `end_stray` (called
+  with the updater still suspended, after the stamp wait) waits for a
+  `recovery.jsonlz4` written after the launch (holding the seed's URLs, any
+  write from 20 s, 30 s timeout), then kills the tree or `WM_CLOSE`s its
+  browser windows 2 s later (30 s exit wait); `StraySession` (timings,
+  write-to-kill delay, files, `latestBuildID`, upgrade backups written,
+  marker hits) in `PauseInfo.stray_session`, `stray-session.txt`,
+  `session-status.txt` (point "after the stray", from the
+  `session-after-stray/` copy).
 - **`mix.rs`** — SR-C1 `--mix FILE,...`: `expand` (`binaries` = every file
   whose FROM and TO fingerprints differ, except `omni.ja` / `browser/omni.ja`;
   names matched case-insensitively against the manifests) and `build_mix`
@@ -604,7 +618,9 @@ work/[<tag>-]<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (--
                                session-after-updater/ (session files, prefs.js, checkpoints),
                                console-seed-*.txt, session-status.txt, and with
                                --session-relaunch ffprofile-session-<kind>/ + console-session-<kind>.txt
-                               (repair-<kind>/ exists only during the relaunch)
+                               (repair-<kind>/ exists only during the relaunch);
+                               --stray-exit kill-after-write|close (SR-D2) adds stray-session.txt,
+                               session-after-stray/ and console-stray.txt
 work/mars/                     MARs rewritten by --manifest-variant / --manifest-insert-after-type /
                                --manifest-file (H1)
 work/inplace-base-<from>/      --custom-updater-inplace: FROM base with the custom updater.exe
