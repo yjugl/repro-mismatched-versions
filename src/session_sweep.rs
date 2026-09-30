@@ -296,6 +296,8 @@ pub struct SessionRelaunch {
     pub platform_dir: (Option<String>, Option<String>),
     /// `startupCache\`: (files written by the launch, files after it).
     pub startup_cache: (usize, usize),
+    /// SR-O9 `--session-relaunch-purge`: `MOZ_PURGE_CACHES=1` for this launch.
+    pub purge: bool,
     pub launch: Option<SessionLaunch>,
     pub verdict: StepVerdict,
     pub point: SessionPoint,
@@ -304,6 +306,11 @@ pub struct SessionRelaunch {
 }
 
 impl SessionRelaunch {
+    /// SR-O9: `CachePurge::short`, `-` if not launched.
+    fn cache(&self) -> &'static str {
+        self.launch.as_ref().map_or("-", |l| l.cache.short())
+    }
+
     fn hits(&self) -> String {
         self.launch.as_ref().map_or("-".to_string(), |l| {
             let (g, o) = l.hit_count();
@@ -315,11 +322,12 @@ impl SessionRelaunch {
         let mut s = String::new();
         let _ = writeln!(
             s,
-            "[session relaunch {}] {} on {}/ (a copy of ffprofile/), visible, exit clean{}: {}",
+            "[session relaunch {}] {} on {}/ (a copy of ffprofile/), visible, exit clean{}{}: {}",
             self.kind.label(),
             self.install.display(),
             self.point.profile,
             if self.allow_downgrade { ", --allow-downgrade (the copy is AHEAD of FROM)" } else { "" },
+            if self.purge { ", MOZ_PURGE_CACHES=1 (--session-relaunch-purge)" } else { "" },
             self.verdict.text()
         );
         let d = |v: &Option<String>| v.clone().unwrap_or_else(|| "(none)".to_string());
@@ -448,6 +456,7 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
         from_base: &Path,
         to_base: &Path,
         from_stamp: &Stamp,
+        purge: bool,
     ) -> Result<SessionRelaunch, String> {
         let rel = format!("ffprofile-session-{}", kind.label());
         let prof = run_dir.join(&rel);
@@ -473,6 +482,9 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
             (None, StepVerdict::NoExe)
         } else {
             let label = format!("session-{}", kind.label());
+            if purge {
+                session_launch::set_purge_next();
+            }
             match session_launch::session_launch(&tree, &prof, &[], &self.seed.info.urls, SessionExit::Clean, true, &label, &extra, None) {
                 Ok(r) => {
                     let v = StepVerdict::of(&r);
@@ -493,6 +505,7 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
             allow_downgrade,
             platform_dir: (pd_before, pd_after),
             startup_cache,
+            purge,
             launch,
             verdict,
             point,
@@ -501,7 +514,9 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
     }
 
     /// Every `--session-relaunch`, each on a copy of `ffprofile/` as the last
-    /// point left it.
+    /// point left it. SR-O9 `purge` (`--session-relaunch-purge`): each with
+    /// `MOZ_PURGE_CACHES=1`.
+    #[allow(clippy::too_many_arguments)]
     pub fn relaunch_all(
         &mut self,
         run_dir: &Path,
@@ -510,9 +525,10 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
         from_base: &Path,
         to_base: &Path,
         from_stamp: &Stamp,
+        purge: bool,
     ) -> Result<(), String> {
         for &k in kinds {
-            let r = self.relaunch(run_dir, k, install, from_base, to_base, from_stamp)?;
+            let r = self.relaunch(run_dir, k, install, from_base, to_base, from_stamp, purge)?;
             self.relaunches.push(r);
         }
         Ok(())
@@ -544,10 +560,11 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
         for r in &self.relaunches {
             let _ = writeln!(
                 s,
-                "    session relaunch {}: {} (hits {}), load pick {}, seed {}; prefs flags {}",
+                "    session relaunch {}: {} (hits {}, startup cache {}), load pick {}, seed {}; prefs flags {}",
                 r.kind.label(),
                 r.verdict.label(),
                 r.hits(),
+                r.cache(),
                 r.point.pick,
                 r.point.on_disk,
                 r.point.flags()
@@ -602,11 +619,16 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
             }
         }
         let _ = writeln!(s, "\n== Summary ==");
-        let row = |s: &mut String, label: &str, v: &str, h: &str, p: &SessionPoint| {
+        let row = |s: &mut String, label: &str, v: &str, h: &str, c: &str, p: &SessionPoint| {
             let size = if p.prefs.exists { p.prefs.size.to_string() } else { "absent".to_string() };
-            let _ = writeln!(s, "  {:<36} {:<14} {:<6} {:<16} {:<40} {:<9} {}", label, v, h, p.pick, p.on_disk, size, p.flags());
+            let _ =
+                writeln!(s, "  {:<36} {:<14} {:<6} {:<10} {:<16} {:<40} {:<9} {}", label, v, h, c, p.pick, p.on_disk, size, p.flags());
         };
-        let _ = writeln!(s, "  {:<36} {:<14} {:<6} {:<16} {:<40} {:<9} flags", "point", "verdict", "hits", "load pick", "seed on disk", "prefs.js");
+        let _ = writeln!(
+            s,
+            "  {:<36} {:<14} {:<6} {:<10} {:<16} {:<40} {:<9} flags",
+            "point", "verdict", "hits", "cache", "load pick", "seed on disk", "prefs.js"
+        );
         let seed_verdict = match (self.seed.info.carried().is_some(), self.seed.info.ok()) {
             (false, true) => "SEED-OK",
             (false, false) => "SEED-FAILED",
@@ -615,13 +637,13 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
         };
         for (i, p) in self.points.iter().enumerate() {
             if i == 0 {
-                row(&mut s, &p.label, seed_verdict, &self.seed.info.hits_label(), p);
+                row(&mut s, &p.label, seed_verdict, &self.seed.info.hits_label(), "-", p);
             } else {
-                row(&mut s, &p.label, "-", "-", p);
+                row(&mut s, &p.label, "-", "-", "-", p);
             }
         }
         for r in &self.relaunches {
-            row(&mut s, &r.point.label, &r.verdict.label(), &r.hits(), &r.point);
+            row(&mut s, &r.point.label, &r.verdict.label(), &r.hits(), r.cache(), &r.point);
         }
         s
     }

@@ -475,7 +475,8 @@ the desktop; the harness closes them.
   FILE,...|binaries` tree: FROM with some files from TO) or an install
   directory, exit `clean` / `kill` / `wait<secs>`, and mods `+headless`,
   `+allow-downgrade`, `+nopage` / `+strip` (a healthy tree plays one that
-  does not restore), `+click=<NAME>` (a button of the downgrade window or
+  does not restore), `+purge` (`MOZ_PURGE_CACHES=1` for that launch),
+  `+click=<NAME>` (a button of the downgrade window or
   of `about:sessionrestore`, through UI Automation), `+free=` / `+hold=` /
   `+unfill` (disk full, with `--profile-root <DIR>` / `--fill-profile`).
 - **In the sweep:** `--seed-session` seeds each attempt's profile before the
@@ -483,7 +484,7 @@ the desktop; the harness closes them.
   `--stray-visible`, `--stray-write-any`) lets the mid-update Firefox write
   its session before it dies or is closed; `--session-relaunch
   tree|to|from|all` relaunches the result and the user's repairs on profile
-  copies; `--relaunch-click <NAME>` clicks in the downgrade window;
+  copies (`--session-relaunch-purge`: with the startup cache purged); `--relaunch-click <NAME>` clicks in the downgrade window;
   `--drop-window-geometry` avoids a stall seen on this host (SR-O5).
 - **Reading:** `--session-report <DIR>` (read-only, no download) reports
   every profile under DIR; `--session-launch` checks the clean / kill
@@ -508,4 +509,5 @@ Runs land in `work/[<tag>-]session-<n>/` (sequences: `seed/`, `step<N>/`,
 `console-*.txt`, `session-status.txt`) or in the sweep snapshots
 (`session-seed.txt`, `session-status.txt`, `stray-session.txt`, ...). A mix
 that keeps FROM's `application.ini` runs the profile's cached FROM chrome
-unless `MOZ_PURGE_CACHES=1` is set.
+unless the step has `+purge`; every session launch
+reports whether its startup cache was purged.

@@ -85,7 +85,8 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --seed-pad 6
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
 cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
 powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
-cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (set MOZ_PURGE_CACHES=1: a mix with FROM's application.ini otherwise runs the profile's cached FROM chrome, SR3-run)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (a mix with FROM's application.ini runs the profile's cached FROM chrome unless the step has `+purge`, SR3-run / SR-O9)
+cargo run --release -- --from 152.0.6 --to 153.0 --mix omni.ja --seed-session 5 --session-seq mix:clean,mix:clean+purge --drop-window-geometry --tag sr-o9-a  # SR-O9: +purge = MOZ_PURGE_CACHES=1 for that launch only (sweep: --session-relaunch-purge); every session launch says whether its startup cache was purged (by +purge, by MOZ_PURGE_CACHES inherited from the harness's environment, by Firefox itself = compatibility.ini rewritten, or kept); the summary's cache column
 cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING OPTIONS", with --update-lock-check): decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
@@ -451,6 +452,13 @@ building blocks.
   SR2-run `--drop-window-geometry` (`set_drop_window_geometry`,
   `drop_main_window`): the `main-window` entry of `xulstore.json` removed
   before every session launch, recorded in its render (SR-O5 stall cascade).
+  SR-O9: `set_purge_next` (`MOZ_PURGE_CACHES=1` for the next launch only,
+  taken at its start) and `CachePurge` in every `SessionLaunch` (`cache`):
+  requested, inherited from the harness's environment, the
+  `.startup-incomplete` canary before the launch, and `compatibility.ini`
+  rewritten by it (Firefox's `WriteVersion` runs only in the cache
+  invalidation branch); `short()` = `purge` / `purge(env)` / `ff-purged` /
+  `kept`.
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
   `prefs.js` before the first launch: `browser.startup.page` and FROM's
   `homepage_override.mstone` / `.buildID` so a later URL-less launch does not
@@ -475,7 +483,8 @@ building blocks.
   check). `session_launch`'s `final_write_then_killed` (CLEAN-THEN-KILLED:
   a `Clean` exit killed 30 s after `WM_CLOSE` with `sessionstore.jsonlz4`
   and a complete `sessionCheckpoints.json` from this launch) counts as clean
-  (`clean_exit_ok`) for the seed.
+  (`clean_exit_ok`) for the seed. SR-O9 `+purge` (`StepMod::Purge`,
+  `session_launch::set_purge_next`), the summary's `cache` column.
 - **`session_sweep.rs`** — SR-D1, the seeded sweep (`--seed-session`
   without `--session-seq`): `seed_attempt` (`seed_profile` on the attempt's
   staged `install\`, listed before and after; `SweepSeed`, classified by the
@@ -490,7 +499,9 @@ building blocks.
   copied to `ffprofile-session-<kind>/`, `tree` = `install\`, `to` / `from`
   = a reference copy in `<run>/repair-<kind>/`, deleted afterwards, `from`
   with `--allow-downgrade` when the copy is AHEAD of FROM; visible, `Clean`,
-  `StepVerdict`); `render` = `session-status.txt`. SR-E1 `--seed-from
+  `StepVerdict`; SR-O9 `--session-relaunch-purge`: `MOZ_PURGE_CACHES=1`
+  for each, `SessionRelaunch.purge`, the summary's `cache` column);
+  `render` = `session-status.txt`. SR-E1 `--seed-from
   <DIR>` (also for `--session-seq`): `session_seq::SeedSource` (`Fresh` /
   `From`), `seed_from_source`, `carry_seed` (DIR copied to `ffprofile/`
   without `parent.lock`, `repoint_pkcs11`: NSS's absolute `configdir` set to the copy; `parse_seed_record` on DIR's parent's (else DIR's)

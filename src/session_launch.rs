@@ -219,6 +219,8 @@ pub struct SessionLaunch {
     /// SR2-run `--drop-window-geometry`: the `main-window` entry removed from
     /// the profile's `xulstore.json` before the launch (its JSON), if any.
     pub dropped_geometry: Option<String>,
+    /// SR-O9: whether the startup cache was purged (`CachePurge`).
+    pub cache: CachePurge,
 }
 
 impl SessionLaunch {
@@ -310,6 +312,7 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
             }
             (None, None) => {}
         }
+        let _ = writeln!(s, "  {}", self.cache.render());
         if let Some(g) = &self.dropped_geometry {
             let _ = writeln!(s, "  xulstore.json main-window removed before the launch (--drop-window-geometry): {g}");
         }
@@ -472,6 +475,82 @@ pub fn clear_pre_spawn() {
     *PRE_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// SR-O9: `MOZ_PURGE_CACHES=1` in the environment of the next
+/// `session_launch` only (`--session-seq`'s `+purge`, the sweep's
+/// `--session-relaunch-purge`); taken (and cleared) at the start of that
+/// launch, so a launch that fails early does not pass it on.
+static PURGE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_purge_next() {
+    PURGE_NEXT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The environment variable Firefox reads to purge the startup cache
+/// (`XRE_mainStartup`: `CheckArg("purgecaches") || PR_GetEnv("MOZ_PURGE_CACHES")
+/// || lastStartupWasCrash || gSafeMode` -> `cachesOK = false`).
+pub const PURGE_ENV: &str = "MOZ_PURGE_CACHES";
+
+/// SR-O9: the startup cache at a session launch. A real user keeps the
+/// profile's cache across an update in place that does not change the
+/// version stamp (SR4/SR3: it is not keyed on `omni.ja`), so a purged launch
+/// is the harness's choice, recorded here, never the default.
+#[derive(Clone, Debug, Default)]
+pub struct CachePurge {
+    /// `MOZ_PURGE_CACHES=1` set by the harness for this launch (`set_purge_next`).
+    pub requested: bool,
+    /// `MOZ_PURGE_CACHES` in the harness's own environment, inherited by every
+    /// launch (the pre-SR-O9 way, SR2/SR3/SR4-run): its value.
+    pub inherited: Option<String>,
+    /// `<profile>/.startup-incomplete` present before the launch: Firefox
+    /// takes the last startup for a crash and purges the cache itself.
+    pub canary: bool,
+    /// `compatibility.ini` written by the launch: Firefox's `WriteVersion`,
+    /// called only in the branch that invalidates the startup cache (not
+    /// `cachesOK`: the purge above; or a version / install path change).
+    pub compat_rewritten: bool,
+}
+
+impl CachePurge {
+    /// Table label: `purge` (set for this launch), `purge(env)` (inherited),
+    /// `ff-purged` (not asked, but `compatibility.ini` rewritten), `kept`.
+    pub fn short(&self) -> &'static str {
+        if self.requested {
+            "purge"
+        } else if self.inherited.is_some() {
+            "purge(env)"
+        } else if self.compat_rewritten {
+            "ff-purged"
+        } else {
+            "kept"
+        }
+    }
+
+    /// One report line.
+    pub fn render(&self) -> String {
+        let compat = if self.compat_rewritten {
+            "compatibility.ini rewritten by the launch (Firefox invalidated the cache)"
+        } else {
+            "compatibility.ini NOT rewritten by the launch"
+        };
+        let canary = if self.canary { "; .startup-incomplete was there before the launch (last startup = a crash: Firefox purges)" } else { "" };
+        let inherited = |v: &str| format!("{PURGE_ENV}={v} inherited from the harness's own environment");
+        match (self.requested, &self.inherited) {
+            (true, inh) => format!(
+                "startup cache: PURGED, {PURGE_ENV}=1 set for this launch (+purge / --session-relaunch-purge){}; {compat}{canary}",
+                inh.as_deref().map_or(String::new(), |v| format!(", also {}", inherited(v)))
+            ),
+            (false, Some(v)) => format!("startup cache: PURGED, {} (not +purge: every launch of this run); {compat}{canary}", inherited(v)),
+            (false, None) if self.compat_rewritten => {
+                format!("startup cache: not purged by the harness ({PURGE_ENV} unset), but {compat}{canary}")
+            }
+            (false, None) => format!(
+                "startup cache: KEPT, not purged by the harness ({PURGE_ENV} unset) and {compat} (the profile's cache \
+was used, or the launch stopped before Firefox's cache check){canary}"
+            ),
+        }
+    }
+}
+
 pub fn set_console_dir(dir: PathBuf) {
     let _ = CONSOLE_DIR.set(dir);
 }
@@ -508,6 +587,8 @@ pub fn session_launch(
     extra_args: &[&str],
     click: Option<&ClickSpec>,
 ) -> Result<SessionLaunch, String> {
+    // SR-O9: the purge request belongs to this launch, whatever happens to it.
+    let purge_requested = PURGE_NEXT.swap(false, std::sync::atomic::Ordering::Relaxed);
     if exit == SessionExit::Clean && !visible {
         return Err("a clean exit needs a visible launch (WM_CLOSE on its window)".to_string());
     }
@@ -543,6 +624,16 @@ pub fn session_launch(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
+    if purge_requested {
+        cmd.env(PURGE_ENV, "1");
+    }
+    let compat = profile.join("compatibility.ini");
+    let mut cache = CachePurge {
+        requested: purge_requested,
+        inherited: std::env::var_os(PURGE_ENV).map(|v| v.to_string_lossy().into_owned()),
+        canary: profile.join(".startup-incomplete").exists(),
+        compat_rewritten: false,
+    };
     // Marker port first (a `--marker-port` bind error must not leave a Firefox behind).
     updater::marker_port()?;
     // SR6b-run: the step's filler level, now that the profile edits are done.
@@ -736,6 +827,7 @@ pub fn session_launch(
         leftover = processes_in(install);
     }
 
+    cache.compat_rewritten = written_since(&compat, start_sys);
     let hits = updater::marker_hits(SEED_PATH_PREFIX, start)
         .into_iter()
         .map(|h| SessionHit { ms: ms(h.at), path: h.path, owner: h.owner })
@@ -778,6 +870,7 @@ pub fn session_launch(
         leftover,
         drained,
         dropped_geometry,
+        cache,
     })
 }
 

@@ -34,6 +34,12 @@
 //! (instead of `WM_CLOSE`; `Quit` = its `Exit`, `Create New Profile` refused
 //! on the host) or `about:sessionrestore`'s (`Restore Session` / `Start New
 //! Session`). A click that does not happen fails the run's exit code.
+//!
+//! SR-O9: `+purge` sets `MOZ_PURGE_CACHES=1` for that launch only
+//! (`session_launch::set_purge_next`); every step reports its startup cache
+//! (`session_launch::CachePurge`: purged by `+purge` or by the variable
+//! inherited from the harness's environment, invalidated by Firefox itself,
+//! or kept), and the summary has a `cache` column.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -664,6 +670,9 @@ pub enum StepMod {
     NoPage,
     /// SR-C1: the seed removed from the session files the launch wrote.
     Strip,
+    /// SR-O9: `MOZ_PURGE_CACHES=1` for this launch only (the startup cache
+    /// rebuilt from the tree, as after a version change).
+    Purge,
 }
 
 impl StepMod {
@@ -673,6 +682,7 @@ impl StepMod {
             StepMod::AllowDowngrade => "allow-downgrade",
             StepMod::NoPage => "nopage",
             StepMod::Strip => "strip",
+            StepMod::Purge => "purge",
         }
     }
 }
@@ -742,10 +752,11 @@ impl SeqStep {
                 "allow-downgrade" => StepMod::AllowDowngrade,
                 "nopage" => StepMod::NoPage,
                 "strip" => StepMod::Strip,
+                "purge" => StepMod::Purge,
                 _ => {
                     return Err(format!(
-                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, click=<name>, \
-free=<BYTES>, hold=<BYTES>, unfill)"
+                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, purge, \
+click=<name>, free=<BYTES>, hold=<BYTES>, unfill)"
                     ))
                 }
             };
@@ -1337,6 +1348,8 @@ struct StepRow {
     pick: String,
     on_disk: String,
     upgrades: String,
+    /// SR-O9: `CachePurge::short`, `-` if not launched.
+    cache: String,
 }
 
 /// `--session-seq` (SR-B3): FROM copied to `<dir>/install` and seeded on
@@ -1567,6 +1580,11 @@ profile-root.txt)\n",
         }
         let mut console: Option<PathBuf> = None;
         let mut click_note: Option<String> = None;
+        // SR-O9 +purge: MOZ_PURGE_CACHES=1 for this launch only.
+        if step.has(StepMod::Purge) && launched {
+            session_launch::set_purge_next();
+        }
+        let mut cache = "-".to_string();
         let (verdict, hits, end) = if !launched {
             log("  install\\firefox.exe absent: not launched\n".to_string());
             (StepVerdict::NoExe, "-".to_string(), "-".to_string())
@@ -1575,6 +1593,7 @@ profile-root.txt)\n",
                 Ok(r) => {
                     log(r.render());
                     console = Some(r.console.clone());
+                    cache = r.cache.short().to_string();
                     // SR-F1 +click: in the summary; a click that did not work fails the run.
                     if let Some(name) = &r.click_requested {
                         let note = match &r.click {
@@ -1681,23 +1700,25 @@ profile-root.txt)\n",
             pick: ps.load_pick().map_or("none".to_string(), |f| f.key.clone()),
             on_disk: ps.verdict(&expected).to_string(),
             upgrades: if upgrades.is_empty() { "none".to_string() } else { upgrades.join(" ") },
+            cache,
         });
     }
 
     let mut t = String::from(
         "\nSummary (verdict = the launch; end = how it ended, then +strip files stripped / written and +nopage; \
-load pick / seed on disk = the files after it):\n",
+load pick / seed on disk = the files after it; cache = the startup cache (SR-O9): purge = +purge, purge(env) = \
+MOZ_PURGE_CACHES inherited from the harness's environment, ff-purged = invalidated by Firefox itself, kept):\n",
     );
     let _ = writeln!(
         t,
-        "  step  {:<28} {:<14} {:<6} {:<30} {:<16} {:<40} upgrade backups",
-        "step", "verdict", "hits", "end", "load pick", "seed on disk"
+        "  step  {:<28} {:<14} {:<6} {:<30} {:<10} {:<16} {:<40} upgrade backups",
+        "step", "verdict", "hits", "end", "cache", "load pick", "seed on disk"
     );
     for r in &rows {
         let _ = writeln!(
             t,
-            "  {:<5} {:<28} {:<14} {:<6} {:<30} {:<16} {:<40} {}",
-            r.n, r.text, r.verdict, r.hits, r.end, r.pick, r.on_disk, r.upgrades
+            "  {:<5} {:<28} {:<14} {:<6} {:<30} {:<10} {:<16} {:<40} {}",
+            r.n, r.text, r.verdict, r.hits, r.end, r.cache, r.pick, r.on_disk, r.upgrades
         );
     }
     let _ = writeln!(

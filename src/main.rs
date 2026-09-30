@@ -441,6 +441,9 @@ struct Config {
     /// `--session-relaunch tree|to|from|all` (SR-D1): session relaunches of a
     /// seeded sweep attempt, before the snapshot rename.
     session_relaunch: Option<Vec<session_sweep::RelaunchKind>>,
+    /// `--session-relaunch-purge` (SR-O9): `MOZ_PURGE_CACHES=1` for every
+    /// `--session-relaunch` launch.
+    session_relaunch_purge: bool,
     /// `--mix FILE,...` (SR-C1): FROM with these files (or `binaries`) from TO.
     mix: Option<Vec<String>>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
@@ -574,6 +577,7 @@ impl Default for Config {
             seed_exit: None,
             session_seq: None,
             session_relaunch: None,
+            session_relaunch_purge: false,
             mix: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
@@ -1314,6 +1318,17 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           Verdicts as --session-seq (RESTORED / DEGRADED /
                           NOT-RESTORED / LOCKOUT / NO-START / CRASHED / EXITED /
                           NO-EXE), in the report and session-status.txt.
+    --session-relaunch-purge  (SR-O9, with --session-relaunch) Each session
+                          relaunch runs with MOZ_PURGE_CACHES=1 (the startup
+                          cache rebuilt from the tree). Off by default: a real
+                          user keeps the profile's cache across an update in
+                          place that keeps the version stamp (it is not keyed
+                          on omni.ja), so the unpurged relaunch is the
+                          realistic one. Every session launch reports its
+                          startup cache: purged by the harness (this flag /
+                          +purge, or MOZ_PURGE_CACHES inherited from the
+                          harness's own environment), invalidated by Firefox
+                          itself (compatibility.ini rewritten), or kept.
     --session-seq STEP,...  (SR-B3, needs --seed-session or --seed-from) Race-free,
                           updater-free launches on the seeded profile, in
                           order. STEP =
@@ -1339,7 +1354,11 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           unless BUG1681745_VM=1; a click that does not happen
                           fails the exit code), +free=<BYTES> / +hold=<BYTES> /
                           +unfill (SR6b-run, with --profile-root: see
-                          --fill-profile; one per step). No URL on the
+                          --fill-profile; one per step), +purge (SR-O9:
+                          MOZ_PURGE_CACHES=1 for this launch only; the
+                          summary's cache column: purge / purge(env) =
+                          inherited from the harness's environment /
+                          ff-purged / kept). No URL on the
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
@@ -1447,6 +1466,10 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 return Err(format!("--seed-from carries an earlier run's seed: it cannot be combined with {flag}"));
             }
         }
+    }
+    // SR-O9: the purge belongs to the session relaunches (--session-seq: +purge).
+    if cfg.session_relaunch_purge && cfg.session_relaunch.is_none() {
+        return Err("--session-relaunch-purge requires --session-relaunch (with --session-seq: the +purge step mod)".to_string());
     }
     // SR-B3: --seed-session (or SR-E1 --seed-from) and its options, --session-seq.
     if cfg.seed_session.is_none() && cfg.seed_from.is_none() {
@@ -3498,7 +3521,15 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             }
             // SR-D1: --session-relaunch, each on its own copy of ffprofile/.
             if let (Some(ss), Some(kinds)) = (sweep_session.as_mut(), &cfg.session_relaunch) {
-                ss.relaunch_all(&run_dir, kinds, &updater::install_path(&run_dir), &install_base_path, &to_base, &expected.from)?;
+                ss.relaunch_all(
+                    &run_dir,
+                    kinds,
+                    &updater::install_path(&run_dir),
+                    &install_base_path,
+                    &to_base,
+                    &expected.from,
+                    cfg.session_relaunch_purge,
+                )?;
             }
             let mut buf = match &chain_out {
                 Some(c) => format!("{}{}", c.prefix, report(&format!("{run_name} [{}]", c.last_step.replace("step", "step ")), &outcome, cfg.split_dirty)),
@@ -5211,6 +5242,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.session_relaunch =
                     Some(session_sweep::RelaunchKind::parse_list(&v).map_err(|e| format!("--session-relaunch: {e}"))?);
             }
+            "--session-relaunch-purge" => cfg.session_relaunch_purge = true,
             "--session-urls" => {
                 let v = next_val(&mut args, "--session-urls")?;
                 cfg.session_urls = v.parse().map_err(|_| format!("bad --session-urls {v:?}"))?;
