@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::session::{self, seed_path, ExpectedSeed, ProfileSessions, SEED_PATH_PREFIX};
+use crate::uia::{self, Click, ClickSpec};
 use crate::updater;
 
 /// "Settled" = every expected marker hit arrived, or this long.
@@ -196,6 +197,11 @@ pub struct SessionLaunch {
     /// SR-B3: the visible downgrade window (`profileDowngrade.xhtml`, "You've
     /// launched an older version"), closed by the harness (WM_CLOSE = quit).
     pub downgrade_window: Option<String>,
+    /// SR-F1 `+click=<name>`: the button clicked through UI Automation, in
+    /// the downgrade window (instead of `WM_CLOSE`) or in `about:sessionrestore`.
+    pub click: Option<Click>,
+    /// SR-F1: a click was requested (the name), whether or not a window for it came.
+    pub click_requested: Option<String>,
     /// Visible Gecko top-level windows seen (`class: title`).
     pub windows: Vec<String>,
     /// Message boxes seen (then closed).
@@ -281,7 +287,25 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
             }
         );
         if let Some(w) = &self.downgrade_window {
-            let _ = writeln!(s, "  downgrade window (closed = quit): {w}");
+            let how = match &self.click {
+                Some(c) if c.ok() && !c.fallback_close => "a button clicked",
+                Some(_) => "click failed, closed = quit",
+                None => "closed = quit",
+            };
+            let _ = writeln!(s, "  downgrade window ({how}): {w}");
+        }
+        match (&self.click, &self.click_requested) {
+            (Some(c), _) => {
+                let _ = write!(s, "  {}", c.render());
+            }
+            (None, Some(name)) => {
+                let _ = writeln!(
+                    s,
+                    "  click '{name}' requested: no downgrade window and no '{}' browser window seen, nothing clicked",
+                    uia::SESSIONRESTORE_TITLE
+                );
+            }
+            (None, None) => {}
         }
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
@@ -336,6 +360,11 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
     pub fn hit_count(&self) -> (usize, usize) {
         let expected: BTreeSet<String> = self.expected.iter().filter_map(|u| seed_path(u)).collect();
         (expected.iter().filter(|p| self.hits.iter().any(|h| &h.path == *p)).count(), expected.len())
+    }
+
+    /// SR-F1: the requested click happened and worked.
+    pub fn click_ok(&self) -> bool {
+        self.click.as_ref().is_some_and(Click::ok)
     }
 
     /// The downgrade lockout: the headless message box ("last used with a
@@ -394,6 +423,11 @@ pub fn console_dir(profile: &Path) -> PathBuf {
 /// `label` names the console file, `<profile's parent>/console-<label>.txt`
 /// (`console_dir`: SR-E2 moves it off a `--profile-root` volume).
 /// `SESSION_USER_JS` is added to the profile's `user.js` if missing.
+/// SR-F1 `click` (visible only): the named button of the downgrade window
+/// (instead of its `WM_CLOSE`; `WM_CLOSE` still if the click fails or the
+/// window stays 10 s) or of an `about:sessionrestore` browser window (title
+/// `Restore Session ...`), invoked once through UI Automation (`uia.rs`).
+#[allow(clippy::too_many_arguments)]
 pub fn session_launch(
     install: &Path,
     profile: &Path,
@@ -403,9 +437,16 @@ pub fn session_launch(
     visible: bool,
     label: &str,
     extra_args: &[&str],
+    click: Option<&ClickSpec>,
 ) -> Result<SessionLaunch, String> {
     if exit == SessionExit::Clean && !visible {
         return Err("a clean exit needs a visible launch (WM_CLOSE on its window)".to_string());
+    }
+    if click.is_some() && !visible {
+        return Err("a UI Automation click needs a visible launch".to_string());
+    }
+    if let Some(c) = click {
+        c.guard()?;
     }
     let firefox = install.join("firefox.exe");
     if !firefox.exists() {
@@ -449,6 +490,10 @@ pub fn session_launch(
     let mut dialogs: Vec<String> = Vec::new();
     let mut killed = false;
     let mut final_write_then_killed = false;
+    let mut clicked: Option<Click> = None;
+    // The downgrade window may be closed by the harness from then on (no
+    // click requested: at once; click failed: at once; else 10 s after it).
+    let mut downgrade_close_from: Option<Instant> = if click.is_none() { Some(start) } else { None };
     let code = loop {
         match proc.try_wait() {
             Ok(Some(status)) => break status.code(),
@@ -465,18 +510,59 @@ pub fn session_launch(
         }
         let mut moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
         // The downgrade window: record and close it (WM_CLOSE = its cancel =
-        // quit, never "Create New Profile"); it is not a browser window.
-        moz.retain(|(hwnd, class, title)| {
-            if title.contains(updater::DOWNGRADE_TITLE) {
-                if downgrade_window.is_none() {
-                    downgrade_window = Some(format!("{class}: {title}"));
+        // quit, never "Create New Profile"), or SR-F1 click the requested
+        // button; it is not a browser window.
+        let (downgrade, rest): (Vec<_>, Vec<_>) =
+            moz.into_iter().partition(|(_, _, title)| title.contains(updater::DOWNGRADE_TITLE));
+        moz = rest;
+        for (hwnd, class, title) in &downgrade {
+            if downgrade_window.is_none() {
+                downgrade_window = Some(format!("{class}: {title}"));
+            }
+            if let (Some(spec), None) = (click, clicked.as_ref()) {
+                let mut c = uia::click_button(
+                    *hwnd,
+                    &format!("the downgrade window ({class}: {title})"),
+                    spec,
+                    uia::CLICK_TIMEOUT,
+                    start,
+                );
+                downgrade_close_from = Some(if c.ok() {
+                    c.after = Some(uia::observe_after(*hwnd, title));
+                    Instant::now() + Duration::from_secs(10)
+                } else {
+                    Instant::now()
+                });
+                clicked = Some(c);
+            }
+            if downgrade_close_from.is_some_and(|t| Instant::now() >= t) {
+                if let Some(c) = clicked.as_mut() {
+                    c.fallback_close = true;
                 }
                 updater::close_dialog(*hwnd);
-                false
-            } else {
-                true
             }
-        });
+        }
+        // SR-F1: about:sessionrestore (the crash-loop interstitial).
+        if let (Some(spec), None) = (click, clicked.as_ref()) {
+            if let Some((hwnd, class, title)) = moz
+                .iter()
+                .find(|(_, class, title)| class == "MozillaWindowClass" && title.starts_with(uia::SESSIONRESTORE_TITLE))
+            {
+                let w = format!("{class}: {title}");
+                if !windows.contains(&w) {
+                    windows.push(w);
+                }
+                let mut c = uia::click_button(*hwnd, &format!("about:sessionrestore ({class}: {title})"), spec, uia::CLICK_TIMEOUT, start);
+                if c.ok() {
+                    c.after = Some(uia::observe_after(*hwnd, title));
+                }
+                clicked = Some(c);
+                moz = updater::find_moz_windows(pid)
+                    .into_iter()
+                    .filter(|(_, _, title)| !title.contains(updater::DOWNGRADE_TITLE))
+                    .collect();
+            }
+        }
         for (_, class, title) in &moz {
             let w = format!("{class}: {title}");
             if !title.trim().is_empty() && !windows.contains(&w) {
@@ -604,6 +690,8 @@ pub fn session_launch(
         recovery_any_ms,
         recovery_written: written_since(&recovery, start_sys),
         downgrade_window,
+        click_requested: click.map(|c| c.requested.clone()),
+        click: clicked,
         windows,
         dialogs,
         crashreporter,
@@ -707,7 +795,7 @@ pub fn session_launch_test(
         let profile = dir.join(format!("profile-{label}"));
         new_session_profile(&profile)?;
         log(format!("\n[{}] {} launch, exit {} on {}\n", i + 1, if *visible { "visible" } else { "headless" }, exit.label(), profile.display()));
-        let r = session_launch(&install, &profile, &urls, &urls, *exit, *visible, &label, &[])?;
+        let r = session_launch(&install, &profile, &urls, &urls, *exit, *visible, &label, &[], None)?;
         log(r.render());
         let ps = ProfileSessions::read(&profile);
         let file_seeded = |key: &str| {

@@ -27,6 +27,12 @@
 //! the seed (URLs, marker port, FROM, the seeded prefs) comes from its run's
 //! `session-seed.txt`, which is copied next to the new profile, and the carry
 //! is recorded in `seed-from.txt`. Used by the sweep and `--session-seq`.
+//!
+//! SR-F1: `+click=<name>` (`SeqStep.click`, `uia::ClickSpec`) clicks a
+//! button through UI Automation during the launch: the downgrade window's
+//! (instead of `WM_CLOSE`; `Quit` = its `Exit`, `Create New Profile` refused
+//! on the host) or `about:sessionrestore`'s (`Restore Session` / `Start New
+//! Session`). A click that does not happen fails the run's exit code.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -42,6 +48,7 @@ use crate::profile::Stamp;
 use crate::profile_root::{self, ProfileRootSpec, ProfileVolume};
 use crate::session::{self, seed_path, ExpectedSeed, PrefsFile, ProfileSessions};
 use crate::session_launch::{self, SessionExit, SessionLaunch};
+use crate::uia::ClickSpec;
 use crate::updater::{self, mb};
 
 /// Why the seed sets FROM's milestone prefs (SR-B2 finding): a launch with
@@ -523,7 +530,7 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
     let urls = session_launch::session_urls(run, spec.n)?;
     let port = updater::marker_port()?;
     let label = format!("seed-{}", spec.exit.label());
-    let launch = session_launch::session_launch(install, profile, &urls, &urls, spec.exit, true, &label, &[])?;
+    let launch = session_launch::session_launch(install, profile, &urls, &urls, spec.exit, true, &label, &[], None)?;
 
     let expected: BTreeSet<String> = urls.iter().filter_map(|u| seed_path(u)).collect();
     let ps = ProfileSessions::read(profile);
@@ -645,6 +652,9 @@ pub struct SeqStep {
     pub tree: StepTree,
     pub exit: SessionExit,
     pub mods: Vec<StepMod>,
+    /// SR-F1 `+click=<name>`: a button clicked through UI Automation (the
+    /// downgrade window's, or `about:sessionrestore`'s).
+    pub click: Option<ClickSpec>,
 }
 
 impl SeqStep {
@@ -661,13 +671,25 @@ impl SeqStep {
         let mut parts = rest.split('+');
         let exit = SessionExit::parse(parts.next().unwrap_or("")).map_err(|e| format!("step '{s}': {e}"))?;
         let mut mods = Vec::new();
+        let mut click: Option<ClickSpec> = None;
         for m in parts {
+            if let Some(name) = m.strip_prefix("click=") {
+                if click.is_some() {
+                    return Err(format!("step '{s}': one +click=<name> per step"));
+                }
+                click = Some(ClickSpec::parse(name).map_err(|e| format!("step '{s}': +click: {e}"))?);
+                continue;
+            }
             let m = match m {
                 "headless" => StepMod::Headless,
                 "allow-downgrade" => StepMod::AllowDowngrade,
                 "nopage" => StepMod::NoPage,
                 "strip" => StepMod::Strip,
-                _ => return Err(format!("step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip)")),
+                _ => {
+                    return Err(format!(
+                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, click=<name>)"
+                    ))
+                }
             };
             if !mods.contains(&m) {
                 mods.push(m);
@@ -676,7 +698,10 @@ impl SeqStep {
         if mods.contains(&StepMod::Headless) && exit == SessionExit::Clean {
             return Err(format!("step '{s}': +headless needs a kill or wait<secs> exit (a clean exit needs a window)"));
         }
-        Ok(SeqStep { text: s.to_string(), tree, exit, mods })
+        if mods.contains(&StepMod::Headless) && click.is_some() {
+            return Err(format!("step '{s}': +click needs a visible launch (not +headless)"));
+        }
+        Ok(SeqStep { text: s.to_string(), tree, exit, mods, click })
     }
 
     pub fn parse_list(v: &str) -> Result<Vec<SeqStep>, String> {
@@ -702,6 +727,10 @@ impl SeqStep {
         for m in &self.mods {
             l.push('-');
             l.push_str(m.label());
+        }
+        if let Some(c) = &self.click {
+            l.push('-');
+            l.push_str(&c.label());
         }
         l
     }
@@ -1290,14 +1319,25 @@ profile-root.txt)\n",
         let launch_start = SystemTime::now();
         let free_before = pvol.as_deref_mut().map(|v| v.point(&format!("step {n}: before the launch")));
         let mut console: Option<PathBuf> = None;
+        let mut click_note: Option<String> = None;
         let (verdict, hits, end) = if !launched {
             log("  install\\firefox.exe absent: not launched\n".to_string());
             (StepVerdict::NoExe, "-".to_string(), "-".to_string())
         } else {
-            match session_launch::session_launch(&install, &profile, &[], &seed.urls, step.exit, visible, &label, &extra) {
+            match session_launch::session_launch(&install, &profile, &[], &seed.urls, step.exit, visible, &label, &extra, step.click.as_ref()) {
                 Ok(r) => {
                     log(r.render());
                     console = Some(r.console.clone());
+                    // SR-F1 +click: in the summary; a click that did not work fails the run.
+                    if let Some(name) = &r.click_requested {
+                        let note = match &r.click {
+                            Some(c) if c.ok() => format!("click '{}' ok", c.clicked.as_deref().unwrap_or(name)),
+                            Some(_) => format!("click '{name}' FAILED"),
+                            None => format!("click '{name}' no target"),
+                        };
+                        all_ran &= r.click_ok();
+                        click_note = Some(note);
+                    }
                     let (got, of) = r.hit_count();
                     (StepVerdict::of(&r), format!("{got}/{of}"), r.end_label())
                 }
@@ -1309,7 +1349,7 @@ profile-root.txt)\n",
             }
         };
         // SR-C1 +strip, then +nopage's value put back (the launch has exited).
-        let mut mod_notes: Vec<String> = Vec::new();
+        let mut mod_notes: Vec<String> = click_note.into_iter().collect();
         if step.has(StepMod::Strip) && launched {
             let (files, skipped) = strip_session_files(&profile, launch_start);
             log(render_strip(&files, &skipped));

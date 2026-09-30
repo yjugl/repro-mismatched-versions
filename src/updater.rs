@@ -2885,6 +2885,9 @@ pub struct Relaunch {
     pub window: Option<String>,
     /// Visible: every other visible Gecko top-level window seen (`class: title`).
     pub windows: Vec<String>,
+    /// SR-F1 `--relaunch-click`: the downgrade window's button clicked
+    /// through UI Automation instead of `WM_CLOSE`.
+    pub click: Option<crate::uia::Click>,
 }
 
 impl Relaunch {
@@ -2904,8 +2907,9 @@ impl Relaunch {
         let out = if out.is_empty() { "(nothing captured)".to_string() } else { out.replace('\n', "\n      ") };
         let ui = if self.visible {
             format!(
-                "  window: {}\n  other windows: {}\n",
+                "  window: {}\n{}  other windows: {}\n",
                 self.window.as_deref().unwrap_or("(none)"),
+                self.click.as_ref().map(|c| format!("  {}", c.render())).unwrap_or_default(),
                 if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") }
             )
         } else {
@@ -2954,7 +2958,10 @@ pub fn relaunch_on_profile(
 /// does implicitly). The non-headless downgrade UI is a Gecko window
 /// (`profileDowngrade.xhtml`), not a message box: it is found by class and
 /// title, its text read through UI Automation, then closed (WM_CLOSE = the
-/// dialog's cancel = "quit", never "Create New Profile").
+/// dialog's cancel = "quit", never "Create New Profile"). SR-F1
+/// `--relaunch-click <NAME>` (`uia::relaunch_click`): the named button is
+/// invoked through UI Automation instead (recorded in `Relaunch.click`;
+/// `WM_CLOSE` if that fails or the window stays 10 s).
 pub fn relaunch_on_profile_ui(
     install_dir: &Path,
     profile_dir: &Path,
@@ -2982,6 +2989,7 @@ pub fn relaunch_on_profile_ui(
             visible,
             window: None,
             windows: Vec::new(),
+            click: None,
         });
     }
 
@@ -3020,6 +3028,12 @@ pub fn relaunch_on_profile_ui(
     let mut window: Option<String> = None;
     let mut windows: Vec<String> = Vec::new();
     let mut window_closed: Vec<usize> = Vec::new();
+    // SR-F1 --relaunch-click: the button clicked instead of WM_CLOSE (once),
+    // and when the harness may close the window itself (click failed, or
+    // the window still there 10 s after it).
+    let click_spec = if visible { crate::uia::relaunch_click() } else { None };
+    let mut click: Option<crate::uia::Click> = None;
+    let mut close_from: Option<Instant> = None;
     let exit = loop {
         match proc.try_wait() {
             Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
@@ -3045,8 +3059,29 @@ pub fn relaunch_on_profile_ui(
                                 .unwrap_or_else(|e| format!("(text not read: {e})"));
                             window = Some(format!("{class}: {title} | text: {text}"));
                         }
+                        if let (Some(spec), None) = (click_spec, click.as_ref()) {
+                            let mut c = crate::uia::click_button(
+                                hwnd,
+                                &format!("the downgrade window ({class}: {title})"),
+                                spec,
+                                crate::uia::CLICK_TIMEOUT,
+                                start,
+                            );
+                            if c.ok() {
+                                c.after = Some(crate::uia::observe_after(hwnd, &title));
+                                close_from = Some(Instant::now() + Duration::from_secs(10));
+                            } else {
+                                close_from = Some(Instant::now());
+                            }
+                            click = Some(c);
+                        }
                     }
-                    close_dialog(hwnd);
+                    if click_spec.is_none() || close_from.is_some_and(|t| Instant::now() >= t) {
+                        if let Some(c) = click.as_mut() {
+                            c.fallback_close = true;
+                        }
+                        close_dialog(hwnd);
+                    }
                 } else {
                     let w = format!("{class}: {title}");
                     if !title.trim().is_empty() && !windows.contains(&w) {
@@ -3097,7 +3132,7 @@ pub fn relaunch_on_profile_ui(
     };
     let verdict = if crashreporter && verdict == RelaunchVerdict::Started { RelaunchVerdict::Crashed } else { verdict };
 
-    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter, visible, window, windows })
+    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter, visible, window, windows, click })
 }
 
 /// Create `profile_dir` (if needed) with the harness `user.js`.
@@ -3548,7 +3583,7 @@ fn firefox_command(firefox: &Path, install_dir: &Path, profile_dir: &Path) -> Co
     cmd
 }
 
-fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+pub(crate) fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duration) -> Option<i32> {
     let start = Instant::now();
     loop {
         match proc.try_wait() {

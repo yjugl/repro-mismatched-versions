@@ -16,6 +16,7 @@ mod session_launch;
 mod session_seq;
 mod session_sweep;
 mod stray_session;
+mod uia;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -299,6 +300,9 @@ struct Config {
     relaunch_check: bool,
     /// `--relaunch-visible` (G16, O5): the relaunch without `--headless`.
     relaunch_visible: bool,
+    /// `--relaunch-click <NAME>` (SR-F1): the downgrade window's button
+    /// clicked through UI Automation instead of `WM_CLOSE`.
+    relaunch_click: Option<uia::ClickSpec>,
     split_dirty: bool,
     callback: bool,
     callback_profile: updater::CallbackProfile,
@@ -494,6 +498,7 @@ impl Default for Config {
             swap_test: false,
             relaunch_check: false,
             relaunch_visible: false,
+            relaunch_click: None,
             split_dirty: false,
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
@@ -678,6 +683,14 @@ OPTIONS:
                           (= Exit, never `Create New Profile`): LOCKOUT. A
                           normal start opens a visible browser window, killed
                           at the 20 s timeout (STARTED). Do not click anything.
+    --relaunch-click <NAME>  (SR-F1, with --relaunch-visible) Click the
+                          downgrade window's button NAME through UI Automation
+                          (InvokePattern) instead of closing it; the buttons
+                          found and the one clicked are in the report. `Quit`
+                          / `accept` = its `Exit` button (Windows label).
+                          `Create New Profile` (`extra1`) writes the real
+                          %APPDATA%\\Mozilla\\Firefox\\profiles.ini: refused
+                          unless BUG1681745_VM=1 (the SR1 VM scripts only).
     --split-dirty         In the sweep report and tallies, show an UPDATED-DIRTY
                           attempt whose only residue is updater.exe moved to
                           tobedeleted\\ (the in-place updater's own in-use exe,
@@ -1258,7 +1271,14 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           after the exit, every session file the launch wrote,
                           except previous.jsonlz4 / upgrade.jsonlz4-*, loses
                           lastSessionState and its seeded closed tabs, closed
-                          windows and group tabs, mtime kept). No URL on the
+                          windows and group tabs, mtime kept), +click=<NAME>
+                          (SR-F1: a button clicked through UI Automation, in
+                          the downgrade window instead of closing it, e.g.
+                          +click=Quit, or in an about:sessionrestore window,
+                          +click=Restore Session / +click=Start New Session;
+                          quote the argument; `Create New Profile` refused
+                          unless BUG1681745_VM=1; a click that does not happen
+                          fails the exit code). No URL on the
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
@@ -1650,6 +1670,12 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     }
     if cfg.relaunch_visible && !cfg.relaunch_check && cfg.relaunch.is_none() {
         return Err("--relaunch-visible requires --relaunch-check or --relaunch <RUN>".to_string());
+    }
+    if let Some(spec) = &cfg.relaunch_click {
+        if !cfg.relaunch_visible {
+            return Err("--relaunch-click requires --relaunch-visible (the button is in the visible downgrade window)".to_string());
+        }
+        uia::set_relaunch_click(spec.clone());
     }
     if cfg.hold_draft && !matches!(cfg.pause_at, Some(updater::PauseAt::Commit(_))) {
         return Err("--hold-draft requires --pause-at commit:<FILE>".to_string());
@@ -5087,6 +5113,10 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--relaunch-check" => cfg.relaunch_check = true,
             "--relaunch-visible" => cfg.relaunch_visible = true,
+            "--relaunch-click" => {
+                let v = next_val(&mut args, "--relaunch-click")?;
+                cfg.relaunch_click = Some(uia::ClickSpec::parse(&v).map_err(|e| format!("--relaunch-click: {e}"))?);
+            }
             "--callback-remote" => cfg.callback_remote = true,
             "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,

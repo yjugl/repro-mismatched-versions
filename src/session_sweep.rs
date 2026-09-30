@@ -473,7 +473,7 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
             (None, StepVerdict::NoExe)
         } else {
             let label = format!("session-{}", kind.label());
-            match session_launch::session_launch(&tree, &prof, &[], &self.seed.info.urls, SessionExit::Clean, true, &label, &extra) {
+            match session_launch::session_launch(&tree, &prof, &[], &self.seed.info.urls, SessionExit::Clean, true, &label, &extra, None) {
                 Ok(r) => {
                     let v = StepVerdict::of(&r);
                     (Some(r), v)

@@ -77,6 +77,8 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iteration
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --delays 0 --iterations 1 --no-stray --seed-from work/sr-e1-r1-pause-iter1-ROLLBACK-AHEAD-LOCKOUT/ffprofile-session-to --marker-port 62400 --session-relaunch tree --tag sr-e1-r2  # SR-E1: a second round on an earlier run's profile: ffprofile/ = a copy of DIR (no seed launch), the seed (URLs, port, FROM, prefs) from DIR's parent's session-seed.txt (copied next to it), seed-from.txt; the marker takes the seed's port if --marker-port is not given (warning if taken / different); also with --session-seq (a launch between two sweep rounds)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --profile-root Y:\sr-e2 --fill-profile free=1M --tag sr-e2  # SR-E2: the --session-seq profile in Y:\sr-e2\<run>\ffprofile (seed included; consoles, step<N>\ and records stay in work\<run>\), --fill-profile BYTES|free=BYTES plants Y:\sr-e2\<run>\fill-profile.filler after the seed; per step the free space around the launch and the console's write-failure lines; profile moved/copied home at the end, profile-root.txt (--session-seq only)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
+cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -317,7 +319,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Sixteen modules; `main.rs` orchestrates the pipeline and the others are the
+Seventeen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -506,6 +508,21 @@ building blocks.
   lines of failed writes: `SessionWriter.write, Caught exception`,
   `NS_ERROR_FILE_NO_DEVICE_SPACE`, ...). `session_launch::set_console_dir`
   keeps the consoles in `work\<run>\` (a full volume would lose them).
+- **`uia.rs`** — SR-F1, UI Automation clicks in Gecko windows (no Win32
+  child controls): `ClickSpec` (`parse`: the name plus aliases, `Quit` /
+  `Exit` / `accept` = the downgrade window's `Exit`, `extra1` / `create` =
+  `Create New Profile`; `guard`: that one refused unless `BUG1681745_VM=1`,
+  it writes the real `%APPDATA%\Mozilla\Firefox\profiles.ini`),
+  `click_button` (a Windows PowerShell child: `AutomationElement.FromHandle`,
+  every descendant Button, retried until the wanted one is there and
+  enabled, `CLICK_TIMEOUT` 20 s, then `InvokePattern.Invoke()`; `Click` =
+  buttons found, the one clicked, `observe_after`: window closed / title
+  change), `SESSIONRESTORE_TITLE`, and `set_relaunch_click` for
+  `--relaunch-click` (`relaunch_on_profile_ui`, `Relaunch.click`).
+  `session_launch(.., click)`: the downgrade window's button instead of its
+  `WM_CLOSE` (`WM_CLOSE` still if the click fails or the window stays 10 s),
+  or the button of an `about:sessionrestore` browser window (title `Restore
+  Session ...`), once; `--session-seq`'s `+click=<NAME>` (`SeqStep.click`).
 - **`updater.rs`** — the core of the repro. `launch_during_update()` stages the
   pending update, starts `updater.exe` non-staged/in-place
   (`updater.exe 3 <patch> <install> <install> first 0`; by default it
