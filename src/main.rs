@@ -414,9 +414,9 @@ struct Config {
     /// `--session-report <DIR>` (SR-B1): session files of a profile, or of
     /// every profile under a run/snapshot directory, without prepare.
     session_report: Option<PathBuf>,
-    /// Hidden `--mozlz4 decode|encode <IN> <OUT>` / `--mozlz4 check <PATH>...`.
+    /// Debugging `--mozlz4 decode|encode <IN> <OUT>` / `--mozlz4 check <PATH>...`.
     mozlz4: Option<(String, Vec<PathBuf>)>,
-    /// Hidden `--update-lock-check [<INSTALL>...]` (SR-O6).
+    /// Debugging `--update-lock-check [<INSTALL>...]` (SR-O6).
     update_lock_check: Option<Vec<String>>,
     /// `--session-launch <EXIT>[,<EXIT>...]` (SR-B2): one session launch of the
     /// FROM tree per exit mode (`clean`, `kill`, `wait<secs>`, `+headless`).
@@ -1227,7 +1227,9 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           no sessionstore.jsonlz4, crash checkpoints; no
                           process left) and each profile's --session-report;
                           writes session-launch.txt. Exit 0 if every check holds.
-    --seed-session <N>    (SR-B3, with --session-seq) Seed a fresh profile
+    --session-urls <N>    (SR-B2) Marker URLs per --session-launch launch
+                          [default: 3].
+    --seed-session <N>   (SR-B3, with --session-seq) Seed a fresh profile
                           (work/[<tag>-]session-<n>/ffprofile, n = first free)
                           with N session-marker URLs: prefs.js written before
                           the first launch (browser.startup.page, FROM's
@@ -1325,7 +1327,9 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           +click=Restore Session / +click=Start New Session;
                           quote the argument; `Create New Profile` refused
                           unless BUG1681745_VM=1; a click that does not happen
-                          fails the exit code). No URL on the
+                          fails the exit code), +free=<BYTES> / +hold=<BYTES> /
+                          +unfill (SR6b-run, with --profile-root: see
+                          --fill-profile; one per step). No URL on the
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
@@ -1351,6 +1355,21 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           and print the verdict (LOCKOUT / STARTED / ...), then
                           stop. A lockout shows a real message box, which the
                           harness closes itself.
+
+DEBUGGING OPTIONS (no download/prepare; each runs, prints and stops):
+    --mozlz4 decode|encode <IN> <OUT>  (SR-B1) Decode a mozlz4 session file
+                          (sessionstore.jsonlz4, *.baklz4, upgrade.jsonlz4-*)
+                          to JSON, or encode JSON to mozlz4.
+    --mozlz4 check <PATH>...  Decode, parse, re-encode and decode again every
+                          *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* file under
+                          PATH (files or directories) and compare; one line
+                          per file, exit 0 iff all pass.
+    --update-lock-check [<INSTALL>...]  (SR-O6) Check the install-path hash
+                          behind Firefox's per-install update mutex (which the
+                          harness holds around every Firefox it launches): the
+                          computed CityHash64 of every path in the registry's
+                          TaskBarIDs against its value, then each INSTALL's
+                          update root. Exit 0 iff all match.
 ";
 
 fn main() -> ExitCode {
@@ -5076,7 +5095,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--session-report" => {
                 cfg.session_report = Some(PathBuf::from(next_val(&mut args, "--session-report")?))
             }
-            // Hidden (not in USAGE, debugging): --mozlz4 decode|encode <IN> <OUT>,
+            // Debugging (USAGE "DEBUGGING OPTIONS"): --mozlz4 decode|encode <IN> <OUT>,
             // --mozlz4 check <PATH>... (decode, parse, re-encode, decode, compare).
             "--mozlz4" => {
                 let mode = next_val(&mut args, "--mozlz4")?;
@@ -5089,7 +5108,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 }
                 cfg.mozlz4 = Some((mode, paths));
             }
-            // Hidden (not in USAGE, debugging, SR-O6): --update-lock-check [<INSTALL>...]:
+            // Debugging (USAGE "DEBUGGING OPTIONS", SR-O6): --update-lock-check [<INSTALL>...]:
             // the computed install hashes against the registry's TaskBarIDs, and each
             // path's update root.
             "--update-lock-check" => {
@@ -5230,7 +5249,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--manifest-variant" => {
                 let v = next_val(&mut args, "--manifest-variant")?;
                 cfg.manifest_variant = Some(ManifestVariant::parse(&v).ok_or_else(|| {
-                    format!("--manifest-variant: unknown variant {v:?} (MR1, MRA, MG, MC or MCL)")
+                    format!("--manifest-variant: unknown variant {v:?} (MR1, MRA, MG, MC, MCL, MX, MXC or MXCK)")
                 })?);
             }
             "--custom-updater-inplace" => cfg.custom_updater_inplace = true,

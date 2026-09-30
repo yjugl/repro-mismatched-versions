@@ -438,3 +438,72 @@ of space in PREPARE (`failed: 70`) and a complete one at `xul.dll`'s draft:
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --delays 0 --iterations 1 --no-stray --install-root Z:\i1
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --install-root Y:\i1 --fill-to firefox.exe
 ```
+
+## Session restore
+
+A second extension (branch `session-restore`) asks what a failed update does
+to the user's open tabs: can the session fail to be restored for a user who
+set "Open previous windows and tabs" (`browser.startup.page = 3`), and can
+all the tabs be lost for good? In short:
+yes to both, but the measured loss needs a Firefox opened and closed in the
+middle of a `152.0.6 -> 153.0` update, a retry loop, or a click on "Start
+New Session"; the updater itself never touches the profile. SR1 ("Create
+New Profile" at the lockout) and SR8 (reinstall, Refresh) need a VM and are
+still to run.
+
+A **seeded** profile holds a real session: the FROM build is launched
+visible with N tabs pointing at a loopback marker server (each restored tab
+requests its URL, so a restore is observed, not guessed) and closed with
+`WM_CLOSE`. The harness reads the session files itself (mozlz4) and gives
+each launch a verdict (`RESTORED` / `DEGRADED` / `NOT-RESTORED`, or
+`LOCKOUT` / `CRASHED` / `EXITED` / `NO-EXE`) and the profile an on-disk one
+(`IN <file>...`, `HIDDEN` when the tabs survive only in files the load order
+does not reach first, `LOST`). Every Firefox it starts has its own profile
+under `work\` (`--new-instance --profile`, `MOZ_NO_REMOTE=1`), and holds that
+install's update mutex, so it cannot update itself. Visible windows appear on
+the desktop; the harness closes them.
+
+- **Seeding:** `--seed-session <N>` (a fresh profile, page 3 unless
+  `--startup-page <V>`; `--resume-session-once` as a "Restart to update" quit
+  leaves it; `--seed-exit kill` for a crash), or `--seed-from <DIR>` to go on
+  with an earlier run's profile (`--marker-port <P>` keeps its URLs served);
+  `--seed-pad` makes the session larger.
+- **Race-free sequences:** `--session-seq STEP,...`, each step
+  `<tree>:<exit>[+<mod>...]` with tree `from`, `to`, `mix` (the `--mix
+  FILE,...|binaries` tree: FROM with some files from TO) or an install
+  directory, exit `clean` / `kill` / `wait<secs>`, and mods `+headless`,
+  `+allow-downgrade`, `+nopage` / `+strip` (a healthy tree plays one that
+  does not restore), `+click=<NAME>` (a button of the downgrade window or
+  of `about:sessionrestore`, through UI Automation), `+free=` / `+hold=` /
+  `+unfill` (disk full, with `--profile-root <DIR>` / `--fill-profile`).
+- **In the sweep:** `--seed-session` seeds each attempt's profile before the
+  updater starts; `--stray-exit kill-after-write|close` (with
+  `--stray-visible`, `--stray-write-any`) lets the mid-update Firefox write
+  its session before it dies or is closed; `--session-relaunch
+  tree|to|from|all` relaunches the result and the user's repairs on profile
+  copies; `--relaunch-click <NAME>` clicks in the downgrade window;
+  `--drop-window-geometry` avoids a stall seen on this host (SR-O5).
+- **Reading:** `--session-report <DIR>` (read-only, no download) reports
+  every profile under DIR; `--session-launch` checks the clean / kill
+  machinery on a fresh profile.
+
+```powershell
+# Baseline: FROM seeds 5 tabs, then TO is launched twice (restored each time?)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr0-demo
+
+# The destroying case: a Firefox opened during a 152.0.6 -> 153.0 update and
+# closed normally, the rollback, then a TO and a FROM repair on profile copies
+cargo run --release -- --iterations 1 --pause-at new-binaries --hold dependentlibs.list --stray-exit close --stray-visible --relaunch-check --seed-session 5 --session-relaunch to,from --drop-window-geometry --tag sr2-demo
+
+# A launch that does not restore, then the repaired install (SR4 row a)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean,from:clean+nopage+strip,from:clean,from:clean --tag sr4-demo
+
+# What is on disk, per profile
+cargo run --release -- --session-report work/sr4-demo-session-1
+```
+
+Runs land in `work/[<tag>-]session-<n>/` (sequences: `seed/`, `step<N>/`,
+`console-*.txt`, `session-status.txt`) or in the sweep snapshots
+(`session-seed.txt`, `session-status.txt`, `stray-session.txt`, ...). A mix
+that keeps FROM's `application.ini` runs the profile's cached FROM chrome
+unless `MOZ_PURGE_CACHES=1` is set.

@@ -11,6 +11,8 @@ Mozilla release or nightly MARs, reconstructs the signed "from" build, then driv
 launch-during-update file-lock race until `updater.exe` leaves the tree with
 binaries and `omni.ja` from two different versions. See `README.md` for the full
 background narrative; this file is the fast orientation.
+Two extensions reuse the machinery: profile-downgrade tests and,
+on the `session-restore` branch, session restore after a failed update.
 
 ## Commands
 
@@ -83,10 +85,11 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --seed-pad 6
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
 cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
 powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
-cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
-cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (set MOZ_PURGE_CACHES=1: a mix with FROM's application.ini otherwise runs the profile's cached FROM chrome, SR3-run)
+cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING OPTIONS", with --update-lock-check): decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
+cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, then exit
 ```
 
 D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) use the
@@ -560,7 +563,7 @@ building blocks.
   `stamp_profile`, `session_launch`; a pending update found there is
   deleted, an update root it created is removed. Nothing is written into the
   install tree (152+ updaters read `distribution/policies.json`) or the
-  profile. Hidden `--update-lock-check [<INSTALL>...]`: computed hashes vs
+  profile. Debugging `--update-lock-check [<INSTALL>...]`: computed hashes vs
   the registry's `TaskBarIDs`, and each path's update root.
 - **`docs/sr-vm/`** (PowerShell, not Rust) — SR1-prep, the SR1 / SR8 VM
   scripts: `Prepare-SrPayload.ps1` (host),

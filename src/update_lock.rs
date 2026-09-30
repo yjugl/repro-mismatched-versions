@@ -342,7 +342,7 @@ pub fn city_hash64(s: &[u8]) -> u64 {
     )
 }
 
-/// Hidden `--update-lock-check`: compare `install_hash`'s computed CityHash
+/// Debugging `--update-lock-check` (USAGE "DEBUGGING OPTIONS"): compare `install_hash`'s computed CityHash
 /// with every `TaskBarIDs` value in HKCU / HKLM (Firefox's own hashes), and
 /// print the update root of each given path. Exit code 0 iff all match.
 pub fn self_check(paths: &[String]) -> i32 {
