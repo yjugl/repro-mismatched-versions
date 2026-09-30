@@ -151,6 +151,11 @@ pub struct WindowSummary {
     /// launch puts the previous session's tabs there
     /// (`persist_closed_tabs_between_sessions`, SR0-run).
     pub closed_urls: Vec<String>,
+    /// SR7-run: seeded-or-not URLs of the session an `about:sessionrestore`
+    /// tab carries in its form data (`formdata.id.sessionData`, the crashed
+    /// session the crash-loop interstitial offers: open tabs, closed tabs /
+    /// windows and `lastSessionState` of that copy).
+    pub interstitial_urls: Vec<String>,
 }
 
 /// Windows of a session state (the top level, or its `lastSessionState`).
@@ -182,6 +187,11 @@ impl StateSummary {
             .chain(self.closed_window_urls.iter())
             .filter_map(|u| seed_path(u))
             .collect()
+    }
+    /// SR7-run: seeded URL paths held only by an `about:sessionrestore` tab's
+    /// form data (restored if the user clicks "Restore Session").
+    pub fn interstitial_seeded(&self) -> BTreeSet<String> {
+        self.windows.iter().flat_map(|w| w.interstitial_urls.iter()).filter_map(|u| seed_path(u)).collect()
     }
     fn tabs_line(&self) -> String {
         let per: Vec<String> = self.windows.iter().map(|w| w.tabs.len().to_string()).collect();
@@ -218,7 +228,43 @@ fn summarize_window(w: &Value) -> WindowSummary {
         tabs: w.get("tabs").and_then(Value::as_array).map(|ts| ts.iter().map(tab_url).collect()).unwrap_or_default(),
         closed_tabs: closed.len(),
         closed_urls: closed.iter().filter_map(|c| c.get("state")).map(tab_url).collect(),
+        interstitial_urls: w
+            .get("tabs")
+            .and_then(Value::as_array)
+            .map(|ts| ts.iter().flat_map(interstitial_urls).collect())
+            .unwrap_or_default(),
     }
+}
+
+/// SR7-run: the URLs of the session held by an `about:sessionrestore` tab
+/// (`formdata.id.sessionData`, an object when `initSession` built it, a JSON
+/// string once the page's textarea was collected), empty for any other tab.
+fn interstitial_urls(tab: &Value) -> Vec<String> {
+    if tab_url(tab) != "about:sessionrestore" {
+        return Vec::new();
+    }
+    let Some(data) = tab.get("formdata").and_then(|f| f.get("id")).and_then(|i| i.get("sessionData")) else {
+        return Vec::new();
+    };
+    let parsed;
+    let data = match data.as_str() {
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(v) => {
+                parsed = v;
+                &parsed
+            }
+            Err(_) => return Vec::new(),
+        },
+        None => data,
+    };
+    let s = summarize_state(data);
+    let mut out: Vec<String> = s.windows.iter().flat_map(|w| w.tabs.iter().chain(w.closed_urls.iter())).cloned().collect();
+    out.extend(s.closed_window_urls);
+    if let Some(last) = data.get("lastSessionState") {
+        let l = summarize_state(last);
+        out.extend(l.windows.into_iter().flat_map(|w| w.tabs.into_iter().chain(w.closed_urls)));
+    }
+    out
 }
 
 fn summarize_state(v: &Value) -> StateSummary {
@@ -452,7 +498,8 @@ const FIXED_FILES: [(&str, &str); 4] = [
 pub enum SeedVerdict {
     /// The load pick holds every expected seeded URL; the list is every good
     /// copy (`key`, or `key(last)` when only its `lastSessionState` has them,
-    /// or `key(closed)` when only its recently closed tabs / windows do).
+    /// or `key(closed)` when only its recently closed tabs / windows do, or
+    /// `key(interstitial)` when only an `about:sessionrestore` tab's form data does).
     In(Vec<String>),
     /// Good copies exist, the load pick is not one of them.
     Hidden(Vec<String>),
@@ -560,7 +607,7 @@ impl ProfileSessions {
         let mut best = BTreeSet::new();
         for f in &self.files {
             if let Ok(s) = &f.summary {
-                let sets = [s.state.seeded(), s.state.closed_seeded()];
+                let sets = [s.state.seeded(), s.state.closed_seeded(), s.state.interstitial_seeded()];
                 for set in sets.into_iter().chain(s.last_session.as_ref().map(StateSummary::seeded)) {
                     if set.len() > best.len() {
                         best = set;
@@ -588,6 +635,8 @@ impl ProfileSessions {
                 out.push((format!("{}(last)", f.key), f));
             } else if expected.paths.is_subset(&s.state.closed_seeded()) {
                 out.push((format!("{}(closed)", f.key), f));
+            } else if expected.paths.is_subset(&s.state.interstitial_seeded()) {
+                out.push((format!("{}(interstitial)", f.key), f));
             }
         }
         out
@@ -698,6 +747,12 @@ impl ProfileSessions {
                         String::new()
                     } else {
                         format!(", seeded in closed tabs/windows {}", seed_count(&closed_seeded, expected))
+                    };
+                    let inter_seeded = s.state.interstitial_seeded();
+                    let closed_part = if inter_seeded.is_empty() {
+                        closed_part
+                    } else {
+                        format!("{closed_part}, seeded in about:sessionrestore form data {}", seed_count(&inter_seeded, expected))
                     };
                     let _ = writeln!(out, "      {}, seeded {}{closed_part}", s.state.tabs_line(), seed_count(&seeded, expected));
                     let _ = writeln!(

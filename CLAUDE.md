@@ -410,7 +410,9 @@ building blocks.
   `latestBuildID` names it), `orphans`, and `SeedVerdict` (`IN <key>...`,
   `key(last)` = only in its `lastSessionState`, `key(closed)` = only in its
   recently closed tabs / windows (SR0-run: where a clean deferred launch
-  keeps the previous session) / `HIDDEN` / `LOST` / `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
+  keeps the previous session), `key(interstitial)` = only in the crashed
+  session an `about:sessionrestore` tab carries (`formdata.id.sessionData`,
+  SR7-run) / `HIDDEN` / `LOST` / `NO-SEED`; seeded URLs by path `/bug1681745-repro/session/`, expected set
   from `session-seed.txt` else the largest seen). `--session-report`.
 - **`session_launch.rs`** — SR-B2: `session_launch(install, profile, urls,
   exit, visible, label, extra_args)`, a launch built like
