@@ -13,6 +13,7 @@ mod scanner;
 mod session;
 mod session_launch;
 mod session_seq;
+mod session_sweep;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -420,6 +421,9 @@ struct Config {
     seed_exit: Option<session_launch::SessionExit>,
     /// `--session-seq STEP,...` (SR-B3): launches on the seeded profile.
     session_seq: Option<Vec<session_seq::SeqStep>>,
+    /// `--session-relaunch tree|to|from|all` (SR-D1): session relaunches of a
+    /// seeded sweep attempt, before the snapshot rename.
+    session_relaunch: Option<Vec<session_sweep::RelaunchKind>>,
     /// `--mix FILE,...` (SR-C1): FROM with these files (or `binaries`) from TO.
     mix: Option<Vec<String>>,
     /// `--scanner <ms>` (G15): hold every file created or renamed in
@@ -538,6 +542,7 @@ impl Default for Config {
             resume_session_once: false,
             seed_exit: None,
             session_seq: None,
+            session_relaunch: None,
             mix: None,
             scanner: None,
             scanner_share: scanner::Share::Read,
@@ -1049,6 +1054,10 @@ OPTIONS:
                           compatibility.ini, except for each delay's iter1
                           and every DAMAGED or LOCKOUT snapshot. patch\\, the
                           .txt records and step*/stage\\ are always kept.
+                          With --seed-session (SR-D1) the ffprofile-*\\ copies
+                          are trimmed too, and every profile keeps its session
+                          files, prefs.js, Invalidprefs.js and
+                          sessionCheckpoints.json.
     --min-free <BYTES>    (O27) Before each sweep attempt, stop the sweep
                           if the volume holding work\\ has less free space
                           (K/M/G suffixes; default 2G; 0 disables the check):
@@ -1118,10 +1127,46 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           --seed-exit kill). Writes session-seed.txt (URLs,
                           marker port, FROM version and build IDs, exit mode,
                           the session report after the seed) and seed/.
+                          (SR-D1) Without --session-seq: a seeded sweep. In
+                          every non-staged sweep path (stray modes,
+                          --pause-at, --no-stray, --kill-at-discard, --chain;
+                          not --staged alone), each attempt's staged install\\
+                          (FROM) seeds its ffprofile\\ the same way, visible,
+                          before any trigger is planted or held and before
+                          the updater starts (install\\ is listed before and
+                          after, and classified: it must still be at FROM).
+                          The stray, the callback (--callback-profile same)
+                          and --relaunch-check then run on the seeded
+                          profile; its FROM stamp turns NO-STAMP into
+                          NOT-AHEAD. Every snapshot gets session-seed.txt,
+                          session-seed\\, session-after-updater\\ (the files
+                          right after the updater) and session-status.txt:
+                          the seed, the seed marker requests during the
+                          update, the session report and SR6 prefs.js checks
+                          (size, the four session prefs, Invalidprefs.js,
+                          flags PAGE-CHANGED / PREFS.JS-SHRANK) after the
+                          seed, after the updater (after a --chain, after
+                          the --relaunch-check relaunch) and after each
+                          --session-relaunch, and a summary table.
     --startup-page <V>    Seed browser.startup.page (default 3; 1 = default user).
     --resume-session-once Seed also sets browser.sessionstore.resume_session_once.
     --seed-exit clean|kill  How the seed launch ends (default clean; kill =
                           once recovery.jsonlz4 holds the URLs, a crash).
+    --session-relaunch tree|to|from|all  (SR-D1, needs a seeded sweep; comma
+                          list) After the --relaunch-check relaunch and before
+                          the snapshot rename, per kind: ffprofile\\ copied to
+                          ffprofile-session-<kind>\\, then launched visible
+                          with no URL and exited clean (the windows appear on
+                          the desktop and the harness closes them): tree =
+                          the attempt's install\\; to / from = a copy of the
+                          TO / FROM reference tree in <run>\\repair-<kind>\\
+                          (the user's repair, deleted afterwards; another
+                          install path, so the startup cache is invalidated:
+                          LastPlatformDir recorded), from with
+                          --allow-downgrade when the copy is AHEAD of FROM.
+                          Verdicts as --session-seq (RESTORED / DEGRADED /
+                          NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE),
+                          in the report and session-status.txt.
     --session-seq STEP,...  (SR-B3, needs --seed-session) Race-free, updater-free
                           launches on the seeded profile, in order. STEP =
                           <tree>:<exit>[+<mod>...]; tree = from, to, mix (the
@@ -1206,13 +1251,31 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             (cfg.resume_session_once, "--resume-session-once"),
             (cfg.seed_exit.is_some(), "--seed-exit"),
             (cfg.session_seq.is_some(), "--session-seq"),
+            (cfg.session_relaunch.is_some(), "--session-relaunch"),
         ] {
             if set {
                 return Err(format!("{flag} requires --seed-session"));
             }
         }
     } else if cfg.session_seq.is_none() {
-        return Err("--seed-session requires --session-seq (a seeded sweep comes with SR-D1)".to_string());
+        // SR-D1: a seeded sweep, on every non-staged sweep path.
+        for (set, flag) in [
+            (cfg.staged && cfg.chain.is_none(), "--staged without --chain (no non-staged updater run to seed before)"),
+            (cfg.session_launch.is_some(), "--session-launch"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.classify.is_some(), "--classify"),
+            (cfg.profile_status.is_some(), "--profile-status"),
+            (cfg.relaunch.is_some(), "--relaunch"),
+            (cfg.prepare_only, "--prepare-only"),
+        ] {
+            if set {
+                return Err(format!("--seed-session (a seeded sweep) cannot be combined with {flag}"));
+            }
+        }
+    } else if cfg.session_relaunch.is_some() {
+        return Err("--session-relaunch is for a seeded sweep, not --session-seq (use its steps instead)".to_string());
     }
     if cfg.session_seq.is_some() {
         for (set, flag) in [
@@ -2997,6 +3060,40 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
         cfg.iterations
     );
 
+    // --- SR-D1: --seed-session in the sweep: FROM seeds ffprofile/ in every
+    // attempt, on its staged install\ before the updater (updater::SeedHook).
+    let seed_spec = match (cfg.seed_session, &cfg.session_seq) {
+        (Some(n), None) => Some(session_seq::SeedSpec {
+            n,
+            startup_page: cfg.startup_page.unwrap_or(3),
+            resume_session_once: cfg.resume_session_once,
+            exit: cfg.seed_exit.unwrap_or(session_launch::SessionExit::Clean),
+        }),
+        _ => None,
+    };
+    let seed_slot: std::cell::RefCell<Option<session_sweep::SweepSeed>> = std::cell::RefCell::new(None);
+    let seed_fn = |install: &Path, prof: &Path| -> Result<(), String> {
+        let spec = seed_spec.as_ref().expect("--seed-session");
+        let mut seed = session_sweep::seed_attempt(install, prof, spec, &from_label)?;
+        seed.at_from = Some(match from_manifest.classify(&to_manifest, install, false, classify_ignore) {
+            Ok(r) => (
+                r.is_clean_rolledback() && r.stale.len() + r.unchanged.len() == from_manifest.files.len(),
+                format!(
+                    "{} at FROM, {} identical in both, {} at TO, {} matching neither, {} missing",
+                    r.stale.len(),
+                    r.unchanged.len(),
+                    r.updated.len(),
+                    r.corrupt.len(),
+                    r.destroyed.len()
+                ),
+            ),
+            Err(e) => (false, format!("classify failed: {e}")),
+        });
+        *seed_slot.borrow_mut() = Some(seed);
+        Ok(())
+    };
+    let seed_hook: Option<updater::SeedHook> = if seed_spec.is_some() { Some(&seed_fn) } else { None };
+
     let mut damaged_dirs: Vec<PathBuf> = Vec::new();
     let mut tally: Vec<(&'static str, profile::ProfileVerdict)> = Vec::new();
     let mut relaunch_tally: Vec<(&'static str, profile::ProfileVerdict, Option<updater::RelaunchVerdict>)> = Vec::new();
@@ -3091,7 +3188,15 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     share: cfg.scanner_share,
                     retry_ms: cfg.scanner_retry,
                 }),
+                seed_hook,
             )?;
+            // SR-D1: the seeded profile right after the updater (what the
+            // stray and the callback wrote), with a copy of its session files.
+            let mut sweep_session = seed_slot.borrow_mut().take().map(|s| session_sweep::SweepSession::new(s, &run_dir));
+            if let Some(ss) = sweep_session.as_mut() {
+                ss.point(if chain_ctx.is_some() { "after step 1's updater (--chain)" } else { "after the updater" }, &run_dir);
+                session_seq::copy_session_files(&run_dir.join("ffprofile"), &run_dir.join("session-after-updater"))?;
+            }
             // --chain: step 1 is recorded under step1/, and from here on
             // `outcome` is step 2's (tree state, profile, relaunch, snapshot name).
             let mut chain_out: Option<ChainOut> = None;
@@ -3103,17 +3208,30 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                 chain_all_ok &= c.end_to_end;
                 outcome = step2;
                 chain_out = Some(c);
+                if let Some(ss) = sweep_session.as_mut() {
+                    ss.point("after the chain (TO stamp launch, later steps)", &run_dir);
+                }
             }
             let ahead = outcome.profile.verdict == profile::ProfileVerdict::Ahead;
             // Relaunch before the snapshot rename, so the install path still
             // matches the stamp's LastPlatformDir.
             if cfg.relaunch_check && ahead {
                 relaunch_check(&run_dir, &mut outcome, cfg.relaunch_visible)?;
+                if let Some(ss) = sweep_session.as_mut() {
+                    ss.point("after the --relaunch-check relaunch", &run_dir);
+                }
+            }
+            // SR-D1: --session-relaunch, each on its own copy of ffprofile/.
+            if let (Some(ss), Some(kinds)) = (sweep_session.as_mut(), &cfg.session_relaunch) {
+                ss.relaunch_all(&run_dir, kinds, &updater::install_path(&run_dir), &install_base_path, &to_base, &expected.from)?;
             }
             let mut buf = match &chain_out {
                 Some(c) => format!("{}{}", c.prefix, report(&format!("{run_name} [{}]", c.last_step.replace("step", "step ")), &outcome, cfg.split_dirty)),
                 None => report(&run_name, &outcome, cfg.split_dirty),
             };
+            if let Some(ss) = &sweep_session {
+                buf.push_str(&ss.report_lines());
+            }
 
             let state_suffix = match outcome.tree_state {
                 TreeState::Damaged => "DAMAGED",
@@ -3161,6 +3279,12 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
             }
             if let Err(e) = std::fs::write(&status_file, profile_status_text(&outcome)) {
                 buf.push_str(&format!("  warning: could not write {}: {e}\n", status_file.display()));
+            }
+            if let Some(ss) = &sweep_session {
+                let f = status_file.with_file_name("session-status.txt");
+                if let Err(e) = std::fs::write(&f, ss.render()) {
+                    buf.push_str(&format!("  warning: could not write {}: {e}\n", f.display()));
+                }
             }
             if let Some(w) = probe_env().write_into(status_file.parent().unwrap_or(&run_dir)) {
                 buf.push_str(&w);
@@ -3269,7 +3393,7 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
                     });
                     buf.push_str(")\n");
                 } else {
-                    buf.push_str(&trim_snapshot(&snapshot));
+                    buf.push_str(&trim_snapshot(&snapshot, sweep_session.is_some()));
                 }
             }
 
@@ -4765,6 +4889,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                 let v = next_val(&mut args, "--session-seq")?;
                 cfg.session_seq = Some(session_seq::SeqStep::parse_list(&v).map_err(|e| format!("--session-seq: {e}"))?);
             }
+            "--session-relaunch" => {
+                let v = next_val(&mut args, "--session-relaunch")?;
+                cfg.session_relaunch =
+                    Some(session_sweep::RelaunchKind::parse_list(&v).map_err(|e| format!("--session-relaunch: {e}"))?);
+            }
             "--session-urls" => {
                 let v = next_val(&mut args, "--session-urls")?;
                 cfg.session_urls = v.parse().map_err(|_| format!("bad --session-urls {v:?}"))?;
@@ -4977,8 +5106,13 @@ fn parse_args() -> Result<Option<Config>, String> {
 
 /// O27 `--trim`: delete `install\` (and `install.bak\`) from a snapshot and
 /// empty its top-level `*profile` directories but for `compatibility.ini`.
-/// Returns the report line.
-fn trim_snapshot(snapshot: &Path) -> String {
+/// `keep_session` (SR-D1, `--seed-session`): the `ffprofile-*` copies are
+/// trimmed too, and every profile keeps its session files (`sessionstore.jsonlz4`,
+/// `sessionstore-backups\`), `prefs.js`, `Invalidprefs.js` and
+/// `sessionCheckpoints.json`. Returns the report line.
+fn trim_snapshot(snapshot: &Path, keep_session: bool) -> String {
+    const SESSION_KEEP: [&str; 5] =
+        ["sessionstore.jsonlz4", "sessionstore-backups", "prefs.js", "Invalidprefs.js", "sessionCheckpoints.json"];
     fn size_of(p: &Path) -> u64 {
         match std::fs::symlink_metadata(p) {
             Ok(m) if m.is_dir() => std::fs::read_dir(p)
@@ -5014,7 +5148,10 @@ fn trim_snapshot(snapshot: &Path) -> String {
     let mut profiles: Vec<PathBuf> = std::fs::read_dir(snapshot)
         .map(|rd| {
             rd.flatten()
-                .filter(|e| e.path().is_dir() && e.file_name().to_string_lossy().ends_with("profile"))
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    e.path().is_dir() && (name.ends_with("profile") || (keep_session && name.starts_with("ffprofile-")))
+                })
                 .map(|e| e.path())
                 .collect()
         })
@@ -5025,7 +5162,11 @@ fn trim_snapshot(snapshot: &Path) -> String {
         let entries: Vec<PathBuf> = std::fs::read_dir(&prof)
             .map(|rd| {
                 rd.flatten()
-                    .filter(|e| !e.file_name().to_string_lossy().eq_ignore_ascii_case("compatibility.ini"))
+                    .filter(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        !name.eq_ignore_ascii_case("compatibility.ini")
+                            && !(keep_session && SESSION_KEEP.iter().any(|k| name.eq_ignore_ascii_case(k)))
+                    })
                     .map(|e| e.path())
                     .collect()
             })
@@ -5040,7 +5181,10 @@ fn trim_snapshot(snapshot: &Path) -> String {
             }
         }
         if n > 0 {
-            removed.push(format!("{name}\\ (all but compatibility.ini)"));
+            removed.push(format!(
+                "{name}\\ (all but compatibility.ini{})",
+                if keep_session { " and the session files, prefs.js, sessionCheckpoints.json" } else { "" }
+            ));
         }
     }
     if removed.is_empty() {

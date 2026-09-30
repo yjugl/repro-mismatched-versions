@@ -24,6 +24,10 @@ pub enum TreeState {
     Damaged,
 }
 
+/// `--seed-session` in the sweep (SR-D1): called with (`install\`,
+/// `ffprofile/`) once the tree is staged, before the updater starts.
+pub type SeedHook<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), String>;
+
 pub struct Outcome {
     pub tree_state: TreeState,
     pub status: String,
@@ -748,18 +752,51 @@ struct StampWatch<'a> {
     stray: Option<std::process::Child>,
     stray_spawn: Option<Result<u32, String>>,
     stray_exit: Option<(u64, i32)>,
+    /// SR-D1: `compatibility.ini` as found at the start (a seeded profile
+    /// already has FROM's stamp): its stamp and mtime. `None` = absent.
+    initial: Option<(Option<Stamp>, Option<std::time::SystemTime>)>,
+}
+
+/// `compatibility.ini`'s stamp and mtime, `None` if absent.
+fn stamp_state(stamp_file: &Path) -> Option<(Option<Stamp>, Option<std::time::SystemTime>)> {
+    let m = fs::metadata(stamp_file).ok()?;
+    let dir = stamp_file.parent().unwrap_or(stamp_file);
+    Some((Stamp::read(dir), m.modified().ok()))
 }
 
 impl<'a> StampWatch<'a> {
     fn new(profile_dir: &Path, update_log: &'a Path) -> Self {
+        let stamp_file = profile_dir.join("compatibility.ini");
+        let initial = stamp_state(&stamp_file);
         StampWatch {
-            stamp_file: profile_dir.join("compatibility.ini"),
+            stamp_file,
             update_log,
             stray_start: Instant::now(),
             seen: None,
             stray: None,
             stray_spawn: None,
             stray_exit: None,
+            initial,
+        }
+    }
+
+    /// The stamp is new: `compatibility.ini` appeared, or (SR-D1, a seeded
+    /// profile) its stamp or mtime changed since the start. Without a
+    /// pre-existing file this is the old "file exists" test.
+    fn stamp_is_new(&self) -> bool {
+        match (&self.initial, stamp_state(&self.stamp_file)) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(init), Some(now)) => *init != now,
+        }
+    }
+
+    /// The current stamp if it is new (`stamp_is_new`).
+    fn new_stamp(&self) -> Option<Stamp> {
+        if self.stamp_is_new() {
+            Stamp::read(self.stamp_file.parent().unwrap_or(&self.stamp_file))
+        } else {
+            None
         }
     }
 
@@ -808,7 +845,7 @@ impl<'a> StampWatch<'a> {
     /// `poll`, appending `tag` to the recorded update.log line.
     fn poll_tagged(&mut self, tag: &str) {
         self.poll_stray();
-        if self.seen.is_some() || !self.stamp_file.exists() {
+        if self.seen.is_some() || !self.stamp_is_new() {
             return;
         }
         let ms = self.stray_start.elapsed().as_millis() as u64;
@@ -871,6 +908,7 @@ pub fn launch_during_update(
     injections: &Injections,
     expected: &ExpectedStamps,
     scanner: Option<crate::scanner::ScanSpec>,
+    seed: Option<SeedHook>,
 ) -> Result<Outcome, String> {
     // --scanner (G15): started by the inner function just before the updater,
     // stopped by the updater's exit; collected here whichever path ran.
@@ -883,7 +921,7 @@ pub fn launch_during_update(
         install_base, from_manifest, to_manifest, mar_file, run_dir, launch_delay_ms, callback,
         simulate_removefile, windbgx, custom_updater, force_fail, launch_during, hold, no_stray,
         stray_before, pause, kill, staged, injections, expected, scanner, &mut scan_slot, &mut cb_slot,
-        &mut fill_slot,
+        &mut fill_slot, seed,
     );
     let scan = scan_slot.map(|s| s.finish());
     let cb = cb_slot.map(|w| w.finish());
@@ -1237,6 +1275,7 @@ fn launch_during_update_inner(
     scan_slot: &mut Option<crate::scanner::Scanner>,
     cb_slot: &mut Option<CallbackWatch>,
     fill_slot: &mut Option<FillInfo>,
+    seed: Option<SeedHook>,
 ) -> Result<Outcome, String> {
     let install_dir = install_path(run_dir);
     let patch_dir = run_dir.join("patch");
@@ -1282,6 +1321,12 @@ fn launch_during_update_inner(
     }
     if !firefox.exists() {
         return Err(format!("firefox.exe not found: {}", firefox.display()));
+    }
+
+    // --- --seed-session (SR-D1): FROM seeds ffprofile/ on the staged tree,
+    // before any failure trigger is planted or held and before the updater.
+    if let Some(seed) = seed {
+        seed(&install_dir, &profile_dir)?;
     }
 
     if simulate_removefile {
@@ -1352,6 +1397,21 @@ fn launch_during_update_inner(
     let mut sb_proc: Option<std::process::Child> = None;
     let mut sb_info: Option<StrayBeforeInfo> = None;
     if stray_before {
+        // SR-D1: on a seeded profile FROM's stamp is already there and FROM
+        // does not rewrite it; its first session write then marks "started".
+        let initial = stamp_state(&profile_dir.join("compatibility.ini"));
+        let t0_sys = std::time::SystemTime::now();
+        let recovery = profile_dir.join("sessionstore-backups").join("recovery.jsonlz4");
+        let started = || -> Option<Stamp> {
+            let now = stamp_state(&profile_dir.join("compatibility.ini"));
+            let written = fs::metadata(&recovery).and_then(|m| m.modified()).is_ok_and(|t| t >= t0_sys);
+            match (&initial, now) {
+                (_, None) => None,
+                (None, Some(_)) => Stamp::read(&profile_dir),
+                (Some(init), Some(now)) if *init != now || written => Stamp::read(&profile_dir),
+                _ => None,
+            }
+        };
         let mut ff = firefox_command(&firefox, &install_dir, &profile_dir)
             .spawn()
             .map_err(|e| format!("--stray-before: start firefox.exe: {e}"))?;
@@ -1368,7 +1428,7 @@ fn launch_during_update_inner(
         };
         let deadline = t0 + Duration::from_secs(30);
         loop {
-            if let Some(st) = Stamp::read(&profile_dir) {
+            if let Some(st) = started() {
                 info.stamp_ms = Some(t0.elapsed().as_millis() as u64);
                 info.stamp = Some(st);
                 break;
@@ -1660,7 +1720,8 @@ fn launch_during_update_inner(
                     watch = StampWatch::new(&profile_dir, &update_log);
                     let stamp_deadline = Instant::now() + Duration::from_secs(20);
                     loop {
-                        if let Some(st) = Stamp::read(&profile_dir) {
+                        // SR-D1: a new stamp (a seeded profile already has FROM's).
+                        if let Some(st) = watch.new_stamp() {
                             watch.poll_tagged(" [updater suspended]");
                             info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
                             info.stamp = Some(st);
@@ -1669,7 +1730,7 @@ fn launch_during_update_inner(
                         if let Ok(Some(status)) = ff.try_wait() {
                             info.stray_exited = Some(status.code().unwrap_or(-1));
                             // A stamp written just before the exit.
-                            if let Some(st) = Stamp::read(&profile_dir) {
+                            if let Some(st) = watch.new_stamp() {
                                 watch.poll_tagged(" [updater suspended]");
                                 info.stamp_ms = Some(watch.stray_start.elapsed().as_millis() as u64);
                                 info.stamp = Some(st);

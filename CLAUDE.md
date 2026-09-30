@@ -73,6 +73,7 @@ cargo run --release -- --session-report work/<run>   # SR-B1: session files, pre
 cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE per step, session-status.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
+cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it
 cargo run --release -- --mozlz4 check work         # hidden: decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -313,7 +314,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Thirteen modules; `main.rs` orchestrates the pipeline and the others are the
+Fourteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -446,6 +447,21 @@ building blocks.
   a `Clean` exit killed 30 s after `WM_CLOSE` with `sessionstore.jsonlz4`
   and a complete `sessionCheckpoints.json` from this launch) counts as clean
   (`clean_exit_ok`) for the seed.
+- **`session_sweep.rs`** — SR-D1, the seeded sweep (`--seed-session`
+  without `--session-seq`): `seed_attempt` (`seed_profile` on the attempt's
+  staged `install\`, listed before and after; `SweepSeed`, classified by the
+  caller), called through `updater::SeedHook` from
+  `launch_during_update_inner` once the tree is staged and `ffprofile/`
+  exists, before `--hold` / planting / the updater; `SweepSession` (points =
+  `SessionPoint`: the SR-B1 report and the SR6 `prefs.js` checks, flags
+  `PAGE-CHANGED` vs the seeded value and `PREFS.JS-SHRANK` vs the previous
+  point, after the seed / the updater / a `--chain` / the `--relaunch-check`
+  relaunch; the seed's marker requests during the update) and
+  `--session-relaunch` (`RelaunchKind`, `SessionRelaunch`: `ffprofile/`
+  copied to `ffprofile-session-<kind>/`, `tree` = `install\`, `to` / `from`
+  = a reference copy in `<run>/repair-<kind>/`, deleted afterwards, `from`
+  with `--allow-downgrade` when the copy is AHEAD of FROM; visible, `Clean`,
+  `StepVerdict`); `render` = `session-status.txt`.
 - **`mix.rs`** — SR-C1 `--mix FILE,...`: `expand` (`binaries` = every file
   whose FROM and TO fingerprints differ, except `omni.ja` / `browser/omni.ja`;
   names matched case-insensitively against the manifests) and `build_mix`
@@ -478,7 +494,8 @@ building blocks.
   processes, updater; 10 s), retries 10 s and names survivors (O6). The
   callback is forwarded `--headless --new-instance --profile <run>/cbprofile`
   (or `ffprofile` with `--callback-profile same`) so it never touches the developer's real profiles. Downgrade additions:
-  `StampWatch` (when the stray stamped the profile; O11: also the
+  `StampWatch` (when the stray stamped the profile, i.e. `compatibility.ini`
+  appeared or, SR-D1 on a seeded profile, its stamp / mtime changed; O11: also the
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in
   `Outcome.stray`: a stray that did not run is named in the report, and
   `profile-status.txt` always has its `stray:` line), `relaunch_on_profile()`
@@ -582,7 +599,12 @@ work/[<tag>-]<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (--
                                update.status, profile-status.txt, ...) and chain.txt;
                                --staged adds stage/ (staging update.log/.status) and staged.txt;
                                a rewritten MAR adds updatev3.manifest.txt (H1);
-                               --expect-signature-failure adds signature-control.txt
+                               --expect-signature-failure adds signature-control.txt;
+                               --seed-session (SR-D1) adds session-seed.txt, session-seed/,
+                               session-after-updater/ (session files, prefs.js, checkpoints),
+                               console-seed-*.txt, session-status.txt, and with
+                               --session-relaunch ffprofile-session-<kind>/ + console-session-<kind>.txt
+                               (repair-<kind>/ exists only during the relaunch)
 work/mars/                     MARs rewritten by --manifest-variant / --manifest-insert-after-type /
                                --manifest-file (H1)
 work/inplace-base-<from>/      --custom-updater-inplace: FROM base with the custom updater.exe
