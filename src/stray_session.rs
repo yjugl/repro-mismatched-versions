@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::session::{self, SEED_PATH_PREFIX};
 use crate::session_launch::{
-    ensure_session_user_js, final_write_complete_since, processes_in, seeded_in, written_since, SessionHit,
+    ensure_session_user_js, final_write_complete_since, final_write_done_since, processes_in, seeded_in, written_since, SessionHit,
     CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
 };
 use crate::updater;
@@ -175,6 +175,12 @@ pub struct StraySession {
     pub closed_windows: usize,
     pub close_reposted: bool,
     pub clean_exit_failed: Option<String>,
+    /// SR-O11: `Close` hung after its final write, as `session_launch`'s
+    /// CLEAN-THEN-KILLED (SR-C1): killed `CLOSE_TIMEOUT` after `WM_CLOSE`
+    /// with `sessionstore.jsonlz4` written after the launch and
+    /// `sessionCheckpoints.json` holding `sessionstore-final-state-write-complete`
+    /// (`final_write_done_since`, checked at the kill). `clean_exit_ok` accepts it.
+    pub final_write_then_killed: bool,
     /// Exit code (`None` = killed by the harness).
     pub exit: Option<i32>,
     pub end_ms: u64,
@@ -205,6 +211,14 @@ impl StraySession {
         Some(self.kill_ms?.saturating_sub(self.last_recovery_mtime_ms?))
     }
 
+    /// `Close`: a clean exit as far as session restore can tell: exit 0
+    /// after `WM_CLOSE`, or CLEAN-THEN-KILLED (`final_write_then_killed`).
+    pub fn clean_exit_ok(&self) -> bool {
+        self.end == StrayEnd::Close
+            && ((self.exit == Some(0) && self.close_ms.is_some() && self.clean_exit_failed.is_none())
+                || self.final_write_then_killed)
+    }
+
     pub fn hit_count(&self) -> (usize, usize) {
         (self.expected.iter().filter(|p| self.hits.iter().any(|h| &h.path == *p)).count(), self.expected.len())
     }
@@ -232,6 +246,10 @@ impl StraySession {
             StrayEnd::Close => format!(
                 "close: {}, sessionstore.jsonlz4 {}, checkpoints {}",
                 match (self.exit, &self.clean_exit_failed) {
+                    _ if self.final_write_then_killed => format!(
+                        "CLEAN-THEN-KILLED (final write complete, no exit {} s after WM_CLOSE, killed; counted as clean)",
+                        CLOSE_TIMEOUT.as_secs()
+                    ),
                     (_, Some(f)) => format!("FAILED ({f})"),
                     (Some(c), None) => format!("exit {c} {} ms after WM_CLOSE", self.end_ms.saturating_sub(self.close_ms.unwrap_or(0))),
                     (None, None) => "killed".to_string(),
@@ -300,6 +318,19 @@ impl StraySession {
         }
         if let Some(f) = &self.clean_exit_failed {
             let _ = writeln!(s, "  clean exit failed: {f}");
+        }
+        if self.final_write_then_killed {
+            let _ = writeln!(
+                s,
+                "  CLEAN-THEN-KILLED: the final write was complete before the kill (sessionstore.jsonlz4 written, sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted as a clean exit"
+            );
+        }
+        if self.end == StrayEnd::Close {
+            let _ = writeln!(
+                s,
+                "  clean exit (exit 0 after WM_CLOSE, or CLEAN-THEN-KILLED): {}",
+                if self.clean_exit_ok() { "yes" } else { "NO" }
+            );
         }
         let _ = writeln!(
             s,
@@ -394,6 +425,7 @@ pub fn end_stray(
     let mut closed_windows = 0usize;
     let mut close_reposted = false;
     let mut clean_exit_failed: Option<String> = None;
+    let mut final_write_then_killed = false;
     let mut windows: Vec<String> = Vec::new();
     let mut dialogs: Vec<String> = Vec::new();
     let mut last_recovery_mtime_ms: Option<u64> = None;
@@ -463,6 +495,7 @@ pub fn end_stray(
                         let since = now.duration_since(at);
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
                             for h in &browser {
@@ -543,6 +576,7 @@ pub fn end_stray(
         closed_windows,
         close_reposted,
         clean_exit_failed,
+        final_write_then_killed,
         exit: code,
         end_ms,
         clean_written: written_since(&clean, start_sys),

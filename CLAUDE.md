@@ -502,7 +502,10 @@ building blocks.
   write from 20 s, 30 s timeout; SR5-run `--stray-write-any`,
   `set_write_any`: the first write whatever it holds, for a carried
   session without the seed), then kills the tree or `WM_CLOSE`s its
-  browser windows 2 s later (30 s exit wait); `StraySession` (timings,
+  browser windows 2 s later (30 s exit wait; SR-O11: killed at 30 s after
+  a complete final write = CLEAN-THEN-KILLED, `final_write_then_killed` by
+  `session_launch::final_write_done_since`, the SR-C1 rule, and
+  `clean_exit_ok`); `StraySession` (timings,
   write-to-kill delay, files, `latestBuildID`, upgrade backups written,
   marker hits) in `PauseInfo.stray_session`, `stray-session.txt`,
   `session-status.txt` (point "after the stray", from the

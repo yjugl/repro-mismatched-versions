@@ -834,7 +834,9 @@ OPTIONS:
                           launch (the write holding the seed's URLs, or any
                           write from 20 s; 30 s timeout), then kills it;
                           close (needs --stray-visible) WM_CLOSEs its windows
-                          2 s after that write and waits for its exit. Both
+                          2 s after that write and waits for its exit (hung
+                          30 s after a complete final write, then killed:
+                          CLEAN-THEN-KILLED, counted as clean, SR-O11). Both
                           record the timings, the write-to-kill delay, the
                           files, latestBuildID and upgrade backups
                           (report, session-status.txt, stray-session.txt;

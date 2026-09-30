@@ -396,6 +396,14 @@ pub(crate) fn final_write_complete_since(profile: &Path, since: SystemTime) -> b
             == Some(true)
 }
 
+/// SR-C1's CLEAN-THEN-KILLED rule, checked when a `Clean` exit is killed
+/// `CLOSE_TIMEOUT` after `WM_CLOSE`: `sessionstore.jsonlz4` written after
+/// `since` and `final_write_complete_since`. Shared by `session_launch` and
+/// the `--stray-exit close` stray (SR-O11, `stray_session::end_stray`).
+pub(crate) fn final_write_done_since(profile: &Path, since: SystemTime) -> bool {
+    written_since(&profile.join("sessionstore.jsonlz4"), since) && final_write_complete_since(profile, since)
+}
+
 /// The seeded paths of a session file's open tabs, if it decodes.
 pub(crate) fn seeded_in(path: &Path) -> Option<BTreeSet<String>> {
     let data = fs::read(path).ok()?;
@@ -674,8 +682,7 @@ pub fn session_launch(
                         let since = now.duration_since(at);
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
-                            final_write_then_killed =
-                                written_since(&clean, start_sys) && final_write_complete_since(profile, start_sys);
+                            final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
                             for h in &browser {
