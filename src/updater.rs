@@ -2786,6 +2786,10 @@ pub enum StartupCheck {
     Exited(i32),
     /// Firefox was still running at timeout and had to be killed.
     StillRunning,
+    /// SR-O10: a startup message box (e.g. "Platform version ... is not
+    /// compatible", an exe/xul mismatch) was seen, closed, and Firefox then
+    /// exited with this code without starting: `NO-START`. The box text.
+    NoStart(i32, String),
     /// I2b-run: `firefox.exe` is not in the tree (nothing to launch).
     NoExe,
     /// I3-run: `firefox.exe` is there but Windows refused to start it (e.g.
@@ -2811,6 +2815,7 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     // exe/xul mismatch) is a blocking MessageBoxW even under --headless: close
     // it so Firefox exits with its error code instead of looking "still running".
     let start = Instant::now();
+    let mut dialog: Option<String> = None;
     let exit = loop {
         match proc.try_wait() {
             Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
@@ -2822,22 +2827,48 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
         }
         if let Some((hwnd, text)) = find_dialog(proc.id()) {
             println!("  startup dialog (closed): {}", text.replace('\n', " | "));
+            if dialog.is_none() {
+                dialog = Some(text);
+            }
             close_dialog(hwnd);
             thread::sleep(Duration::from_millis(400));
         }
         thread::sleep(Duration::from_millis(100));
     };
-    let result = match exit {
-        Some(code) => StartupCheck::Exited(code),
-        None => {
+    let result = match (exit, no_start_box(dialog.iter())) {
+        (Some(code), Some(text)) => StartupCheck::NoStart(code, text),
+        (Some(code), None) => StartupCheck::Exited(code),
+        (None, _) => {
             kill_tree(proc.id());
             let _ = proc.wait();
             StartupCheck::StillRunning
         }
     };
-    kill_firefox_in(install_dir);
+    let crashreporter = kill_firefox_in(install_dir);
     cleanup_firefox_registrations(install_dir);
+    // A crash after a box is a crash (as in the relaunch verdicts).
+    let result = match result {
+        StartupCheck::NoStart(code, _) if crashreporter => StartupCheck::Exited(code),
+        r => r,
+    };
     Ok(result)
+}
+
+/// SR-O10, the `NO-START` rule shared by every launch path (`--verify`'s
+/// `StartupCheck::NoStart`, `RelaunchVerdict::NoStart`, the session
+/// launches' `StepVerdict::NoStart`, the `--callback-profile same`
+/// callback): Firefox showed a startup message box other than the downgrade
+/// lockout's (the platform-version check of `XREMain::XRE_mainInit`,
+/// "Couldn't load XPCOM", ...: `Output(true, ...)` then `return 1` / `255`),
+/// the harness closed it and Firefox exited by itself, with no
+/// `crashreporter.exe` (and, visible, no browser window; each caller checks
+/// its own conditions). Returns that box's text on one line (`|` for the
+/// line breaks). A silent crash (G18's 0xC0000005, no box) stays `CRASHED`.
+pub(crate) fn no_start_box<'a>(dialogs: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    dialogs
+        .into_iter()
+        .find(|d| !d.contains(LOCKOUT_MESSAGE))
+        .map(|d| d.trim().replace("\r\n", "\n").replace('\n', " | "))
 }
 
 // --- relaunch on an existing profile (downgrade lockout detector) --------
@@ -2850,8 +2881,13 @@ pub enum RelaunchVerdict {
     Lockout,
     /// Still running at the timeout (killed): a normal startup.
     Started,
-    /// Non-zero exit, or `crashreporter.exe` seen.
+    /// Non-zero exit, or `crashreporter.exe` seen (and not `NoStart`).
     Crashed,
+    /// SR-O10: a startup message box other than the lockout's (e.g. the
+    /// platform-version check), closed, then an exit by itself before any
+    /// browser window, no `crashreporter.exe` (`no_start_box`); the box text
+    /// is `Relaunch.dialog`.
+    NoStart,
     /// Any other exit (exit 0 with the stamp rewritten, or stdout without the message).
     Exited,
     /// I2b-run: `firefox.exe` is not in the tree (e.g. deleted by a pre-fix
@@ -2865,6 +2901,7 @@ impl RelaunchVerdict {
             RelaunchVerdict::Lockout => "LOCKOUT",
             RelaunchVerdict::Started => "STARTED",
             RelaunchVerdict::Crashed => "CRASHED",
+            RelaunchVerdict::NoStart => "NO-START",
             RelaunchVerdict::Exited => "EXITED",
             RelaunchVerdict::NoExe => "NO-EXE",
         }
@@ -2896,6 +2933,14 @@ pub struct Relaunch {
 }
 
 impl Relaunch {
+    /// The verdict label, with the box text for `NO-START` (SR-O10).
+    pub fn verdict_text(&self) -> String {
+        match (self.verdict, no_start_box(self.dialog.iter())) {
+            (RelaunchVerdict::NoStart, Some(t)) => format!("NO-START (message box: {t})"),
+            (v, _) => v.label().to_string(),
+        }
+    }
+
     pub fn render(&self) -> String {
         let s = |st: &Option<Stamp>| st.as_ref().map(|s| s.to_string()).unwrap_or_else(|| "(none)".into());
         if self.verdict == RelaunchVerdict::NoExe {
@@ -2923,12 +2968,12 @@ impl Relaunch {
         format!(
             "relaunch{}: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n{ui}  output: {out}\n",
             if self.visible { " (visible, no --headless)" } else { "" },
-            self.verdict.label(),
+            self.verdict_text(),
             self.elapsed_ms,
             if self.crashreporter { ", crashreporter.exe seen" } else { "" },
             s(&self.stamp_before),
             s(&self.stamp_after),
-            self.dialog.as_deref().unwrap_or("(none)"),
+            self.dialog.as_deref().map_or("(none)".to_string(), |d| d.trim().replace("\r\n", "\n").replace('\n', " | ")),
         )
     }
 }
@@ -3137,6 +3182,15 @@ pub fn relaunch_on_profile_ui(
         }
     };
     let verdict = if crashreporter && verdict == RelaunchVerdict::Started { RelaunchVerdict::Crashed } else { verdict };
+    // SR-O10: a startup message box, then an exit before any browser window.
+    let verdict = match verdict {
+        RelaunchVerdict::Crashed | RelaunchVerdict::Exited
+            if exit.is_some() && !crashreporter && windows.is_empty() && no_start_box(dialog.iter()).is_some() =>
+        {
+            RelaunchVerdict::NoStart
+        }
+        v => v,
+    };
 
     Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter, visible, window, windows, click })
 }
@@ -4038,6 +4092,9 @@ impl CallbackInfo {
             "DOWNGRADE BLOCK"
         } else if d("already running") {
             "PROFILE LOCKED"
+        } else if !self.dialogs.is_empty() && self.procs.iter().all(|p| p.exit.is_some()) {
+            // SR-O10: a startup message box, then the exit (`no_start_box`).
+            "NO-START (message box)"
         } else if !self.dialogs.is_empty() {
             "OTHER DIALOG"
         } else if self.remote.as_ref().is_some_and(|r| r.hits.iter().any(|h| h.from_stray)) {

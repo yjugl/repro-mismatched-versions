@@ -90,7 +90,8 @@ Run `cargo run --release -- --help` for the full list.
    even under `--headless`; the harness prints its text and closes it, then
    reports the exit code. A tree without `firefox.exe`, or whose `firefox.exe`
    Windows refuses to start (os error 14001 when its CRT DLLs are gone), is
-   reported as "cannot start".
+   reported as "cannot start"; a startup message box followed by an exit is
+   reported as `NO-START` with the box text, the label every launch path uses.
 
 The `DAMAGED` outcome is a timing-dependent race and is the rarest of the four
 (`UPDATED` / `ROLLBACK-OK` / `UPDATED-DIRTY` / `DAMAGED`). The rename phase where it can happen runs ~6–10 s after the updater starts, so
@@ -158,7 +159,8 @@ cargo run --release -- --delays 0 --iterations 20 --relaunch-check --split-dirty
 
 Each attempt reports a profile verdict (`AHEAD` / `NOT-AHEAD` / `NO-STAMP`) and,
 with `--relaunch-check`, a relaunch verdict (`LOCKOUT` / `STARTED` / `CRASHED` /
-`EXITED` / `NO-EXE`). A lockout relaunch shows a real, visible message box even under
+`NO-START` / `EXITED` / `NO-EXE`; `NO-START` = a startup message box such as
+"Platform version ... is not compatible", then an exit, reported with its text). A lockout relaunch shows a real, visible message box even under
 `--headless`; the harness closes it itself, so don't click it.
 
 The report also says whether the stray actually ran (`stray: NOT started`,
@@ -456,7 +458,7 @@ visible with N tabs pointing at a loopback marker server (each restored tab
 requests its URL, so a restore is observed, not guessed) and closed with
 `WM_CLOSE`. The harness reads the session files itself (mozlz4) and gives
 each launch a verdict (`RESTORED` / `DEGRADED` / `NOT-RESTORED`, or
-`LOCKOUT` / `CRASHED` / `EXITED` / `NO-EXE`) and the profile an on-disk one
+`LOCKOUT` / `NO-START` / `CRASHED` / `EXITED` / `NO-EXE`) and the profile an on-disk one
 (`IN <file>...`, `HIDDEN` when the tabs survive only in files the load order
 does not reach first, `LOST`). Every Firefox it starts has its own profile
 under `work\` (`--new-instance --profile`, `MOZ_NO_REMOTE=1`), and holds that

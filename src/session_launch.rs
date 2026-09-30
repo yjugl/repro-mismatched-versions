@@ -373,6 +373,16 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         self.click.as_ref().is_some_and(Click::ok)
     }
 
+    /// SR-O10 `NO-START`: a startup message box other than the lockout's,
+    /// then an exit by itself (no `WM_CLOSE`, no kill) before any browser
+    /// window, with no `crashreporter.exe` (`updater::no_start_box`): its text.
+    pub fn no_start(&self) -> Option<String> {
+        if self.exit.is_none() || self.killed || self.close_ms.is_some() || self.crashreporter || !self.windows.is_empty() {
+            return None;
+        }
+        updater::no_start_box(self.dialogs.iter())
+    }
+
     /// The downgrade lockout: the headless message box ("last used with a
     /// newer version") or the visible downgrade window.
     pub fn lockout(&self) -> bool {

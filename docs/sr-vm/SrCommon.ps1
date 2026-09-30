@@ -724,7 +724,7 @@ function Invoke-SrLaunch {
         $clickNote = if ($clickRes) { if ($clickRes.Clicked) { " (clicked '$($clickRes.Clicked)')" } else { ' (click FAILED)' } } else { '' }
         if ($dialogSeen -and -not $browserSeen) { $verdict = "LOCKOUT$clickNote" }
         elseif ($dialogSeen) { $verdict = "LOCKOUT$clickNote, then a browser window" }
-        elseif ($msgboxSeen -and -not $browserSeen) { $verdict = 'CANNOT-START (message box)' }
+        elseif ($msgboxSeen -and -not $browserSeen) { $verdict = 'NO-START (message box)' }
         elseif ($browserSeen) {
             if ($expect -gt 0) {
                 if ($seedHits.Count -ge $expect) { $verdict = "RESTORED $($seedHits.Count)/$expect" }

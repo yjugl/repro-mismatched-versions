@@ -929,8 +929,14 @@ pub enum StepVerdict {
     /// None.
     NotRestored,
     Lockout,
-    /// `crashreporter.exe` seen, or a non-zero exit.
+    /// `crashreporter.exe` seen, or a non-zero exit (and not `NoStart`).
     Crashed,
+    /// SR-O10: a startup message box other than the lockout's (e.g. the
+    /// platform-version check), closed, then an exit by itself before any
+    /// browser window, no `crashreporter.exe` (`updater::no_start_box`): the
+    /// box text, one line. Label `NO-START`, as `RelaunchVerdict::NoStart`
+    /// and `--verify`'s `StartupCheck::NoStart`.
+    NoStart(String),
     /// Exited by itself before the harness closed or killed it.
     Exited,
     /// No `firefox.exe` in the tree: nothing launched.
@@ -947,16 +953,29 @@ impl StepVerdict {
             StepVerdict::NotRestored => "NOT-RESTORED".to_string(),
             StepVerdict::Lockout => "LOCKOUT".to_string(),
             StepVerdict::Crashed => "CRASHED".to_string(),
+            StepVerdict::NoStart(_) => "NO-START".to_string(),
             StepVerdict::Exited => "EXITED".to_string(),
             StepVerdict::NoExe => "NO-EXE".to_string(),
             StepVerdict::NotRun(e) => format!("NOT-RUN ({e})"),
         }
     }
 
-    /// The launch's own outcome first (lockout, crash, early exit), then the hits.
+    /// The label, with the box text for `NO-START` (SR-O10), for the
+    /// per-step lines (the tables keep `label`).
+    pub fn text(&self) -> String {
+        match self {
+            StepVerdict::NoStart(t) => format!("NO-START (message box: {t})"),
+            v => v.label(),
+        }
+    }
+
+    /// The launch's own outcome first (lockout, no start, crash, early exit), then the hits.
     pub fn of(r: &SessionLaunch) -> StepVerdict {
         if r.lockout() {
             return StepVerdict::Lockout;
+        }
+        if let Some(text) = r.no_start() {
+            return StepVerdict::NoStart(text);
         }
         if r.crashreporter || r.exit.is_some_and(|c| c != 0) {
             return StepVerdict::Crashed;
@@ -1640,7 +1659,7 @@ profile-root.txt)\n",
         }
         let stamp_after = Stamp::read(&profile);
         let st = |s: &Option<Stamp>| s.as_ref().map_or("(none)".to_string(), |s| s.to_string());
-        log(format!("  verdict: {} (seeded marker hits {hits})\n", verdict.label()));
+        log(format!("  verdict: {} (seeded marker hits {hits})\n", verdict.text()));
         log(format!("  stamp: {} -> {}\n", st(&stamp_before), st(&stamp_after)));
         let prefs = PrefsFile::read(&profile.join("prefs.js"));
         log(format!(

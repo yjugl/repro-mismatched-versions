@@ -320,7 +320,7 @@ impl SessionRelaunch {
             self.install.display(),
             self.point.profile,
             if self.allow_downgrade { ", --allow-downgrade (the copy is AHEAD of FROM)" } else { "" },
-            self.verdict.label()
+            self.verdict.text()
         );
         let d = |v: &Option<String>| v.clone().unwrap_or_else(|| "(none)".to_string());
         let moved = self.platform_dir.0 != self.platform_dir.1;
@@ -486,7 +486,7 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
         let repair_removed = repair.then(|| updater::remove_tree_retry(&tree));
         let label = format!("after session relaunch {}", kind.label());
         let point = SessionPoint::read(&label, run_dir, &rel, &self.expected, self.page, self.points.last());
-        println!("    session relaunch {}: {}", kind.label(), verdict.label());
+        println!("    session relaunch {}: {}", kind.label(), verdict.text());
         Ok(SessionRelaunch {
             kind,
             install: tree,

@@ -626,6 +626,8 @@ OPTIONS:
                           work/<PREFIX>-<run>-<STATE>... (also work/<PREFIX>-lock-test,
                           -swap, -interrupt*). Letters, digits, '.', '_', '-' only.
     --verify              Launch firefox.exe from a DAMAGED tree; report whether it starts
+                          (a startup message box, e.g. the platform-version check,
+                          then an exit: NO-START with the box text, SR-O10)
     --prepare-only        Only download & extract assets, then stop
     --no-callback         Omit the updater callback args (install dir + firefox.exe).
                           By default they are passed, matching the real update flow.
@@ -637,7 +639,8 @@ OPTIONS:
                           start (G16, O3): the harness waits up to 15 s after the
                           updater's exit for it to end (before killing a kept
                           stray), closes and records its message boxes, and
-                          reports DOWNGRADE BLOCK / PROFILE LOCKED / ... (report
+                          reports DOWNGRADE BLOCK / PROFILE LOCKED / NO-START /
+                          ... (report
                           and profile-status.txt).
     --callback-remote     With --callback-profile same (O13): let the callback remote
                           its command line into a live stray. The stray runs
@@ -681,7 +684,12 @@ OPTIONS:
                           fresh profile (expect STARTED). Exit 0 if all three hold.
     --relaunch-check      In the sweep, relaunch every AHEAD attempt's tree on its
                           ffprofile before the snapshot rename (LOCKOUT / STARTED /
-                          CRASHED / EXITED); after a LOCKOUT, also run the
+                          CRASHED / NO-START / EXITED / NO-EXE; NO-START = a
+                          startup message box other than the lockout's, e.g. the
+                          platform-version check, closed, then an exit before any
+                          window, box text in the report; CRASHED = a non-zero
+                          exit without such a box, or crashreporter.exe); after a
+                          LOCKOUT, also run the
                           --allow-downgrade control on a profile copy. Adds
                           -LOCKOUT to the snapshot name. Exit 0 if at least one
                           LOCKOUT was reproduced (instead of one DAMAGED).
@@ -1304,8 +1312,8 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           LastPlatformDir recorded), from with
                           --allow-downgrade when the copy is AHEAD of FROM.
                           Verdicts as --session-seq (RESTORED / DEGRADED /
-                          NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE),
-                          in the report and session-status.txt.
+                          NOT-RESTORED / LOCKOUT / NO-START / CRASHED / EXITED /
+                          NO-EXE), in the report and session-status.txt.
     --session-seq STEP,...  (SR-B3, needs --seed-session or --seed-from) Race-free,
                           updater-free launches on the seeded profile, in
                           order. STEP =
@@ -1335,7 +1343,8 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
-                          CRASHED / EXITED / NO-EXE), the stamp, the session
+                          NO-START / CRASHED / EXITED / NO-EXE; NO-START as
+                          --relaunch-check), the stamp, the session
                           report, and a copy of the session files, prefs.js,
                           sessionCheckpoints.json and compatibility.ini in
                           <dir>/step<N>/. All in session-status.txt (with a
@@ -1354,7 +1363,7 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           URLs seeded by an earlier one.
     --relaunch <RUN>      Relaunch <RUN>/install on a copy of <RUN>/ffprofile
                           (in work/relaunch-probe/, so the run's stamp is kept)
-                          and print the verdict (LOCKOUT / STARTED / ...), then
+                          and print the verdict (as --relaunch-check), then
                           stop. A lockout shows a real message box, which the
                           harness closes itself.
 
@@ -2608,6 +2617,11 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
                     "  FAIL: Firefox exited with code {code} (0x{:08X})",
                     code as u32
                 );
+                results[0] = "FAIL";
+                fail_count += 1;
+            }
+            updater::StartupCheck::NoStart(code, text) => {
+                println!("  FAIL: NO-START (message box: {text}), exit code {code}");
                 results[0] = "FAIL";
                 fail_count += 1;
             }
@@ -3893,6 +3907,14 @@ fn report_damaged(
                 let profile = work.join("verify-profile");
                 let _ = std::fs::remove_dir_all(&profile);
                 match updater::verify_startup(&install, &profile)? {
+                    updater::StartupCheck::NoStart(code, text) => {
+                        println!(
+                            "firefox.exe from the mixed-version tree showed a startup message box and exited with code {code} (0x{:08X})
+  -> NO-START (message box: {text})",
+                            code as u32
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     updater::StartupCheck::Exited(code) if code != 0 => {
                         println!(
                             "firefox.exe from the mixed-version tree exited early with code {code} (0x{:08X})\n  -> did NOT start normally (a mismatched-version failure)",
@@ -4486,11 +4508,11 @@ fn print_relaunch_tally(
     split_dirty: bool,
 ) {
     use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
-    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, NoExe, Started};
+    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, NoExe, NoStart, Started};
     if tally.is_empty() {
         return;
     }
-    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(Exited), Some(NoExe), None];
+    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(NoStart), Some(Exited), Some(NoExe), None];
     let states = tally_states(split_dirty);
     let w = states.iter().map(|s| s.len() + " x NOT-AHEAD".len() + 1).max().unwrap_or(0).max(26);
     println!("\n== Tally: tree state x profile verdict x relaunch verdict ({} attempts) ==", tally.len());

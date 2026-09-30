@@ -73,7 +73,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --n
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
-cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / CRASHED / EXITED / NO-EXE per step, session-status.txt
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE per step, session-status.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
@@ -255,6 +255,15 @@ added to the free space left). A pre-fix complete rollback can delete
 (`RelaunchVerdict::NoExe`) and `--verify` "cannot start" (`StartupCheck::NoExe`);
 a `firefox.exe` that Windows refuses to start (I3-run: os error 14001, its
 CRT DLLs deleted) is "cannot start" too (`StartupCheck::SpawnFailed`).
+SR-O10: a startup message box other than the lockout's (the platform-version
+check of an exe/xul mismatch, D7's tree; "Couldn't load XPCOM") followed by
+an exit before any window, no `crashreporter.exe`, is `NO-START` with the box
+text in every path (`updater::no_start_box`: `StartupCheck::NoStart`,
+`RelaunchVerdict::NoStart` for `--relaunch-check` / `--relaunch`,
+`StepVerdict::NoStart` for `--session-seq` / `--session-relaunch`, callback
+`NO-START (message box)`, VM scripts `NO-START (message box)`); `CRASHED`
+stays for a non-zero exit without a box (G18's silent 0xC0000005, bug
+1681745's `ErrorLoadingSheet`) or `crashreporter.exe`.
 
 H1 (phase H, modified MARs): `--manifest-variant MR1|MRA|MG|MC|MCL`
 (`ManifestVariant`, lines generated from the MAR's own manifest; MRA/MG
@@ -612,7 +621,7 @@ building blocks.
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in
   `Outcome.stray`: a stray that did not run is named in the report, and
   `profile-status.txt` always has its `stray:` line), `relaunch_on_profile()`
-  (`LOCKOUT` / `STARTED` / `CRASHED` / `EXITED` / `NO-EXE`; `relaunch_on_profile_ui()`
+  (`LOCKOUT` / `STARTED` / `CRASHED` / `NO-START` / `EXITED` / `NO-EXE`; `relaunch_on_profile_ui()`
   with `--relaunch-visible`: no `--headless`, `--wait-for-browser` so the
   launcher keeps the tree, the Gecko downgrade window found by
   `find_moz_windows`, its text via UI Automation, closed = Exit),
