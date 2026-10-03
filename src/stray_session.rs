@@ -181,6 +181,8 @@ pub struct StraySession {
     /// `sessionCheckpoints.json` holding `sessionstore-final-state-write-complete`
     /// (`final_write_done_since`, checked at the kill). `clean_exit_ok` accepts it.
     pub final_write_then_killed: bool,
+    /// SR-O1: the hung tree's state at the kill (`hang::capture`, `<run>/hang-stray/`).
+    pub hang: Option<crate::hang::HangCapture>,
     /// Exit code (`None` = killed by the harness).
     pub exit: Option<i32>,
     pub end_ms: u64,
@@ -329,6 +331,9 @@ impl StraySession {
                 "  CLEAN-THEN-KILLED: the final write was complete before the kill (sessionstore.jsonlz4 written, sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted as a clean exit"
             );
         }
+        if let Some(h) = &self.hang {
+            let _ = writeln!(s, "  hang capture (SR-O1): {}", h.summary());
+        }
         if self.end == StrayEnd::Close {
             let _ = writeln!(
                 s,
@@ -431,6 +436,7 @@ pub fn end_stray(
     let mut close_reposted = false;
     let mut clean_exit_failed: Option<String> = None;
     let mut final_write_then_killed = false;
+    let mut hang: Option<crate::hang::HangCapture> = None;
     let mut windows: Vec<String> = Vec::new();
     let mut dialogs: Vec<String> = Vec::new();
     let mut last_recovery_mtime_ms: Option<u64> = None;
@@ -500,6 +506,10 @@ pub fn end_stray(
                         let since = now.duration_since(at);
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            // SR-O1: the hung tree's state, before the kill; the
+                            // CLEAN-THEN-KILLED rule after it (as session_launch).
+                            let pids = updater::process_tree(pid);
+                            hang = Some(crate::hang::capture("stray", &pids, profile, console, &run_dir.join("hang-stray"), ms(now), since));
                             final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
@@ -588,6 +598,7 @@ pub fn end_stray(
         close_reposted,
         clean_exit_failed,
         final_write_then_killed,
+        hang,
         exit: code,
         end_ms,
         clean_written: written_since(&clean, start_sys),

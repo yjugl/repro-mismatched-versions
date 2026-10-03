@@ -339,7 +339,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Nineteen modules; `main.rs` orchestrates the pipeline and the others are the
+Twenty modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -499,6 +499,24 @@ building blocks.
   kept) and `CrashTracking` / `CrashPrediction` (`TrackStartupCrashBegin`'s
   inputs: `toolkit.startup.last_success` / `recent_crashes` /
   `max_resumed_crashes`, `parent.lock` mtime, 10 s buffer, 6 h).
+- **`hang.rs`** — SR-O1: `capture` (called by `session_launch::drive` and
+  `stray_session::end_stray` when a `Clean` / `close` launch is still
+  running 30 s after `WM_CLOSE`, just before the kill; the CLEAN-THEN-KILLED
+  rule is checked after it, since a slow host can land the final write
+  during the capture): every process of the tree (kind from the command
+  line, threads, CPU used over 1 s), every top-level window (hidden ones
+  too), `sessionCheckpoints.json` (CrashMonitor's topics in order: the last
+  shutdown phase reached), the console's shutdown warnings and tail, and a
+  minidump per process (`MiniDumpWriteDump`, stacks + data segments +
+  referenced memory + handles; browser and launcher first, no new dump
+  after 20 s) into `<run>/hang-<label>/` (`hang-stray/`), `hang.txt`, a
+  `hang capture (SR-O1):` line in the launch's report. Reading a dump (by
+  hand, the harness contacts no symbol server): `cdb -z <dmp> -y
+  "srv*<cache>*https://symbols.mozilla.org/;srv*<cache>*https://msdl.microsoft.com/download/symbols"
+  -c "~0kn 45; q"` (cdb from the Windows SDK Debuggers; xul.pdb ~1.5 min
+  the first time); the nsTerminator phase table is `x
+  xul!*sShutdownSteps*` then `dd <address> L14` (phase / ticks pairs, -1 =
+  not reached) and `gHeartbeat` x 100 ms = time in the current phase.
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
   `prefs.js` before the first launch: `browser.startup.page` and FROM's
   `homepage_override.mstone` / `.buildID` so a later URL-less launch does not
@@ -803,6 +821,8 @@ work/swap/                     --swap-test tree, profile, swap-test.txt and
 work/relaunch-probe/           --relaunch profile copy
 work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), profile-<i>-<exit>/,
                                console-<i>-<exit>.txt, session-launch.txt, environment.txt
+                               (any run dir: hang-<label>/ = SR-O1 capture of a launch still
+                               running 30 s after WM_CLOSE: hang.txt + one minidump per process)
 work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first free): install/ (the
                                last step's tree), ffprofile/, seed/ + step<N>/ (session files, prefs.js,
                                sessionCheckpoints.json, compatibility.ini), console-*.txt,

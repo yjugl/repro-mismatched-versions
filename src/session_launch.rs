@@ -186,6 +186,9 @@ pub struct SessionLaunch {
     /// session restore that is a clean exit (SR0-run saw 3 of 24 visible
     /// clean exits hang like this); `clean_exit_ok` accepts it.
     pub final_write_then_killed: bool,
+    /// SR-O1: what the tree was doing when it was killed `CLOSE_TIMEOUT`
+    /// after `WM_CLOSE` (`hang::capture`, `<console dir>/hang-<label>/`).
+    pub hang: Option<crate::hang::HangCapture>,
     /// `sessionstore.jsonlz4` written after the launch.
     pub clean_written: bool,
     /// `recovery.jsonlz4` written after the launch (holding the URLs) at (ms),
@@ -345,6 +348,9 @@ impl SessionLaunch {
                 "  CLEAN-THEN-KILLED: the final write was complete before the kill (sessionstore.jsonlz4 written, \
 sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted as a clean exit"
             );
+        }
+        if let Some(h) = &self.hang {
+            let _ = writeln!(s, "  hang capture (SR-O1): {}", h.summary());
         }
         let _ = writeln!(
             s,
@@ -1178,6 +1184,7 @@ fn drive(
     let mut dialogs: Vec<String> = Vec::new();
     let mut killed = false;
     let mut final_write_then_killed = false;
+    let mut hang: Option<crate::hang::HangCapture> = None;
     let mut clicked: Option<Click> = None;
     // The downgrade window may be closed by the harness from then on (no
     // click requested: at once; click failed: at once; else 10 s after it).
@@ -1344,6 +1351,11 @@ fn drive(
                         let since = now.duration_since(at);
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            // SR-O1: the hung tree's state, before the kill; the
+                            // CLEAN-THEN-KILLED rule after it (on a slow host the
+                            // final write can land during the capture).
+                            let dir = console.with_file_name(format!("hang-{label}"));
+                            hang = Some(crate::hang::capture(&label, &pids, profile, &console, &dir, ms(now), since));
                             final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
@@ -1433,6 +1445,7 @@ fn drive(
         end_ms,
         clean_exit_failed,
         final_write_then_killed,
+        hang,
         clean_written: written_since(&clean, start_sys),
         recovery_ms,
         recovery_any_ms,
@@ -1566,7 +1579,11 @@ pub fn session_launch_test(
         checks.push((format!("{} marker hit(s) of {}", r.hits.iter().filter(|h| expected.paths.contains(&h.path)).count(), n), r.all_hit()));
         match exit {
             SessionExit::Clean => {
-                checks.push(("exit 0".to_string(), r.exit == Some(0) && r.clean_exit_failed.is_none()));
+                // SR-O1: a launch killed after a complete final write counts as clean (SR-C1).
+                checks.push((
+                    format!("exit 0, or CLEAN-THEN-KILLED ({})", r.end_label()),
+                    r.clean_exit_ok(),
+                ));
                 checks.push((
                     "sessionstore.jsonlz4 written after the launch, holding every URL".to_string(),
                     r.clean_written && expected.paths.is_subset(&file_seeded("clean")),
