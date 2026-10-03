@@ -25,6 +25,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::launch_tree::{CrashTracking, LaunchTree};
 use crate::session::{self, seed_path, ExpectedSeed, ProfileSessions, SEED_PATH_PREFIX};
 use crate::uia::{self, Click, ClickSpec};
 use crate::updater;
@@ -223,6 +224,74 @@ pub struct SessionLaunch {
     pub cache: CachePurge,
     /// SR-O8: how far SessionStore's startup got (`StartupProgress`; STALLED).
     pub startup: StartupProgress,
+    /// SR-O7: `prefs.js` / `parent.lock` before the launch (the restart prediction).
+    pub crash_tracking: CrashTracking,
+    /// SR-O7: the launch restarted (`launch_tree::LaunchTree`): a `firefox.exe`
+    /// of the install outside the launched process's tree was followed, and
+    /// `exit` is the last restart process's (the launched process's own exit
+    /// is in `restart_render`).
+    pub restarted: bool,
+    /// SR-O7: `LaunchTree::render` (empty without a restart).
+    pub restart_render: String,
+    /// SR-O7: the Troubleshoot Mode prompt (`safeMode.xhtml`), if one came.
+    pub troubleshoot_prompt: Option<TroubleshootPrompt>,
+}
+
+/// SR-O7: Firefox's "Open Firefox in Troubleshoot Mode?" prompt
+/// (`safeMode.xhtml`, opened by `BrowserGlue._beforeUIStartup` in safe mode,
+/// before any browser window): automatic after too many startup crashes (a
+/// restart, text "closed unexpectedly while starting"), or requested (Shift
+/// held at the start). The harness closes it (`WM_CLOSE` = its
+/// `dialogcancel` = `quit(eForceQuit)`), unless `+click=Open` continues into
+/// Troubleshoot Mode.
+#[derive(Clone, Debug)]
+pub struct TroubleshootPrompt {
+    /// `class: title`.
+    pub window: String,
+    /// Its accessible names (UI Automation), or the error.
+    pub text: Result<String, String>,
+    /// First seen, ms from the launch.
+    pub seen_ms: u64,
+    /// Owned by a restart process (not the launched tree).
+    pub in_restart: bool,
+    /// `WM_CLOSE` posted (and re-posted) by the harness: how many times.
+    pub closes: usize,
+    /// `+click=Open` clicked it (continued into Troubleshoot Mode).
+    pub continued: bool,
+}
+
+/// The prompt's text after startup crashes (`auto-safe-mode-description`).
+pub const AUTO_SAFE_MODE_TEXT: &str = "closed unexpectedly while starting";
+
+impl TroubleshootPrompt {
+    /// Automatic (startup crashes) vs requested: from its text, else from the restart.
+    pub fn automatic(&self) -> bool {
+        match &self.text {
+            Ok(t) => t.contains(AUTO_SAFE_MODE_TEXT),
+            Err(_) => self.in_restart,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let kind = if self.automatic() {
+            "AUTOMATIC (too many startup crashes)"
+        } else {
+            "requested (no startup-crash text: Shift held, or -safe-mode)"
+        };
+        let owner = if self.in_restart { "in the restart process" } else { "in the launched tree" };
+        let action = if self.continued {
+            "continued into Troubleshoot Mode ('Open' clicked)".to_string()
+        } else if self.closes > 0 {
+            format!("closed by the harness (WM_CLOSE = its cancel = quit; posted {}x)", self.closes)
+        } else {
+            "left open".to_string()
+        };
+        let text = match &self.text {
+            Ok(t) => t.clone(),
+            Err(e) => format!("(text not read: {e})"),
+        };
+        format!("Troubleshoot Mode prompt (SR-O7) at {} ms, {kind}, {owner}: {}; {action}; text: {text}", self.seen_ms, self.window)
+    }
 }
 
 impl SessionLaunch {
@@ -316,6 +385,18 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         }
         let _ = writeln!(s, "  {}", self.cache.render());
         let _ = writeln!(s, "  {}", self.startup.render());
+        let predicted = self.crash_tracking.predict().restart;
+        let _ = writeln!(
+            s,
+            "  {}; observed: {}{}",
+            self.crash_tracking.render(),
+            if self.restarted { "a restart" } else { "no restart" },
+            if predicted != self.restarted { " (MISMATCH)" } else { "" }
+        );
+        s.push_str(&self.restart_render);
+        if let Some(t) = &self.troubleshoot_prompt {
+            let _ = writeln!(s, "  {}", t.render());
+        }
         if let Some(g) = &self.dropped_geometry {
             let _ = writeln!(s, "  xulstore.json main-window removed before the launch (--drop-window-geometry): {g}");
         }
@@ -377,6 +458,29 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
     /// SR-O8: the launch stalled before SessionStore's initialization (SR-O5).
     pub fn stalled(&self) -> bool {
         self.startup.stalled()
+    }
+
+    /// SR-O7 `TROUBLESHOOT`: the launch ended at the Troubleshoot Mode prompt
+    /// (not continued past it), or (headless: no window list) restarted when
+    /// the startup-crash tracking predicted the automatic restart. The detail.
+    pub fn troubleshoot(&self) -> Option<String> {
+        let crashes = self.crash_tracking.predict().recent_after;
+        match &self.troubleshoot_prompt {
+            Some(t) if !t.continued => Some(if t.automatic() {
+                format!(
+                    "automatic Troubleshoot Mode{}, recent_crashes {crashes}; prompt {}",
+                    if self.restarted { " restart" } else { "" },
+                    if t.closes > 0 { "closed = quit" } else { "not closed" }
+                )
+            } else {
+                format!("requested Troubleshoot Mode prompt; {}", if t.closes > 0 { "closed = quit" } else { "not closed" })
+            }),
+            Some(_) => None,
+            None if !self.visible && self.restarted && self.crash_tracking.predict().restart => {
+                Some(format!("automatic Troubleshoot Mode restart (headless: prompt not visible), recent_crashes {crashes}"))
+            }
+            None => None,
+        }
     }
 
     /// SR-F1: the requested click happened and worked.
@@ -864,10 +968,17 @@ pub fn session_launch(
     if let Some(f) = pre_spawn {
         f()?;
     }
+    // SR-O7: what the start's startup-crash check will read.
+    let crash_tracking = CrashTracking::read(profile);
     let start_sys = SystemTime::now();
     let start = Instant::now();
     let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;
     let pid = proc.id();
+    // SR-O7: followed across a restart (module doc of `launch_tree`).
+    let mut tree = LaunchTree::new(pid, install, start_sys);
+    let mut launcher_exit: Option<(Option<i32>, u64)> = None;
+    let mut troubleshoot_prompt: Option<TroubleshootPrompt> = None;
+    let mut prompt_closed_at: Option<Instant> = None;
     let ms = |t: Instant| t.saturating_duration_since(start).as_millis() as u64;
 
     let mut settled_ms: Option<u64> = None;
@@ -887,20 +998,67 @@ pub fn session_launch(
     // click requested: at once; click failed: at once; else 10 s after it).
     let mut downgrade_close_from: Option<Instant> = if click.is_none() { Some(start) } else { None };
     let code = loop {
-        match proc.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => {}
-            Err(_) => break None,
+        let mut pids = tree.poll(ms(Instant::now()));
+        if launcher_exit.is_none() {
+            let exited = match proc.try_wait() {
+                Ok(Some(status)) => Some(status.code()),
+                Ok(None) => None,
+                Err(_) => Some(None),
+            };
+            if let Some(c) = exited {
+                launcher_exit = Some((c, ms(Instant::now())));
+                // One more look: the restart process, if any, is up by now.
+                pids = tree.poll(ms(Instant::now()));
+            }
+        }
+        if let Some((c, _)) = launcher_exit {
+            if !tree.alive() {
+                // SR-O7: the exit of the process the launch ended with.
+                break match tree.followed() {
+                    Some(r) => r.exit.map(|e| e.0),
+                    None => c,
+                };
+            }
         }
         let now = Instant::now();
         let elapsed = now.duration_since(start);
-        if let Some((hwnd, t)) = updater::find_dialog(pid) {
+        if let Some((hwnd, t)) = updater::find_dialog_in(pids.clone()) {
             if !dialogs.contains(&t) {
                 dialogs.push(t);
             }
             updater::close_dialog(hwnd);
         }
-        let mut moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
+        let mut moz = if visible { updater::find_moz_windows_in(pids.clone()) } else { Vec::new() };
+        // SR-O7: the Troubleshoot Mode prompt: recorded, then closed (= quit),
+        // or `+click=Open` continues into Troubleshoot Mode; not a browser window.
+        let (prompts, rest): (Vec<_>, Vec<_>) = moz.into_iter().partition(|(_, _, title)| title.contains(TROUBLESHOOT_TITLE));
+        moz = rest;
+        for (hwnd, class, title) in &prompts {
+            let w = format!("{class}: {title}");
+            if !windows.contains(&w) {
+                windows.push(w.clone());
+            }
+            if troubleshoot_prompt.is_none() {
+                let seen_ms = ms(Instant::now());
+                let text = updater::uia_text(*hwnd, Duration::from_secs(10));
+                let mut t = TroubleshootPrompt { window: w, text, seen_ms, in_restart: tree.restarted(), closes: 0, continued: false };
+                if let (Some(spec), None) = (click.filter(|c| c.is_troubleshoot()), clicked.as_ref()) {
+                    let mut c = uia::click_button(*hwnd, &format!("the Troubleshoot Mode prompt ({class}: {title})"), spec, uia::CLICK_TIMEOUT, start);
+                    if c.ok() {
+                        c.after = Some(uia::observe_after(*hwnd, title));
+                        t.continued = true;
+                    }
+                    clicked = Some(c);
+                }
+                troubleshoot_prompt = Some(t);
+            }
+            let t = troubleshoot_prompt.as_mut().expect("set above");
+            if !t.continued && prompt_closed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                updater::close_dialog(*hwnd);
+                t.closes += 1;
+                prompt_closed_at = Some(Instant::now());
+            }
+        }
         // The downgrade window: record and close it (WM_CLOSE = its cancel =
         // quit, never "Create New Profile"), or SR-F1 click the requested
         // button; it is not a browser window.
@@ -935,7 +1093,7 @@ pub fn session_launch(
             }
         }
         // SR-F1: about:sessionrestore (the crash-loop interstitial).
-        if let (Some(spec), None) = (click, clicked.as_ref()) {
+        if let (Some(spec), None) = (click.filter(|c| !c.is_troubleshoot()), clicked.as_ref()) {
             if let Some((hwnd, class, title)) = moz
                 .iter()
                 .find(|(_, class, title)| class == "MozillaWindowClass" && title.starts_with(uia::SESSIONRESTORE_TITLE))
@@ -949,9 +1107,9 @@ pub fn session_launch(
                     c.after = Some(uia::observe_after(*hwnd, title));
                 }
                 clicked = Some(c);
-                moz = updater::find_moz_windows(pid)
+                moz = updater::find_moz_windows_in(pids.clone())
                     .into_iter()
-                    .filter(|(_, _, title)| !title.contains(updater::DOWNGRADE_TITLE))
+                    .filter(|(_, _, title)| !title.contains(updater::DOWNGRADE_TITLE) && !title.contains(TROUBLESHOOT_TITLE))
                     .collect();
             }
         }
@@ -1022,6 +1180,7 @@ pub fn session_launch(
         }
         if kill {
             updater::kill_tree(pid);
+            tree.kill();
             let _ = proc.wait();
             killed = true;
             break None;
@@ -1066,7 +1225,15 @@ pub fn session_launch(
         (None, true) => Some((end_ms, "kill")),
         (None, false) => None,
     };
-    let startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
+    let mut startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
+    let restarted = tree.restarted();
+    // SR-O7: a headless automatic Troubleshoot Mode restart waits in its
+    // (invisible, modal) prompt: no browser window, so not a stall.
+    if !visible && restarted && crash_tracking.predict().restart {
+        startup.browser_window = false;
+    }
+    let restart_render = tree.render(launcher_exit);
+    drop(tree);
     Ok(SessionLaunch {
         label: label.to_string(),
         exit_mode: exit,
@@ -1101,6 +1268,10 @@ pub fn session_launch(
         dropped_geometry,
         cache,
         startup,
+        crash_tracking,
+        restarted,
+        restart_render,
+        troubleshoot_prompt,
     })
 }
 

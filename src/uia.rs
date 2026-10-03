@@ -11,6 +11,9 @@
 //! timeout), then `InvokePattern.Invoke()` on it. The buttons found and the
 //! one clicked are recorded (`Click`).
 //!
+//! SR-O7: the Troubleshoot Mode prompt's `Open` (`+click=Open`, continue in
+//! Troubleshoot Mode); its `Refresh Firefox` is refused like Create New Profile.
+//!
 //! Host guard: `Create New Profile` writes the real
 //! `%APPDATA%\Mozilla\Firefox\profiles.ini` (and `installs.ini`), which
 //! `--profile` does not redirect, so a click on it is refused unless
@@ -24,6 +27,10 @@ use std::time::{Duration, Instant};
 pub const VM_ENV: &str = "BUG1681745_VM";
 /// The downgrade window's button that writes the real `profiles.ini`.
 pub const CREATE_NEW_PROFILE: &str = "Create New Profile";
+/// SR-O7: the Troubleshoot Mode prompt's buttons (`safeMode.ftl`):
+/// `start-troubleshoot-mode` (accept) and `refresh-profile` (extra1).
+pub const TROUBLESHOOT_OPEN: &str = "Open";
+pub const REFRESH_PROFILE: &str = "Refresh Firefox";
 /// Title of the `about:sessionrestore` tab (`restore-page-tab-title`), so
 /// the start of the browser window's title while it is selected.
 pub const SESSIONRESTORE_TITLE: &str = "Restore Session";
@@ -56,6 +63,10 @@ impl ClickSpec {
         let names: Vec<String> = match requested.to_ascii_lowercase().as_str() {
             "quit" | "exit" | "accept" => vec!["Exit".to_string(), "Quit".to_string()],
             "extra1" | "create" => vec![CREATE_NEW_PROFILE.to_string()],
+            // SR-O7: the Troubleshoot Mode prompt's `accept` (continue in
+            // Troubleshoot Mode) and `extra1` (Refresh, refused on the host).
+            "open" | "troubleshoot" => vec![TROUBLESHOOT_OPEN.to_string()],
+            "refresh" => vec![REFRESH_PROFILE.to_string()],
             _ => vec![requested.clone()],
         };
         let spec = ClickSpec { requested, names };
@@ -63,8 +74,18 @@ impl ClickSpec {
         Ok(spec)
     }
 
+    /// SR-O7: a click for the Troubleshoot Mode prompt (`Open`).
+    pub fn is_troubleshoot(&self) -> bool {
+        self.names.iter().any(|n| n.eq_ignore_ascii_case(TROUBLESHOOT_OPEN))
+    }
+
     /// The host guard: `Err` for a `Create New Profile` click without `BUG1681745_VM=1`.
     pub fn guard(&self) -> Result<(), String> {
+        if self.names.iter().any(|n| n.eq_ignore_ascii_case(REFRESH_PROFILE)) && !vm_allowed() {
+            return Err(format!(
+                "a '{REFRESH_PROFILE}' click is refused on the host: Refresh (ResetProfile) creates a new profile in the real profiles.ini and moves the data (set {VM_ENV}=1 only in the SR1 VM)"
+            ));
+        }
         if self.names.iter().any(|n| n.eq_ignore_ascii_case(CREATE_NEW_PROFILE)) && !vm_allowed() {
             return Err(format!(
                 "a '{CREATE_NEW_PROFILE}' click is refused on the host: it writes the real \

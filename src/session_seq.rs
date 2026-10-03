@@ -607,6 +607,14 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
         "delayed startup finished (SR-O8: initSession before the harness ended it, not STALLED)".to_string(),
         !launch.stalled(),
     ));
+    // SR-O7: a seed that met the Troubleshoot Mode prompt (Shift held) is named as such.
+    checks.push((
+        format!(
+            "no Troubleshoot Mode prompt (SR-O7){}",
+            launch.troubleshoot_prompt.as_ref().map_or(String::new(), |t| format!(": {}", t.window))
+        ),
+        launch.troubleshoot_prompt.is_none(),
+    ));
     checks.push(("no process left from the tree".to_string(), launch.leftover.is_empty()));
     let info = SeedInfo {
         profile: profile.to_path_buf(),
@@ -958,6 +966,11 @@ pub enum StepVerdict {
     /// box text, one line. Label `NO-START`, as `RelaunchVerdict::NoStart`
     /// and `--verify`'s `StartupCheck::NoStart`.
     NoStart(String),
+    /// SR-O7: the launch ended at the Troubleshoot Mode prompt (automatic
+    /// after too many startup crashes, a restart outside the launched tree,
+    /// or requested), closed by the harness (= quit), not continued
+    /// (`SessionLaunch::troubleshoot`): the detail. Never `Exited`.
+    Troubleshoot(String),
     /// Exited by itself before the harness closed or killed it.
     Exited,
     /// No `firefox.exe` in the tree: nothing launched.
@@ -976,6 +989,7 @@ impl StepVerdict {
             StepVerdict::Lockout => "LOCKOUT".to_string(),
             StepVerdict::Crashed => "CRASHED".to_string(),
             StepVerdict::NoStart(_) => "NO-START".to_string(),
+            StepVerdict::Troubleshoot(_) => "TROUBLESHOOT".to_string(),
             StepVerdict::Exited => "EXITED".to_string(),
             StepVerdict::NoExe => "NO-EXE".to_string(),
             StepVerdict::NotRun(e) => format!("NOT-RUN ({e})"),
@@ -987,6 +1001,7 @@ impl StepVerdict {
     pub fn text(&self) -> String {
         match self {
             StepVerdict::NoStart(t) => format!("NO-START (message box: {t})"),
+            StepVerdict::Troubleshoot(t) => format!("TROUBLESHOOT ({t})"),
             StepVerdict::Stalled => "STALLED (no initSession before the harness ended it: delayed startup never finished, SR-O5)".to_string(),
             v => v.label(),
         }
@@ -1000,6 +1015,9 @@ impl StepVerdict {
         }
         if let Some(text) = r.no_start() {
             return StepVerdict::NoStart(text);
+        }
+        if let Some(t) = r.troubleshoot() {
+            return StepVerdict::Troubleshoot(t);
         }
         if r.crashreporter || r.exit.is_some_and(|c| c != 0) {
             return StepVerdict::Crashed;

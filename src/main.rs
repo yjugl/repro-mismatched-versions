@@ -3,6 +3,7 @@
 //! and snapshots every DAMAGED (mixed-version) tree it produces.
 
 mod env;
+mod launch_tree;
 mod logscan;
 mod manifest;
 mod mar;

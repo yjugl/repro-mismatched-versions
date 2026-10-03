@@ -84,6 +84,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-se
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --seed-pad 64K --session-seq to:clean+hold=16K,to:clean+hold=16K,to:clean+unfill --profile-root Y:\sr6b --drop-window-geometry --tag sr6b-g64-h16k  # SR6b-run: per-step filler levels (--profile-root only): +free=<BYTES> (filler resized just before the spawn), +hold=<BYTES> (kept at BYTES during the launch by a thread: a single write call larger than BYTES fails, a file written in smaller calls such as prefs.js may get through), +unfill (space back); --seed-pad [global:|top:]<BYTES> pads the seed's session files (global = carried by every later write, top = only the file the next launch copies to its upgrade backup)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --seed-session 3 --session-seq "to:clean,from:clean+click=Quit" --tag sr-f1  # SR-F1: +click=<NAME> clicks a button through UI Automation (InvokePattern, uia.rs): the downgrade window's instead of WM_CLOSE (Quit / accept = its `Exit`), or about:sessionrestore's (`+click=Start New Session` / `+click=Restore Session`; crash loop: --startup-page 1 seed, from:kill,from:kill, then the click step); buttons found + clicked in session-status.txt; `Create New Profile` (extra1) refused unless BUG1681745_VM=1 (it writes the real profiles.ini)
 cargo run --release -- --relaunch work/<run>-LOCKOUT --relaunch-visible --relaunch-click Quit  # SR-F1: the same click in the --relaunch / --relaunch-check relaunch (needs --relaunch-visible)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq "from:kill,from:kill,from:kill,from:kill,from:kill,from:clean+click=Open,from:clean" --drop-window-geometry --tag sr-o7-o  # SR-O7: early crashes until the automatic Troubleshoot Mode restart (each step's `startup-crash tracking` line predicts it from prefs.js + parent.lock; starts within 10 s of last_success count no crash); the restart (outside the launch's tree, bare command line, no console) is followed, its prompt recorded and closed (= quit: TROUBLESHOOT, recent_crashes reset to 3) or +click=Open continues into Troubleshoot Mode; disk-full variant: --profile-root Y:\sr-o7 with from:clean+hold=6K steps
 powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (a mix with FROM's application.ini runs the profile's cached FROM chrome unless the step has `+purge`, SR3-run / SR-O9)
 cargo run --release -- --from 152.0.6 --to 153.0 --mix omni.ja --seed-session 5 --session-seq mix:clean,mix:clean+purge --drop-window-geometry --tag sr-o9-a  # SR-O9: +purge = MOZ_PURGE_CACHES=1 for that launch only (sweep: --session-relaunch-purge); every session launch says whether its startup cache was purged (by +purge, by MOZ_PURGE_CACHES inherited from the harness's environment, by Firefox itself = compatibility.ini rewritten, or kept); the summary's cache column
@@ -337,7 +338,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Eighteen modules; `main.rs` orchestrates the pipeline and the others are the
+Nineteen modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -471,6 +472,26 @@ building blocks.
   as one; also `--session-relaunch`), a seed check, a flag on the stray's
   line. Debugging `--stall-check <PATH>...` = the console rule on old
   snapshots. `--drop-window-geometry` stays opt-in (SR-O8 decision).
+  SR-O7: every launch is followed by a `launch_tree::LaunchTree` (windows
+  and message boxes searched in its pids, its restart processes killed with
+  the tree, the launch ends when they exit and `exit` is theirs) and
+  records `CrashTracking` (the restart prediction from `prefs.js` and
+  `parent.lock`, a `startup-crash tracking` line with the observed outcome)
+  and the Troubleshoot Mode prompt (`TroubleshootPrompt`: UIA text,
+  automatic vs requested, closed at once = its cancel = quit, or
+  `+click=Open` continues into Troubleshoot Mode; `Refresh Firefox` refused
+  on the host); `troubleshoot()` -> `StepVerdict::Troubleshoot`
+  (`TROUBLESHOOT`, after LOCKOUT / NO-START, never `EXITED`), a seed check.
+- **`launch_tree.rs`** — SR-O7: `LaunchTree` (a session launch's processes
+  across a Firefox restart: the automatic Troubleshoot Mode restart is
+  browser -> launcher' -> browser', `WinLaunchChild` without inherited
+  handles, so no console and no descendant of a live launch process; every
+  `firefox.exe` of the install image created after the launch that is not
+  `-contentproc`, not `--backgroundtask` and not the launched process's own
+  child is adopted, command line via `NtQueryInformationProcess`, exit code
+  kept) and `CrashTracking` / `CrashPrediction` (`TrackStartupCrashBegin`'s
+  inputs: `toolkit.startup.last_success` / `recent_crashes` /
+  `max_resumed_crashes`, `parent.lock` mtime, 10 s buffer, 6 h).
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
   `prefs.js` before the first launch: `browser.startup.page` and FROM's
   `homepage_override.mstone` / `.buildID` so a later URL-less launch does not

@@ -3660,45 +3660,34 @@ pub(crate) fn wait_with_timeout(proc: &mut std::process::Child, timeout: Duratio
     }
 }
 
-/// `pid` followed by all its descendants (one Toolhelp snapshot).
-pub(crate) fn process_tree(pid: u32) -> Vec<u32> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let mut entries = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return vec![pid];
+/// `roots` followed by all their descendants in `entries` (`process_entries`).
+pub(crate) fn tree_of(entries: &[(u32, u32, String)], roots: &[u32]) -> Vec<u32> {
+    let mut tree: Vec<u32> = Vec::new();
+    for &r in roots {
+        if !tree.contains(&r) {
+            tree.push(r);
         }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
     }
-
-    let mut tree = vec![pid];
     let mut i = 0;
     while i < tree.len() {
         let parent = tree[i];
-        for &(child, ppid) in &entries {
-            if ppid == parent && !tree.contains(&child) {
-                tree.push(child);
+        for (child, ppid, _) in entries {
+            if *ppid == parent && !tree.contains(child) {
+                tree.push(*child);
             }
         }
         i += 1;
     }
     tree
+}
+
+/// `pid` followed by all its descendants (one Toolhelp snapshot).
+pub(crate) fn process_tree(pid: u32) -> Vec<u32> {
+    let entries = process_entries();
+    if entries.is_empty() {
+        return vec![pid];
+    }
+    tree_of(&entries, &[pid])
 }
 
 /// Suspend (`suspend = true`) or resume every thread owned by `pid` (only
@@ -3876,6 +3865,12 @@ pub fn reap_processes_in(dir: &Path, limit: Duration) -> Vec<String> {
 /// A visible Win32 dialog (`#32770`, e.g. a `MessageBoxW`) owned by `pid` or
 /// one of its descendants: `(hwnd, "title: text of its child controls")`.
 pub(crate) fn find_dialog(pid: u32) -> Option<(usize, String)> {
+    find_dialog_in(process_tree(pid))
+}
+
+/// `find_dialog` for a set of processes (SR-O7: a launch followed across a
+/// Firefox restart, `launch_tree::LaunchTree::pids`).
+pub(crate) fn find_dialog_in(pids: Vec<u32>) -> Option<(usize, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
@@ -3918,7 +3913,7 @@ pub(crate) fn find_dialog(pid: u32) -> Option<(usize, String)> {
         1
     }
 
-    let mut s = Search { pids: process_tree(pid), found: None };
+    let mut s = Search { pids, found: None };
     unsafe {
         EnumWindows(Some(top), &mut s as *mut Search as LPARAM);
     }
@@ -3936,6 +3931,11 @@ pub(crate) fn close_dialog(hwnd: usize) {
 /// (`MozillaDialogClass` / `MozillaWindowClass`) owned by `pid` or one of its
 /// descendants: `(hwnd, class, title)`.
 pub(crate) fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
+    find_moz_windows_in(process_tree(pid))
+}
+
+/// `find_moz_windows` for a set of processes (SR-O7, as `find_dialog_in`).
+pub(crate) fn find_moz_windows_in(pids: Vec<u32>) -> Vec<(usize, String, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -3961,7 +3961,7 @@ pub(crate) fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
         }
         1
     }
-    let mut s = Search { pids: process_tree(pid), found: Vec::new() };
+    let mut s = Search { pids, found: Vec::new() };
     unsafe {
         EnumWindows(Some(top), &mut s as *mut Search as LPARAM);
     }
@@ -3971,7 +3971,7 @@ pub(crate) fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
 /// The accessible names under `hwnd`, via UI Automation in a Windows
 /// PowerShell child (best effort, `timeout`): the text of a Gecko window,
 /// which has no Win32 child controls. Joined with " | ".
-fn uia_text(hwnd: usize, timeout: Duration) -> Result<String, String> {
+pub(crate) fn uia_text(hwnd: usize, timeout: Duration) -> Result<String, String> {
     let script = format!(
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
          Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes; \
@@ -4712,7 +4712,7 @@ fn remote_servers(install_dir: &Path) -> Vec<String> {
 }
 
 /// Every process: `(pid, parent pid, exe file name)` (one Toolhelp snapshot).
-fn process_entries() -> Vec<(u32, u32, String)> {
+pub(crate) fn process_entries() -> Vec<(u32, u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
