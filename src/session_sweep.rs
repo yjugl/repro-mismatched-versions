@@ -389,6 +389,10 @@ pub struct SweepSession {
     /// SR-D2 (`--stray-exit kill-after-write|close`): the pause stray's
     /// session, (summary line, full record).
     pub stray: Option<(String, String)>,
+    /// SR-O3 (`--callback-profile same`): the updater's callback on
+    /// `ffprofile/`, (verdict, full record), set before the "after the
+    /// updater" point (which then shows what the callback wrote).
+    pub callback: Option<(String, String)>,
     page: i64,
 }
 
@@ -398,7 +402,7 @@ impl SweepSession {
         let expected = ExpectedSeed { source: "the attempt's session-seed.txt".to_string(), ..seed.info.expected() };
         let page = seeded_page(&seed.info.prefs_js).unwrap_or(3);
         let seed_point = SessionPoint::read("seed", run_dir, "session-seed", &expected, page, None);
-        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, page }
+        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, callback: None, page }
     }
 
     /// The profile-verdict note: a fresh seed stamps FROM; a carried profile
@@ -554,6 +558,9 @@ verdict is NOT-AHEAD or AHEAD from the start (never NO-STAMP)",
         if let Some((summary, _)) = &self.stray {
             let _ = writeln!(s, "    {summary}");
         }
+        if let Some((verdict, _)) = &self.callback {
+            let _ = writeln!(s, "    session: the updater's callback ran on ffprofile/ (--callback-profile same): {verdict}");
+        }
         for p in self.points.iter().skip(1) {
             let _ = writeln!(s, "    session [{}]: load pick {}, seed {}; prefs flags {}", p.label, p.pick, p.on_disk, p.flags());
         }
@@ -603,6 +610,13 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
         }
         if let Some((_, full)) = &self.stray {
             let _ = writeln!(s, "\n== The pause stray's session (SR-D2, --stray-exit; its files in session-after-stray/) ==");
+            s.push_str(full);
+        }
+        if let Some((_, full)) = &self.callback {
+            let _ = writeln!(
+                s,
+                "\n== The updater's callback on ffprofile/ (SR-O3, --callback-profile same; before the \"after the updater\" point) =="
+            );
             s.push_str(full);
         }
         let _ = writeln!(

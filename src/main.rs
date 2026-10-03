@@ -3511,6 +3511,10 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
                     ss.stray_point(st, &run_dir);
                 }
             }
+            if let (Some(ss), Some(cb)) = (sweep_session.as_mut(), outcome.callback.as_ref()) {
+                // SR-O3: the callback on the seeded profile (--callback-profile same).
+                ss.callback = Some((cb.verdict().to_string(), cb.render()));
+            }
             if let Some(ss) = sweep_session.as_mut() {
                 ss.point(if chain_ctx.is_some() { "after step 1's updater (--chain)" } else { "after the updater" }, &run_dir);
                 session_seq::copy_session_files(&run_dir.join("ffprofile"), &run_dir.join("session-after-updater"))?;

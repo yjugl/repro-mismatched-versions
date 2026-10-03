@@ -513,7 +513,9 @@ building blocks.
   with `--allow-downgrade` when the copy is AHEAD of FROM; visible, `Clean`,
   `StepVerdict`; SR-O9 `--session-relaunch-purge`: `MOZ_PURGE_CACHES=1`
   for each, `SessionRelaunch.purge`, the summary's `cache` column);
-  `render` = `session-status.txt`. SR-E1 `--seed-from
+  `render` = `session-status.txt` (SR-O3: with `--callback-profile same`
+  the callback's record, `SweepSession.callback`, before the "after the
+  updater" point). SR-E1 `--seed-from
   <DIR>` (also for `--session-seq`): `session_seq::SeedSource` (`Fresh` /
   `From`), `seed_from_source`, `carry_seed` (DIR copied to `ffprofile/`
   without `parent.lock`, `repoint_pkcs11`: NSS's absolute `configdir` set to the copy; `parse_seed_record` on DIR's parent's (else DIR's)
@@ -650,7 +652,9 @@ building blocks.
   `find_moz_windows`, its text via UI Automation, closed = Exit),
   `CallbackWatch` (`--callback-profile same`: the updater's direct
   `firefox.exe` children and the browsers they start, their message boxes
-  and exits, waited for before the teardown; O13 `--callback-remote`:
+  and exits, waited for before the teardown (15 s; one still running then
+  is killed by it: `CallbackInfo.killed`, verdict `STARTED (still running
+  after the settle, killed by the teardown)`, SR-O3); O13 `--callback-remote`:
   `stray_command` / `remote_env`, the loopback `marker()` URL with the
   requesting pid, `remote_servers`, `stray-console.txt`), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,

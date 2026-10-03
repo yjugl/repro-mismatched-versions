@@ -4079,6 +4079,9 @@ pub struct CallbackInfo {
     /// Updater exit seen at (ms from its start).
     pub updater_exit_ms: Option<u64>,
     pub settle: String,
+    /// SR-O3: the callback processes still running when `settle` timed out,
+    /// i.e. ended by the harness's teardown (`kill_firefox_in`: exit 1).
+    pub killed: Vec<u32>,
     /// `--callback-remote` (O13).
     pub remote: Option<RemoteInfo>,
 }
@@ -4099,8 +4102,11 @@ impl CallbackInfo {
             "OTHER DIALOG"
         } else if self.remote.as_ref().is_some_and(|r| r.hits.iter().any(|h| h.from_stray)) {
             "REMOTED (the stray opened the callback's URL)"
-        } else if self.procs.iter().any(|p| p.exit.is_none()) {
-            "RUNNING (started)"
+        } else if !self.killed.is_empty() || self.procs.iter().any(|p| p.exit.is_none()) {
+            // SR-O3: a callback that started (e.g. a same-major rollback, no
+            // downgrade check) and was still running after the settle: the
+            // teardown killed it, so its exit code is the harness's.
+            "STARTED (still running after the settle, killed by the teardown)"
         } else {
             "EXITED"
         }
@@ -4116,6 +4122,9 @@ impl CallbackInfo {
                 p.seen_ms,
                 self.updater_exit_ms.map_or("?".to_string(), |ms| format!("+{ms}ms")),
                 match p.exit {
+                    Some((code, ms)) if self.killed.contains(&p.pid) => {
+                        format!("still running after the settle, killed by the teardown (exit {code} at +{ms}ms)")
+                    }
                     Some((code, ms)) => format!("exited {code} at +{ms}ms"),
                     None => "still running at the teardown (killed)".to_string(),
                 }
@@ -4322,7 +4331,13 @@ impl CallbackWatch {
                 }
             }
             if t0.elapsed() >= timeout {
-                break format!("timed out after {} s with a callback still running", timeout.as_secs());
+                let mut info = self.shared.lock().unwrap();
+                info.killed = info.procs.iter().filter(|p| p.exit.is_none()).map(|p| p.pid).collect();
+                break format!(
+                    "timed out after {} s with {} callback process(es) still running (killed by the teardown)",
+                    timeout.as_secs(),
+                    info.killed.len()
+                );
             }
             thread::sleep(Duration::from_millis(50));
         };
