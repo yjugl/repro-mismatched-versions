@@ -418,6 +418,8 @@ struct Config {
     mozlz4: Option<(String, Vec<PathBuf>)>,
     /// Debugging `--update-lock-check [<INSTALL>...]` (SR-O6).
     update_lock_check: Option<Vec<String>>,
+    /// Debugging `--stall-check <PATH>...` (SR-O8).
+    stall_check: Vec<PathBuf>,
     /// `--session-launch <EXIT>[,<EXIT>...]` (SR-B2): one session launch of the
     /// FROM tree per exit mode (`clean`, `kill`, `wait<secs>`, `+headless`).
     session_launch: Option<Vec<(session_launch::SessionExit, bool)>>,
@@ -567,6 +569,7 @@ impl Default for Config {
             session_report: None,
             mozlz4: None,
             update_lock_check: None,
+            stall_check: Vec::new(),
             session_launch: None,
             session_urls: 3,
             marker_port: None,
@@ -1301,6 +1304,9 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           main-window entry from the profile's xulstore.json
                           (SR-O5: a persisted window geometry can make a
                           visible launch stall before SessionStore starts).
+                          Off by default (SR-O8: it guards against the stall
+                          cascade but is not the trigger; a stall is reported
+                          STALLED either way).
     --seed-exit clean|kill  How the seed launch ends (default clean; kill =
                           once recovery.jsonlz4 holds the URLs, a crash).
     --session-relaunch tree|to|from|all  (SR-D1, needs a seeded sweep; comma
@@ -1316,8 +1322,8 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           LastPlatformDir recorded), from with
                           --allow-downgrade when the copy is AHEAD of FROM.
                           Verdicts as --session-seq (RESTORED / DEGRADED /
-                          NOT-RESTORED / LOCKOUT / NO-START / CRASHED / EXITED /
-                          NO-EXE), in the report and session-status.txt.
+                          NOT-RESTORED / STALLED / LOCKOUT / NO-START / CRASHED /
+                          EXITED / NO-EXE), in the report and session-status.txt.
     --session-relaunch-purge  (SR-O9, with --session-relaunch) Each session
                           relaunch runs with MOZ_PURGE_CACHES=1 (the startup
                           cache rebuilt from the tree). Off by default: a real
@@ -1361,9 +1367,14 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           ff-purged / kept). No URL on the
                           command line: per
                           step the marker hits of the seed, the verdict
-                          (RESTORED / DEGRADED / NOT-RESTORED, or LOCKOUT /
-                          NO-START / CRASHED / EXITED / NO-EXE; NO-START as
-                          --relaunch-check), the stamp, the session
+                          (RESTORED / DEGRADED / NOT-RESTORED, or STALLED /
+                          LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE;
+                          NO-START as --relaunch-check; STALLED (SR-O8) = a
+                          browser window closed or killed by the harness
+                          before SessionStore's initSession: its delayed
+                          startup never finished, nothing was restored or
+                          refused, never counted as NOT-RESTORED; every launch
+                          report has a `delayed startup:` line), the stamp, the session
                           report, and a copy of the session files, prefs.js,
                           sessionCheckpoints.json and compatibility.ini in
                           <dir>/step<N>/. All in session-status.txt (with a
@@ -1400,6 +1411,12 @@ DEBUGGING OPTIONS (no download/prepare; each runs, prints and stops):
                           computed CityHash64 of every path in the registry's
                           TaskBarIDs against its value, then each INSTALL's
                           update root. Exit 0 iff all match.
+    --stall-check <PATH>...  (SR-O8) The STALLED rule on every console-*.txt
+                          under PATH (files, or directories two levels
+                          down): SessionStore log lines but no initSession
+                          before the first shutdown line (onClose /
+                          onQuitApplicationGranted). The launch's window
+                          gate and verdict precedence are not applied.
 ";
 
 fn main() -> ExitCode {
@@ -1448,6 +1465,9 @@ fn run(cfg: &Config) -> Result<ExitCode, String> {
     }
     if let Some(paths) = &cfg.update_lock_check {
         return Ok(ExitCode::from(update_lock::self_check(paths) as u8));
+    }
+    if !cfg.stall_check.is_empty() {
+        return session_launch::stall_check_cmd(&cfg.stall_check);
     }
     // --marker-port (SR-B2): bind now, so a taken port fails before any work.
     if let Some(port) = cfg.marker_port {
@@ -5172,6 +5192,16 @@ fn parse_args() -> Result<Option<Config>, String> {
                     paths.push(p);
                 }
                 cfg.update_lock_check = Some(paths);
+            }
+            // Debugging (USAGE "DEBUGGING OPTIONS", SR-O8): --stall-check <PATH>...:
+            // the STALLED rule on every console-*.txt under PATH.
+            "--stall-check" => {
+                while let Some(p) = args.next_if(|a| !a.starts_with("--")) {
+                    cfg.stall_check.push(PathBuf::from(p));
+                }
+                if cfg.stall_check.is_empty() {
+                    return Err("--stall-check requires paths".to_string());
+                }
             }
             // Diagnostic (USAGE "DIAGNOSTIC OPTIONS"): profile verdict of <run-dir>/ffprofile against <run-dir>/install.
             "--profile-status" => {

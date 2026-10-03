@@ -221,6 +221,8 @@ pub struct SessionLaunch {
     pub dropped_geometry: Option<String>,
     /// SR-O9: whether the startup cache was purged (`CachePurge`).
     pub cache: CachePurge,
+    /// SR-O8: how far SessionStore's startup got (`StartupProgress`; STALLED).
+    pub startup: StartupProgress,
 }
 
 impl SessionLaunch {
@@ -313,6 +315,7 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
             (None, None) => {}
         }
         let _ = writeln!(s, "  {}", self.cache.render());
+        let _ = writeln!(s, "  {}", self.startup.render());
         if let Some(g) = &self.dropped_geometry {
             let _ = writeln!(s, "  xulstore.json main-window removed before the launch (--drop-window-geometry): {g}");
         }
@@ -371,6 +374,11 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         (expected.iter().filter(|p| self.hits.iter().any(|h| &h.path == *p)).count(), expected.len())
     }
 
+    /// SR-O8: the launch stalled before SessionStore's initialization (SR-O5).
+    pub fn stalled(&self) -> bool {
+        self.startup.stalled()
+    }
+
     /// SR-F1: the requested click happened and worked.
     pub fn click_ok(&self) -> bool {
         self.click.as_ref().is_some_and(Click::ok)
@@ -391,6 +399,221 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
     pub fn lockout(&self) -> bool {
         self.downgrade_window.is_some() || self.dialogs.iter().any(|d| d.contains(updater::LOCKOUT_MESSAGE))
     }
+}
+
+/// SR-O8: the title of Firefox's Troubleshoot Mode prompt, a `MozillaWindowClass`
+/// window that is not a browser window (SR-O7's territory, not a stall).
+pub const TROUBLESHOOT_TITLE: &str = "Troubleshoot Mode";
+
+/// SR-O8 (SR-O5): how far a launch got in SessionStore's startup, read from
+/// its console (the SessionStore logger of `SESSION_USER_JS`, lines
+/// `<epoch ms>\tSessionStore\t<LEVEL>\t<message>`) and `sessionCheckpoints.json`.
+/// `SessionStore.initSession` runs only once the first browser window's
+/// `browser-delayed-startup-finished` has fired, i.e. after its first
+/// `MozAfterPaint` (`browser-init.js` `onLoad`); a window that never paints
+/// (fully occluded: `CanonicalBrowsingContext::RecomputeAppWindowVisibility`
+/// pauses its compositor) never gets there. A launch that showed a browser
+/// window and was closed or killed by the harness with no `initSession` line
+/// before its first shutdown line is `STALLED`: nothing was restored or
+/// refused, so it is never counted as NOT-RESTORED.
+#[derive(Clone, Debug, Default)]
+pub struct StartupProgress {
+    /// The console has SessionStore logger lines at all.
+    pub session_log: bool,
+    /// First `initSession` line: ms from the launch (from the first
+    /// SessionStore line when the launch time is unknown), and whether it came
+    /// before the first shutdown line (`onClose,` / `onQuitApplicationGranted`).
+    pub init_session: Option<(i64, bool)>,
+    /// The `sessionstore-windows-restored` log line, ms.
+    pub windows_restored_ms: Option<i64>,
+    /// The first shutdown line, ms.
+    pub quit_ms: Option<i64>,
+    /// `sessionCheckpoints.json` rewritten by the launch: whether it holds
+    /// `sessionstore-windows-restored` (`None` = not rewritten / unreadable).
+    pub checkpoint_restored: Option<bool>,
+    /// A browser window was seen (`MozillaWindowClass`, not the downgrade
+    /// window or the Troubleshoot Mode prompt); always true headless (no window list).
+    pub browser_window: bool,
+    /// The harness ended the launch (`WM_CLOSE` or kill) at (ms); `None` = it
+    /// exited by itself.
+    pub acted_ms: Option<u64>,
+    /// How the harness ended it (`WM_CLOSE`, `kill`).
+    pub acted_how: &'static str,
+}
+
+impl StartupProgress {
+    /// Parse the SessionStore lines of a console. `start_epoch_ms` = the
+    /// launch time (ms since the Unix epoch), else times are from the first
+    /// SessionStore line.
+    pub fn from_console(text: &str, start_epoch_ms: Option<i64>) -> StartupProgress {
+        let mut p = StartupProgress::default();
+        let mut base = start_epoch_ms;
+        let mut quit_seen = false;
+        for line in text.lines() {
+            let mut f = line.splitn(4, '\t');
+            let (Some(ts), Some("SessionStore"), Some(_level), Some(msg)) = (f.next(), f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            let Ok(ts) = ts.trim().parse::<i64>() else { continue };
+            p.session_log = true;
+            let b = *base.get_or_insert(ts);
+            let ms = ts - b;
+            if p.init_session.is_none() && msg.starts_with("initSession") {
+                p.init_session = Some((ms, !quit_seen));
+            }
+            if p.windows_restored_ms.is_none() && msg.starts_with("sessionstore-windows-restored") {
+                p.windows_restored_ms = Some(ms);
+            }
+            if !quit_seen && (msg.starts_with("onClose,") || msg.starts_with("onQuitApplicationGranted")) {
+                quit_seen = true;
+                p.quit_ms = Some(ms);
+            }
+        }
+        p
+    }
+
+    /// The launch's own record: the console, the checkpoints (if rewritten
+    /// since `start_sys`), the windows seen and when the harness acted.
+    pub fn of_launch(
+        console: &str,
+        profile: &Path,
+        start_sys: SystemTime,
+        visible: bool,
+        windows: &[String],
+        acted: Option<(u64, &'static str)>,
+    ) -> StartupProgress {
+        let epoch = start_sys.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64);
+        let mut p = StartupProgress::from_console(console, epoch);
+        let cp = profile.join("sessionCheckpoints.json");
+        p.checkpoint_restored = if written_since(&cp, start_sys) {
+            fs::read(&cp)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .map(|v| v.get("sessionstore-windows-restored").and_then(serde_json::Value::as_bool) == Some(true))
+        } else {
+            None
+        };
+        p.browser_window = !visible
+            || windows
+                .iter()
+                .any(|w| w.strip_prefix("MozillaWindowClass: ").is_some_and(|t| !t.contains(TROUBLESHOOT_TITLE)));
+        p.acted_ms = acted.map(|a| a.0);
+        p.acted_how = acted.map_or("", |a| a.1);
+        p
+    }
+
+    /// `initSession` logged before the first shutdown line.
+    pub fn initialized(&self) -> bool {
+        self.init_session.is_some_and(|(_, before_quit)| before_quit)
+    }
+
+    /// STALLED (SR-O5): a browser window, ended by the harness, and no
+    /// `initSession` before the shutdown; without SessionStore log lines,
+    /// checkpoints rewritten without `sessionstore-windows-restored`.
+    pub fn stalled(&self) -> bool {
+        if !self.browser_window || self.acted_ms.is_none() {
+            return false;
+        }
+        if self.session_log {
+            !self.initialized()
+        } else {
+            self.checkpoint_restored == Some(false)
+        }
+    }
+
+    /// One report line.
+    pub fn render(&self) -> String {
+        let cp = match self.checkpoint_restored {
+            Some(true) => "sessionCheckpoints.json has sessionstore-windows-restored",
+            Some(false) => "sessionCheckpoints.json WITHOUT sessionstore-windows-restored",
+            None => "sessionCheckpoints.json not rewritten by the launch",
+        };
+        let acted = self.acted_ms.map_or(String::new(), |ms| format!(" before the {} at {ms} ms", self.acted_how));
+        if self.stalled() {
+            let late = match self.init_session {
+                Some((ms, false)) => format!(" (initSession only at {ms} ms, after the shutdown began)"),
+                _ => String::new(),
+            };
+            return format!(
+                "delayed startup: STALLED (SR-O5): a browser window but no SessionStore initSession{acted}{late}; {cp}: \
+the first window's delayed startup never finished (no first paint), so nothing was restored or refused"
+            );
+        }
+        if !self.session_log {
+            return format!("delayed startup: no SessionStore log lines in the console; {cp}");
+        }
+        let init = match self.init_session {
+            Some((ms, true)) => format!("initSession at {ms} ms"),
+            Some((ms, false)) => format!("initSession only at {ms} ms, after the shutdown began"),
+            None => "NO initSession".to_string(),
+        };
+        let restored = self.windows_restored_ms.map_or(String::new(), |ms| format!(", sessionstore-windows-restored at {ms} ms"));
+        let why = if self.initialized() {
+            ""
+        } else if !self.browser_window {
+            " (no browser window: not judged a stall)"
+        } else {
+            " (exited by itself: not judged a stall)"
+        };
+        format!("delayed startup: {init}{restored}{why}; {cp}")
+    }
+}
+
+/// Debugging `--stall-check <PATH>...` (SR-O8): `StartupProgress::from_console`
+/// on every `console-*.txt` under PATH (files, or directories searched two
+/// levels down); a console with SessionStore lines and no `initSession`
+/// before its first shutdown line is `STALLED`. The window gate and the
+/// verdict precedence (lockout, no start, crash, early exit) need the launch
+/// record, so they are not applied here. Exit 0.
+pub fn stall_check_cmd(paths: &[PathBuf]) -> Result<std::process::ExitCode, String> {
+    fn collect(p: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if p.is_file() {
+            out.push(p.to_path_buf());
+            return;
+        }
+        let Ok(rd) = fs::read_dir(p) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for e in entries {
+            let name = e.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if e.is_file() && name.starts_with("console-") && name.ends_with(".txt") {
+                out.push(e);
+            } else if e.is_dir() && depth > 0 {
+                collect(&e, depth - 1, out);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        collect(p, 2, &mut files);
+    }
+    if files.is_empty() {
+        return Err("--stall-check: no console-*.txt found".to_string());
+    }
+    let (mut stalled, mut ok, mut nolog) = (0, 0, 0);
+    for f in &files {
+        let text = fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let p = StartupProgress::from_console(&text, None);
+        let state = if !p.session_log {
+            nolog += 1;
+            "NO-LOG"
+        } else if p.initialized() {
+            ok += 1;
+            "ok"
+        } else {
+            stalled += 1;
+            "STALLED"
+        };
+        let ms = |v: Option<i64>| v.map_or("-".to_string(), |m| format!("+{m}"));
+        println!(
+            "{state:<8} initSession {:<8} quit {:<8} {}",
+            ms(p.init_session.map(|i| i.0)),
+            ms(p.quit_ms),
+            f.display()
+        );
+    }
+    println!("{} console(s): {stalled} STALLED, {ok} ok, {nolog} without SessionStore lines (times from the first SessionStore line)", files.len());
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 pub(crate) fn written_since(path: &Path, since: SystemTime) -> bool {
@@ -838,6 +1061,12 @@ pub fn session_launch(
         .lines()
         .filter(|l| ["SessionStore", "SessionFile", "SessionStartup", "SessionWriter"].iter().any(|k| l.contains(k)))
         .count();
+    let acted = match (close_at, killed) {
+        (Some(at), _) => Some((ms(at), "WM_CLOSE")),
+        (None, true) => Some((end_ms, "kill")),
+        (None, false) => None,
+    };
+    let startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
     Ok(SessionLaunch {
         label: label.to_string(),
         exit_mode: exit,
@@ -871,6 +1100,7 @@ pub fn session_launch(
         drained,
         dropped_geometry,
         cache,
+        startup,
     })
 }
 

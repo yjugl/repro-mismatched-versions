@@ -602,6 +602,11 @@ pub fn seed_profile(install: &Path, profile: &Path, run: &str, spec: &SeedSpec, 
         format!("prefs.js browser.startup.page = {} after the seed (found {})", spec.startup_page, page.as_deref().unwrap_or("(unset)")),
         page_ok,
     ));
+    // SR-O8: a stalled seed (SR3-run's ESR 140 seed) is named as such.
+    checks.push((
+        "delayed startup finished (SR-O8: initSession before the harness ended it, not STALLED)".to_string(),
+        !launch.stalled(),
+    ));
     checks.push(("no process left from the tree".to_string(), launch.leftover.is_empty()));
     let info = SeedInfo {
         profile: profile.to_path_buf(),
@@ -939,6 +944,11 @@ pub enum StepVerdict {
     Degraded,
     /// None.
     NotRestored,
+    /// SR-O8 (SR-O5): a browser window, closed or killed by the harness
+    /// before SessionStore's `initSession` (`StartupProgress::stalled`): the
+    /// first window's delayed startup never finished, so the launch neither
+    /// restored nor refused the session. Never counted as `NotRestored`.
+    Stalled,
     Lockout,
     /// `crashreporter.exe` seen, or a non-zero exit (and not `NoStart`).
     Crashed,
@@ -962,6 +972,7 @@ impl StepVerdict {
             StepVerdict::Restored => "RESTORED".to_string(),
             StepVerdict::Degraded => "DEGRADED".to_string(),
             StepVerdict::NotRestored => "NOT-RESTORED".to_string(),
+            StepVerdict::Stalled => "STALLED".to_string(),
             StepVerdict::Lockout => "LOCKOUT".to_string(),
             StepVerdict::Crashed => "CRASHED".to_string(),
             StepVerdict::NoStart(_) => "NO-START".to_string(),
@@ -976,11 +987,13 @@ impl StepVerdict {
     pub fn text(&self) -> String {
         match self {
             StepVerdict::NoStart(t) => format!("NO-START (message box: {t})"),
+            StepVerdict::Stalled => "STALLED (no initSession before the harness ended it: delayed startup never finished, SR-O5)".to_string(),
             v => v.label(),
         }
     }
 
-    /// The launch's own outcome first (lockout, no start, crash, early exit), then the hits.
+    /// The launch's own outcome first (lockout, no start, crash, early exit),
+    /// then every hit (RESTORED), then a stall (SR-O8), then the hits.
     pub fn of(r: &SessionLaunch) -> StepVerdict {
         if r.lockout() {
             return StepVerdict::Lockout;
@@ -996,6 +1009,7 @@ impl StepVerdict {
         }
         match r.hit_count() {
             (got, of) if got == of && of > 0 => StepVerdict::Restored,
+            _ if r.stalled() => StepVerdict::Stalled,
             (0, _) => StepVerdict::NotRestored,
             _ => StepVerdict::Degraded,
         }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::session::{self, SEED_PATH_PREFIX};
 use crate::session_launch::{
     ensure_session_user_js, final_write_complete_since, final_write_done_since, processes_in, seeded_in, written_since, SessionHit,
-    CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
+    StartupProgress, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
 };
 use crate::updater;
 
@@ -203,6 +203,9 @@ pub struct StraySession {
     pub drained: Vec<String>,
     /// Session files copied to `<run>/session-after-stray/`.
     pub copied: Result<usize, String>,
+    /// SR-O8: how far SessionStore's startup got (STALLED: no `initSession`
+    /// before the harness's `WM_CLOSE` / kill, SR-O5).
+    pub startup: StartupProgress,
 }
 
 impl StraySession {
@@ -259,9 +262,10 @@ impl StraySession {
             ),
         };
         let early = self.exited_early.map_or(String::new(), |(ms, c)| format!("; EXITED BY ITSELF +{ms} ms (code {c})"));
+        let stalled = if self.startup.stalled() { "; STALLED (no initSession before the harness ended it, SR-O5)" } else { "" };
         let (g, o) = self.hit_count();
         format!(
-            "stray session ({}, {}): {write}{held}; {end}{early}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
+            "stray session ({}, {}): {write}{held}; {end}{early}{stalled}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
             self.end.label(),
             if self.visible { "visible" } else { "headless" },
             self.latest_build_id,
@@ -356,6 +360,7 @@ impl StraySession {
         for h in &self.hits {
             let _ = writeln!(s, "    +{} ms {} ({})", h.ms, h.path, h.owner);
         }
+        let _ = writeln!(s, "  {}", self.startup.render());
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
             let _ = writeln!(s, "  message boxes (closed): {}", self.dialogs.join("; "));
@@ -562,6 +567,12 @@ pub fn end_stray(
     }
     let text = fs::read(console).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let copied = crate::session_seq::copy_session_files(profile, &run_dir.join("session-after-stray")).map(|v| v.len());
+    let acted = match (close_at, kill_ms) {
+        (Some(at), _) => Some((ms(at), "WM_CLOSE")),
+        (None, Some(k)) => Some((k, "kill")),
+        (None, None) => None,
+    };
+    let startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
     StraySession {
         end,
         visible,
@@ -596,5 +607,6 @@ pub fn end_stray(
             .count(),
         drained,
         copied,
+        startup,
     }
 }

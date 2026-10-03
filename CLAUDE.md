@@ -88,6 +88,7 @@ powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (a mix with FROM's application.ini runs the profile's cached FROM chrome unless the step has `+purge`, SR3-run / SR-O9)
 cargo run --release -- --from 152.0.6 --to 153.0 --mix omni.ja --seed-session 5 --session-seq mix:clean,mix:clean+purge --drop-window-geometry --tag sr-o9-a  # SR-O9: +purge = MOZ_PURGE_CACHES=1 for that launch only (sweep: --session-relaunch-purge); every session launch says whether its startup cache was purged (by +purge, by MOZ_PURGE_CACHES inherited from the harness's environment, by Firefox itself = compatibility.ini rewritten, or kept); the summary's cache column
 cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING OPTIONS", with --update-lock-check): decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
+cargo run --release -- --stall-check work           # debugging (SR-O8): the STALLED console rule (SessionStore lines, no initSession before the first shutdown line) on every console-*.txt under PATH; live launches report STALLED / `delayed startup:` themselves
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, then exit
@@ -459,6 +460,17 @@ building blocks.
   rewritten by it (Firefox's `WriteVersion` runs only in the cache
   invalidation branch); `short()` = `purge` / `purge(env)` / `ff-purged` /
   `kept`.
+  SR-O8: `StartupProgress` in every `SessionLaunch` (`startup`) and
+  `StraySession`, a `delayed startup:` line: the console's SessionStore
+  log (`initSession`, `sessionstore-windows-restored`, the first `onClose,`
+  / `onQuitApplicationGranted`) and the rewritten `sessionCheckpoints.json`.
+  `stalled()` = a browser window (not the Troubleshoot Mode prompt), ended
+  by the harness (`WM_CLOSE` / kill), no `initSession` before the shutdown
+  (SR-O5: the first window never painted); `StepVerdict::Stalled`
+  (`STALLED`, before NOT-RESTORED / DEGRADED, so a stall is never counted
+  as one; also `--session-relaunch`), a seed check, a flag on the stray's
+  line. Debugging `--stall-check <PATH>...` = the console rule on old
+  snapshots. `--drop-window-geometry` stays opt-in (SR-O8 decision).
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
   `prefs.js` before the first launch: `browser.startup.page` and FROM's
   `homepage_override.mstone` / `.buildID` so a later URL-less launch does not
