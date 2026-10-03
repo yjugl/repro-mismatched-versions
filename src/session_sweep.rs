@@ -393,6 +393,9 @@ pub struct SweepSession {
     /// `ffprofile/`, (verdict, full record), set before the "after the
     /// updater" point (which then shows what the callback wrote).
     pub callback: Option<(String, String)>,
+    /// SR-O12 `--callback-visible`: the callback's (verdict label, hits,
+    /// startup cache), shown on the "after the updater" summary row.
+    pub callback_row: Option<(String, String, String)>,
     page: i64,
 }
 
@@ -402,7 +405,7 @@ impl SweepSession {
         let expected = ExpectedSeed { source: "the attempt's session-seed.txt".to_string(), ..seed.info.expected() };
         let page = seeded_page(&seed.info.prefs_js).unwrap_or(3);
         let seed_point = SessionPoint::read("seed", run_dir, "session-seed", &expected, page, None);
-        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, callback: None, page }
+        SweepSession { seed, expected, update_hits: Vec::new(), points: vec![seed_point], relaunches: Vec::new(), stray: None, callback: None, callback_row: None, page }
     }
 
     /// The profile-verdict note: a fresh seed stamps FROM; a carried profile
@@ -652,6 +655,9 @@ a --chain TO launch, the --relaunch-check relaunch): {} ==",
         for (i, p) in self.points.iter().enumerate() {
             if i == 0 {
                 row(&mut s, &p.label, seed_verdict, &self.seed.info.hits_label(), "-", p);
+            } else if let (Some((v, h, c)), true) = (&self.callback_row, p.label.starts_with("after the updater")) {
+                // SR-O12: the point right after the visible callback.
+                row(&mut s, &format!("{} (visible callback)", p.label), v, h, c, p);
             } else {
                 row(&mut s, &p.label, "-", "-", "-", p);
             }

@@ -89,6 +89,17 @@ fn command_line(h: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(chars))
 }
 
+/// SR-O12: the command line of process `pid` (`None` if it cannot be opened or read).
+pub(crate) fn command_line_of(pid: u32) -> Option<String> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let c = command_line(h);
+    unsafe { CloseHandle(h) };
+    c
+}
+
 fn image_path(h: HANDLE) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
@@ -196,6 +207,12 @@ impl LaunchTree {
         let mut roots = vec![self.root];
         roots.extend(self.restarts.iter().filter(|r| r.alive()).map(|r| r.pid));
         updater::tree_of(&entries, &roots)
+    }
+
+    /// SR-O12: never adopt `pid` as a restart process (an adopted launch's
+    /// own launcher, still running when the tree is built).
+    pub fn ignore(&mut self, pid: u32) {
+        self.checked.insert(pid);
     }
 
     /// A restart process is still running.

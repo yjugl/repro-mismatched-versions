@@ -1524,6 +1524,12 @@ fn launch_during_update_inner(
         let mut cmd = Command::new(&updater);
         cmd.current_dir(&install_dir).args(&updater_args);
         remote_env(&mut cmd);
+        // --callback-visible (SR-O12): the callback has no stdout (the
+        // updater's `WinLaunchChild` inherits no handles), so its dump()
+        // output goes to a MOZ_LOG file through the environment it inherits.
+        if callback_visible() && callback == Some(CallbackProfile::Same) {
+            cmd.env("MOZ_LOG", CALLBACK_MOZ_LOG).env("MOZ_LOG_FILE", run_dir.join(CALLBACK_LOG_STEM).as_os_str());
+        }
         cmd.spawn().map_err(|e| format!("start updater.exe: {e}"))?
     };
     if let Some(s) = scan_slot.as_ref() {
@@ -1535,7 +1541,12 @@ fn launch_during_update_inner(
             install_dir: install_dir.clone(),
             console: run_dir.join("stray-console.txt"),
         });
-        *cb_slot = Some(CallbackWatch::start(updater_proc.id(), remote));
+        let visible = callback_visible().then(|| VisibleCtx {
+            install: install_dir.clone(),
+            profile: profile_dir.clone(),
+            run_dir: run_dir.to_path_buf(),
+        });
+        *cb_slot = Some(CallbackWatch::start(updater_proc.id(), remote, visible));
     }
     // Before the teardown kills Firefox: let the callback run to its end (a
     // closed message box) while the stray, if kept, is still alive.
@@ -3607,6 +3618,15 @@ fn push_callback_args(
         args.push(marker_url(&run_name(run_dir))?);
         return Ok(());
     }
+    // --callback-visible (SR-O12): a visible callback on the seeded profile,
+    // with the session-test prefs (the write above replaced user.js).
+    if callback_visible() && mode == CallbackProfile::Same {
+        crate::session_launch::ensure_session_user_js(&cb_profile)?;
+        args.push("--new-instance".to_string());
+        args.push("--profile".to_string());
+        args.push(cb_profile.to_string_lossy().into_owned());
+        return Ok(());
+    }
     args.push("--headless".to_string());
     args.push("--new-instance".to_string());
     args.push("--profile".to_string());
@@ -4084,9 +4104,33 @@ pub struct CallbackInfo {
     pub killed: Vec<u32>,
     /// `--callback-remote` (O13).
     pub remote: Option<RemoteInfo>,
+    /// SR-O12 `--callback-visible`: `session_launch::adopt_pre`, taken at the
+    /// first sight of the callback (consumed by the drive).
+    pub adopt_pre: Option<crate::session_launch::AdoptPre>,
+    /// SR-O12: the visible callback driven as a session launch (`Clean`).
+    pub session: Option<crate::session_launch::SessionLaunch>,
+    /// SR-O12: which processes were driven (launcher -> browser), or why not.
+    pub visible_note: String,
 }
 
 impl CallbackInfo {
+    /// The verdict for reports: `verdict()`, or for a visible callback
+    /// (SR-O12) its session-launch verdict (`StepVerdict::of`).
+    pub fn verdict_text(&self) -> String {
+        match &self.session {
+            Some(l) => {
+                let (g, o) = l.hit_count();
+                format!(
+                    "VISIBLE {} (hits {g}/{o}, {}, startup cache {})",
+                    crate::session_seq::StepVerdict::of(l).text(),
+                    l.end_label(),
+                    l.cache.short()
+                )
+            }
+            None => self.verdict().to_string(),
+        }
+    }
+
     pub fn verdict(&self) -> &'static str {
         let d = |pat: &str| self.dialogs.iter().any(|(_, t)| t.contains(pat));
         if self.procs.is_empty() {
@@ -4113,7 +4157,7 @@ impl CallbackInfo {
     }
 
     pub fn render(&self) -> String {
-        let mut s = format!("callback (--callback-profile same, on ffprofile/): {}\n", self.verdict());
+        let mut s = format!("callback (--callback-profile same, on ffprofile/): {}\n", self.verdict_text());
         for p in &self.procs {
             s.push_str(&format!(
                 "  pid {}{} seen at +{}ms (updater exit at {}): {}\n",
@@ -4134,6 +4178,14 @@ impl CallbackInfo {
             s.push_str(&format!("  dialog at +{ms}ms (closed by the harness): {t}\n"));
         }
         s.push_str(&format!("  wait: {}\n", self.settle));
+        if !self.visible_note.is_empty() {
+            s.push_str(&format!("  visible callback (--callback-visible, SR-O12): {}\n", self.visible_note));
+        }
+        if let Some(l) = &self.session {
+            for line in l.render().lines() {
+                s.push_str(&format!("  {line}\n"));
+            }
+        }
         if let Some(r) = &self.remote {
             s.push_str(&format!(
                 "  remoting (--callback-remote): callback = firefox.exe --profile ffprofile {} (no --headless, no --new-instance, no MOZ_NO_REMOTE); stray = --headless --profile ffprofile, pid {}\n",
@@ -4192,11 +4244,20 @@ pub struct CallbackWatch {
     stray: std::sync::Arc<std::sync::atomic::AtomicU32>,
     start: Instant,
     run: Option<String>,
+    visible: Option<VisibleCtx>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
+/// `--callback-visible` (SR-O12): what the watch needs to drive the callback.
+pub struct VisibleCtx {
+    pub install: PathBuf,
+    /// `<run>/ffprofile` (the callback's profile).
+    pub profile: PathBuf,
+    pub run_dir: PathBuf,
+}
+
 impl CallbackWatch {
-    pub fn start(updater_pid: u32, remote: Option<RemoteCtx>) -> CallbackWatch {
+    pub fn start(updater_pid: u32, remote: Option<RemoteCtx>, visible: Option<VisibleCtx>) -> CallbackWatch {
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -4216,6 +4277,7 @@ impl CallbackWatch {
             });
         }
         let (stop2, shared2) = (stop.clone(), shared.clone());
+        let visible_profile = visible.as_ref().map(|v| v.profile.clone());
         let thread = thread::spawn(move || {
             let mut handles: Vec<(u32, usize)> = Vec::new();
             let mut closed: Vec<usize> = Vec::new();
@@ -4245,6 +4307,11 @@ impl CallbackWatch {
                     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
                     handles.push((pid, h as usize));
                     let mut info = shared2.lock().unwrap();
+                    // SR-O12: the profile edits and records of a session
+                    // launch, before Firefox reads the profile.
+                    if let (Some(p), true) = (visible_profile.as_ref(), info.procs.is_empty()) {
+                        info.adopt_pre = Some(crate::session_launch::adopt_pre(p, Instant::now(), std::time::SystemTime::now()));
+                    }
                     info.procs.push(CallbackProc { pid, parent, seen_ms: ms, exit: None });
                     if let (Some(r), Some(ctx)) = (info.remote.as_mut(), remote.as_ref()) {
                         if r.servers.is_none() {
@@ -4292,7 +4359,7 @@ impl CallbackWatch {
                 unsafe { CloseHandle(updater_h as HANDLE) };
             }
         });
-        CallbackWatch { stop, shared, stray, start, run, thread: Some(thread) }
+        CallbackWatch { stop, shared, stray, start, run, visible, thread: Some(thread) }
     }
 
     /// `--callback-remote` (O13): the stray's pid, to attribute marker hits.
@@ -4305,6 +4372,9 @@ impl CallbackWatch {
     /// 500 ms, or none appeared within 3 s of this call, or `timeout`.
     /// Returns before the harness's teardown.
     pub fn settle(&self, timeout: Duration) {
+        if let Some(v) = &self.visible {
+            self.drive_visible(v);
+        }
         let t0 = Instant::now();
         let mut quiet: Option<(Instant, usize)> = None;
         let how = loop {
@@ -4316,8 +4386,13 @@ impl CallbackWatch {
                         Some((since, seen)) if seen == n => {
                             if since.elapsed() >= Duration::from_millis(500) {
                                 break format!(
-                                    "every callback process exited ({} ms after the updater's exit)",
-                                    since.duration_since(t0).as_millis()
+                                    "every callback process exited ({} ms after {})",
+                                    since.duration_since(t0).as_millis(),
+                                    if self.visible.is_some() {
+                                        "the visible callback's drive (SR-O12)"
+                                    } else {
+                                        "the updater's exit"
+                                    }
                                 );
                             }
                         }
@@ -4364,6 +4439,76 @@ impl CallbackWatch {
                 };
             }
         }
+    }
+
+    /// SR-O12 `--callback-visible`: find the callback's browser process (the
+    /// launcher's `firefox.exe` child that is not `-contentproc`; the
+    /// launcher itself if it has only content processes, i.e. no launcher
+    /// process) and drive it as a clean session launch
+    /// (`session_launch::adopt_launch`): the seed's URLs from
+    /// `<run>/session-seed.txt`, console `<run>/console-callback.txt`
+    /// assembled from its MOZ_LOG files.
+    fn drive_visible(&self, v: &VisibleCtx) {
+        let t0 = Instant::now();
+        let found = loop {
+            let (launcher, children, launcher_exited) = {
+                let info = self.shared.lock().unwrap();
+                match info.procs.iter().find(|p| p.parent.is_none()) {
+                    Some(l) => (
+                        Some(l.pid),
+                        info.procs.iter().filter(|p| p.parent == Some(l.pid)).map(|p| p.pid).collect::<Vec<_>>(),
+                        l.exit.is_some(),
+                    ),
+                    None => (None, Vec::new(), false),
+                }
+            };
+            let Some(l) = launcher else {
+                if t0.elapsed() >= Duration::from_secs(3) {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            let mut content = false;
+            let mut browser = None;
+            for c in &children {
+                match crate::launch_tree::command_line_of(*c) {
+                    Some(cl) if cl.to_lowercase().contains(" -contentproc") => content = true,
+                    _ => {
+                        browser = Some(*c);
+                        break;
+                    }
+                }
+            }
+            if let Some(b) = browser {
+                break Some((l, b, format!("launcher pid {l} -> browser pid {b} (driven)")));
+            }
+            if content {
+                break Some((l, l, format!("pid {l} has only content processes: no launcher process, driven itself")));
+            }
+            if launcher_exited || t0.elapsed() >= Duration::from_secs(10) {
+                break Some((l, l, format!("launcher pid {l}: no browser child seen (exited: {launcher_exited}), driven itself")));
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let Some((launcher, browser, note)) = found else {
+            self.shared.lock().unwrap().visible_note = "no callback process seen within 3 s: nothing driven".to_string();
+            return;
+        };
+        let Some(pre) = self.shared.lock().unwrap().adopt_pre.take() else {
+            self.shared.lock().unwrap().visible_note = format!("{note}; no first-sight record: nothing driven");
+            return;
+        };
+        let urls = crate::session::read_seed_urls(&v.run_dir.join("session-seed.txt"));
+        println!("    callback (visible, SR-O12): {note}; closing it after its first recovery write ...");
+        let ignore: Vec<u32> = if browser != launcher { vec![launcher] } else { Vec::new() };
+        let run_dir = v.run_dir.clone();
+        let merge = move |console: &Path| merge_callback_log(&run_dir, console);
+        let launch = crate::session_launch::adopt_launch(&v.install, &v.profile, browser, &ignore, pre, &urls, "callback", &merge);
+        let mut info = self.shared.lock().unwrap();
+        info.visible_note = note;
+        info.session = Some(launch);
+        println!("    callback (visible, SR-O12): {}", info.verdict_text());
     }
 
     pub fn finish(mut self) -> CallbackInfo {
@@ -4417,6 +4562,70 @@ pub fn set_callback_remote(on: bool) {
 
 fn callback_remote() -> bool {
     CALLBACK_REMOTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CALLBACK_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--callback-visible` (SR-O12): set once, before the sweep. With
+/// `--callback-profile same` the callback is forwarded `--new-instance
+/// --profile ffprofile` (no `--headless`; `MOZ_NO_REMOTE=1` as before, in
+/// the updater's environment), `SESSION_USER_JS` is added to the profile's
+/// `user.js`, `MOZ_LOG` / `MOZ_LOG_FILE` give it a console, and the watch
+/// drives it as a clean session launch (`CallbackWatch::drive_visible`).
+pub fn set_callback_visible(on: bool) {
+    CALLBACK_VISIBLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn callback_visible() -> bool {
+    CALLBACK_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// SR-O12: the callback's console. `Dump` = every `dump()` (the SessionStore
+/// logger's dump appender, `SESSION_USER_JS`) and chrome `console.*` output
+/// on stdout (`Console::ExecuteDumpFunction`); `raw` = the bare messages;
+/// `sync` = written at once (the process may be killed).
+const CALLBACK_MOZ_LOG: &str = "raw,sync,Dump:5";
+/// `MOZ_LOG_FILE` = `<run>/callback-log%PID`: the browser process writes
+/// `callback-log-main.<pid>.moz_log`, content processes `-child.<pid>`.
+const CALLBACK_LOG_STEM: &str = "callback-log%PID";
+
+/// SR-O12: `<run>/callback-log-main.*.moz_log` (in mtime order: a Troubleshoot
+/// Mode restart writes a second one) concatenated into `console`, the
+/// module loader's `[SystemGlobal.Dump] ` prefix removed (so the lines read
+/// as a `session_launch` console), then every `callback-log-*.moz_log`
+/// (content processes' too) deleted.
+fn merge_callback_log(run_dir: &Path, console: &Path) {
+    let Ok(rd) = fs::read_dir(run_dir) else { return };
+    let mut logs: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
+    let mut all: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("callback-log-") && name.ends_with(".moz_log")) {
+            continue;
+        }
+        all.push(e.path());
+        if name.starts_with("callback-log-main.") {
+            let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            logs.push((t, e.path(), name));
+        }
+    }
+    logs.sort();
+    let mut out = String::new();
+    for (_, path, name) in &logs {
+        let text = fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        out.push_str(&format!("== {name} (MOZ_LOG {CALLBACK_MOZ_LOG}) ==\n"));
+        for line in text.lines() {
+            out.push_str(line.strip_prefix("[SystemGlobal.Dump] ").unwrap_or(line));
+            out.push('\n');
+        }
+    }
+    if logs.is_empty() {
+        out.push_str("(no callback-log-main.*.moz_log written: the callback's browser process never logged)\n");
+    }
+    let _ = fs::write(console, out);
+    for p in all {
+        let _ = fs::remove_file(p);
+    }
 }
 
 fn run_name(run_dir: &Path) -> String {

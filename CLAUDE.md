@@ -61,6 +61,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit keep --hold-draft --relaunch-check --callback-profile same --callback-remote  # O13: remoting allowed (callback not headless, no --new-instance): the callback remotes into the stray (exit 0, no dialog); marker URL + stray-console.txt
+cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --hold-draft --stray-exit kill-after-write --seed-session 5 --callback-profile same --callback-visible --session-relaunch tree --drop-window-geometry --tag sr-o12-s-a-kill  # SR-O12: the callback visible (no --headless, still --new-instance --profile ffprofile, MOZ_NO_REMOTE) and driven as a clean session launch (WM_CLOSE 2 s after its first recovery write): RESTORED / LOCKOUT / ... in the report and session-status.txt (row "after the updater (visible callback)"), console-callback.txt from MOZ_LOG=raw,sync,Dump:5; needs a seed and no stray alive at the callback (--no-stray, or --pause-at with --stray-exit kill|kill-after-write|close)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --pause-at commit:xul.dll --hold-draft --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MR1  # H4 M3: Fe (pure EXECUTE failure at xul.dll, no stray): ROLLBACK, S back under firefox.exe.moz-backup
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
@@ -482,6 +483,12 @@ building blocks.
   `+click=Open` continues into Troubleshoot Mode; `Refresh Firefox` refused
   on the host); `troubleshoot()` -> `StepVerdict::Troubleshoot`
   (`TROUBLESHOOT`, after LOCKOUT / NO-START, never `EXITED`), a seed check.
+  SR-O12: the poll loop and record are `drive` (a `LaunchRoot`: the spawned
+  `Child`, or a process adopted by pid); `adopt_launch` drives the updater's
+  visible callback (`--callback-visible`) as a `Clean` launch with the
+  seed's URLs as `expect` (`session::read_seed_urls`), from an `AdoptPre`
+  taken at its first sight (geometry drop, `CrashTracking`, canary, start
+  times), its launcher ignored as a restart (`LaunchTree::ignore`).
 - **`launch_tree.rs`** — SR-O7: `LaunchTree` (a session launch's processes
   across a Firefox restart: the automatic Troubleshoot Mode restart is
   browser -> launcher' -> browser', `WinLaunchChild` without inherited
@@ -675,7 +682,14 @@ building blocks.
   `firefox.exe` children and the browsers they start, their message boxes
   and exits, waited for before the teardown (15 s; one still running then
   is killed by it: `CallbackInfo.killed`, verdict `STARTED (still running
-  after the settle, killed by the teardown)`, SR-O3); O13 `--callback-remote`:
+  after the settle, killed by the teardown)`, SR-O3; SR-O12
+  `--callback-visible`: forwarded without `--headless`, `SESSION_USER_JS`
+  added, `MOZ_LOG=raw,sync,Dump:5` + `MOZ_LOG_FILE=<run>/callback-log%PID`
+  in the updater's environment (`WinLaunchChild` inherits no handles, so no
+  stdout), `drive_visible` finds the browser (the launcher's non
+  `-contentproc` child) and runs `session_launch::adopt_launch` in `settle`,
+  `merge_callback_log` -> `console-callback.txt`, `CallbackInfo.session` /
+  `verdict_text()` `VISIBLE <StepVerdict>`); O13 `--callback-remote`:
   `stray_command` / `remote_env`, the loopback `marker()` URL with the
   requesting pid, `remote_servers`, `stray-console.txt`), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
@@ -777,6 +791,7 @@ work/[<tag>-]<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (--
                                (repair-<kind>/ exists only during the relaunch);
                                --stray-exit kill-after-write|close (SR-D2) adds stray-session.txt,
                                session-after-stray/ and console-stray.txt;
+                               --callback-visible (SR-O12) adds console-callback.txt;
                                --seed-from (SR-E1) instead of the seed: seed-from.txt, session-seed.txt
                                (the original record), session-seed/ (the copied profile's files)
 work/mars/                     MARs rewritten by --manifest-variant / --manifest-insert-after-type /

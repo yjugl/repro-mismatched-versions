@@ -310,6 +310,8 @@ struct Config {
     callback_profile: updater::CallbackProfile,
     /// `--callback-remote` (O13): stray and callback allow remoting.
     callback_remote: bool,
+    /// `--callback-visible` (SR-O12): a visible callback, closed cleanly.
+    callback_visible: bool,
     lock_test: bool,
     interrupt_test: bool,
     complete_update: bool,
@@ -518,6 +520,7 @@ impl Default for Config {
             callback: true,
             callback_profile: updater::CallbackProfile::Separate,
             callback_remote: false,
+            callback_visible: false,
             lock_test: false,
             interrupt_test: false,
             complete_update: false,
@@ -664,6 +667,24 @@ OPTIONS:
                           message boxes are closed by the harness). Sweep only,
                           not with --staged / --chain / --kill-at-discard /
                           --lock-test / --interrupt-test / --windbgx.
+    --callback-visible    With --callback-profile same and a seed (--seed-session /
+                          --seed-from) (SR-O12): the callback is forwarded
+                          --new-instance --profile ffprofile without --headless
+                          (MOZ_NO_REMOTE=1 as before), gets the session-test
+                          prefs, and is driven as a clean session launch: its
+                          browser process (the launcher's child) is closed with
+                          WM_CLOSE 2 s after its first recovery.jsonlz4 write
+                          (30 s exit wait, CLEAN-THEN-KILLED), its downgrade
+                          window / message boxes closed; verdict RESTORED /
+                          LOCKOUT / STALLED / ... in the report and
+                          session-status.txt, console (from MOZ_LOG=Dump in the
+                          updater's environment) in console-callback.txt. Needs
+                          no stray alive at the callback: --no-stray, or
+                          --pause-at with --stray-exit kill / kill-after-write /
+                          close (or a G12 action). Not with --callback-remote /
+                          --stray-before / --staged / --chain /
+                          --kill-at-discard / --lock-test / --interrupt-test /
+                          --swap-test / --windbgx.
     --scan-logs <PATH>... Scan update.logs for the signature of a stale
                           .moz-backup restored by a rollback (G2), then
                           stop (no download/prepare). PATHs are files, or
@@ -1796,6 +1817,42 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             }
         }
     }
+    if cfg.callback_visible {
+        if !cfg.callback || cfg.callback_profile != updater::CallbackProfile::Same {
+            return Err("--callback-visible requires the callback with --callback-profile same".to_string());
+        }
+        if cfg.seed_session.is_none() && cfg.seed_from.is_none() {
+            return Err("--callback-visible needs a seeded profile (--seed-session or --seed-from): it is a session launch".to_string());
+        }
+        let stray_alive = if cfg.pause_at.is_some() {
+            !(pause_action || cfg.no_stray)
+                && matches!(cfg.stray_exit, None | Some(updater::StrayExit::Keep))
+        } else {
+            !cfg.no_stray
+        };
+        if stray_alive {
+            return Err(
+                "--callback-visible needs no stray alive at the callback (same profile): --no-stray, or --pause-at with \
+                 --stray-exit kill|kill-after-write|close (or --probe-open / --hold-at-trigger)"
+                    .to_string(),
+            );
+        }
+        for (set, flag) in [
+            (cfg.callback_remote, "--callback-remote"),
+            (cfg.stray_before, "--stray-before"),
+            (cfg.staged, "--staged"),
+            (cfg.chain.is_some(), "--chain"),
+            (cfg.kill_at_discard.is_some(), "--kill-at-discard"),
+            (cfg.lock_test, "--lock-test"),
+            (cfg.interrupt_test, "--interrupt-test"),
+            (cfg.swap_test, "--swap-test"),
+            (cfg.windbgx, "--windbgx"),
+        ] {
+            if set {
+                return Err(format!("--callback-visible cannot be combined with {flag}"));
+            }
+        }
+    }
     if cfg.relaunch_visible && !cfg.relaunch_check && cfg.relaunch.is_none() {
         return Err("--relaunch-visible requires --relaunch-check or --relaunch <RUN>".to_string());
     }
@@ -2107,6 +2164,9 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     }
     if cfg.callback_remote {
         updater::set_callback_remote(true);
+    }
+    if cfg.callback_visible {
+        updater::set_callback_visible(true);
     }
 
     let channel_id = if cfg.nightly {
@@ -3514,7 +3574,12 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             }
             if let (Some(ss), Some(cb)) = (sweep_session.as_mut(), outcome.callback.as_ref()) {
                 // SR-O3: the callback on the seeded profile (--callback-profile same).
-                ss.callback = Some((cb.verdict().to_string(), cb.render()));
+                ss.callback = Some((cb.verdict_text(), cb.render()));
+                // SR-O12: a visible callback is a session launch: its row.
+                ss.callback_row = cb.session.as_ref().map(|l| {
+                    let (g, o) = l.hit_count();
+                    (session_seq::StepVerdict::of(l).label(), format!("{g}/{o}"), l.cache.short().to_string())
+                });
             }
             if let Some(ss) = sweep_session.as_mut() {
                 ss.point(if chain_ctx.is_some() { "after step 1's updater (--chain)" } else { "after the updater" }, &run_dir);
@@ -5303,6 +5368,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                 cfg.relaunch_click = Some(uia::ClickSpec::parse(&v).map_err(|e| format!("--relaunch-click: {e}"))?);
             }
             "--callback-remote" => cfg.callback_remote = true,
+            "--callback-visible" => cfg.callback_visible = true,
             "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,

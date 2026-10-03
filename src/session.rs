@@ -885,6 +885,18 @@ pub fn read_seed_file(path: &Path) -> Option<BTreeSet<String>> {
     Some(text.split_whitespace().filter_map(|t| seed_path(t.trim_matches(|c: char| "\"'<>(),;".contains(c)))).collect())
 }
 
+/// SR-O12: the seeded URLs themselves (first occurrence of each path, in
+/// file order), for a launch whose expected hits are the seed's.
+pub fn read_seed_urls(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    text.split_whitespace()
+        .map(|t| t.trim_matches(|c: char| "\"'<>(),;".contains(c)))
+        .filter(|t| seed_path(t).is_some_and(|p| seen.insert(p)))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The expected seed for the profiles of `root`: `session-seed.txt` in `root`
 /// (or, for a profile given directly, its parent), else the largest seeded
 /// set seen in any of their files.

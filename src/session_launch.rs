@@ -935,9 +935,6 @@ pub fn session_launch(
     let console = console_dir(profile).join(format!("console-{label}.txt"));
     let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
-    let expected: BTreeSet<String> = expect.iter().filter_map(|u| seed_path(u)).collect();
-    let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
-    let clean = profile.join("sessionstore.jsonlz4");
 
     // SR-O6: this launch cannot check for, download, stage or apply an update.
     let _update_lock = crate::update_lock::hold(install);
@@ -954,8 +951,7 @@ pub fn session_launch(
     if purge_requested {
         cmd.env(PURGE_ENV, "1");
     }
-    let compat = profile.join("compatibility.ini");
-    let mut cache = CachePurge {
+    let cache = CachePurge {
         requested: purge_requested,
         inherited: std::env::var_os(PURGE_ENV).map(|v| v.to_string_lossy().into_owned()),
         canary: profile.join(".startup-incomplete").exists(),
@@ -973,9 +969,198 @@ pub fn session_launch(
     let start_sys = SystemTime::now();
     let start = Instant::now();
     let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;
-    let pid = proc.id();
     // SR-O7: followed across a restart (module doc of `launch_tree`).
-    let mut tree = LaunchTree::new(pid, install, start_sys);
+    let tree = LaunchTree::new(proc.id(), install, start_sys);
+    let pre = LaunchPre {
+        label: label.to_string(),
+        urls: urls.to_vec(),
+        expect: expect.to_vec(),
+        exit,
+        visible,
+        console,
+        dropped_geometry,
+        cache,
+        crash_tracking,
+        start,
+        start_sys,
+    };
+    Ok(drive(install, profile, pre, LaunchRoot::Spawned(&mut proc), tree, click, None))
+}
+
+/// What a launch records before its process runs (`drive`'s input).
+struct LaunchPre {
+    label: String,
+    urls: Vec<String>,
+    expect: Vec<String>,
+    exit: SessionExit,
+    visible: bool,
+    console: PathBuf,
+    dropped_geometry: Option<String>,
+    cache: CachePurge,
+    crash_tracking: CrashTracking,
+    start: Instant,
+    start_sys: SystemTime,
+}
+
+/// The process a launch is driven through: the one `session_launch`
+/// spawned, or (SR-O12, `adopt_launch`) one started by someone else (the
+/// updater's callback), opened by pid.
+enum LaunchRoot<'a> {
+    Spawned(&'a mut std::process::Child),
+    /// pid, `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` handle (0 = not opened).
+    Adopted(u32, usize),
+}
+
+impl LaunchRoot<'_> {
+    fn pid(&self) -> u32 {
+        match self {
+            LaunchRoot::Spawned(c) => c.id(),
+            LaunchRoot::Adopted(pid, _) => *pid,
+        }
+    }
+
+    /// `None` = running; `Some(code)` = exited (`None` code = unknown).
+    fn try_exit(&mut self) -> Option<Option<i32>> {
+        use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        match self {
+            LaunchRoot::Spawned(c) => match c.try_wait() {
+                Ok(Some(status)) => Some(status.code()),
+                Ok(None) => None,
+                Err(_) => Some(None),
+            },
+            LaunchRoot::Adopted(_, 0) => Some(None),
+            LaunchRoot::Adopted(_, h) => {
+                if unsafe { WaitForSingleObject(*h as HANDLE, 0) } != WAIT_OBJECT_0 {
+                    return None;
+                }
+                let mut code = 0u32;
+                Some((unsafe { GetExitCodeProcess(*h as HANDLE, &mut code) } != 0).then_some(code as i32))
+            }
+        }
+    }
+
+    /// After a kill: wait for the exit.
+    fn reap(&mut self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        match self {
+            LaunchRoot::Spawned(c) => {
+                let _ = c.wait();
+            }
+            LaunchRoot::Adopted(_, 0) => {}
+            LaunchRoot::Adopted(_, h) => unsafe {
+                WaitForSingleObject(*h as HANDLE, 5000);
+            },
+        }
+    }
+}
+
+impl Drop for LaunchRoot<'_> {
+    fn drop(&mut self) {
+        if let LaunchRoot::Adopted(_, h) = self {
+            if *h != 0 {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(*h as windows_sys::Win32::Foundation::HANDLE) };
+            }
+        }
+    }
+}
+
+/// SR-O12: what an adopted launch records at the first sight of its first
+/// process, before Firefox reads the profile (`session_launch` does the same
+/// before its spawn): the `--drop-window-geometry` edit, the startup-crash
+/// bookkeeping, the `.startup-incomplete` canary, and the start times.
+pub struct AdoptPre {
+    pub start: Instant,
+    pub start_sys: SystemTime,
+    pub dropped_geometry: Option<String>,
+    pub crash_tracking: CrashTracking,
+    pub canary: bool,
+}
+
+/// `AdoptPre` for `profile`, now (call it as soon as the process is seen).
+pub fn adopt_pre(profile: &Path, start: Instant, start_sys: SystemTime) -> AdoptPre {
+    let dropped_geometry = if DROP_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed) {
+        drop_main_window(profile).ok().flatten()
+    } else {
+        None
+    };
+    AdoptPre {
+        start,
+        start_sys,
+        dropped_geometry,
+        crash_tracking: CrashTracking::read(profile),
+        canary: profile.join(".startup-incomplete").exists(),
+    }
+}
+
+/// SR-O12 `--callback-visible`: drive a visible launch someone else started
+/// (the updater's callback `firefox.exe`) as `session_launch`'s `Clean`:
+/// settled by the `expect` hits (or 20 s), `WM_CLOSE` to its browser windows
+/// `CLOSE_AFTER_WRITE` after the first recovery write, CLEAN-THEN-KILLED,
+/// the downgrade window and message boxes closed, a Troubleshoot Mode
+/// restart followed. `root` = the browser process (its exit code is the
+/// launch's), `ignore` = processes never taken for a restart (its
+/// launcher). `before_read` runs once the launch is over, before its console
+/// `console-<label>.txt` is read (the callback has no stdout: its log is
+/// assembled there).
+#[allow(clippy::too_many_arguments)]
+pub fn adopt_launch(
+    install: &Path,
+    profile: &Path,
+    root: u32,
+    ignore: &[u32],
+    pre: AdoptPre,
+    expect: &[String],
+    label: &str,
+    before_read: &dyn Fn(&Path),
+) -> SessionLaunch {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, root) } as usize;
+    let mut tree = LaunchTree::new(root, install, pre.start_sys);
+    for &p in ignore {
+        tree.ignore(p);
+    }
+    let console = console_dir(profile).join(format!("console-{label}.txt"));
+    let lp = LaunchPre {
+        label: label.to_string(),
+        urls: Vec::new(),
+        expect: expect.to_vec(),
+        exit: SessionExit::Clean,
+        visible: true,
+        console: console.clone(),
+        dropped_geometry: pre.dropped_geometry,
+        cache: CachePurge {
+            requested: false,
+            inherited: std::env::var_os(PURGE_ENV).map(|v| v.to_string_lossy().into_owned()),
+            canary: pre.canary,
+            compat_rewritten: false,
+        },
+        crash_tracking: pre.crash_tracking,
+        start: pre.start,
+        start_sys: pre.start_sys,
+    };
+    let read = move || before_read(&console);
+    drive(install, profile, lp, LaunchRoot::Adopted(root, h), tree, None, Some(&read))
+}
+
+/// The launch's poll loop and its record (`session_launch`, `adopt_launch`).
+fn drive(
+    install: &Path,
+    profile: &Path,
+    pre: LaunchPre,
+    mut root: LaunchRoot,
+    mut tree: LaunchTree,
+    click: Option<&ClickSpec>,
+    before_read: Option<&dyn Fn()>,
+) -> SessionLaunch {
+    let LaunchPre { label, urls, expect, exit, visible, console, dropped_geometry, mut cache, crash_tracking, start, start_sys } =
+        pre;
+    let expected: BTreeSet<String> = expect.iter().filter_map(|u| seed_path(u)).collect();
+    let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
+    let clean = profile.join("sessionstore.jsonlz4");
+    let compat = profile.join("compatibility.ini");
+    let pid = root.pid();
     let mut launcher_exit: Option<(Option<i32>, u64)> = None;
     let mut troubleshoot_prompt: Option<TroubleshootPrompt> = None;
     let mut prompt_closed_at: Option<Instant> = None;
@@ -1000,12 +1185,7 @@ pub fn session_launch(
     let code = loop {
         let mut pids = tree.poll(ms(Instant::now()));
         if launcher_exit.is_none() {
-            let exited = match proc.try_wait() {
-                Ok(Some(status)) => Some(status.code()),
-                Ok(None) => None,
-                Err(_) => Some(None),
-            };
-            if let Some(c) = exited {
+            if let Some(c) = root.try_exit() {
                 launcher_exit = Some((c, ms(Instant::now())));
                 // One more look: the restart process, if any, is up by now.
                 pids = tree.poll(ms(Instant::now()));
@@ -1181,7 +1361,7 @@ pub fn session_launch(
         if kill {
             updater::kill_tree(pid);
             tree.kill();
-            let _ = proc.wait();
+            root.reap();
             killed = true;
             break None;
         }
@@ -1214,6 +1394,9 @@ pub fn session_launch(
         .into_iter()
         .map(|h| SessionHit { ms: ms(h.at), path: h.path, owner: h.owner })
         .collect();
+    if let Some(f) = before_read {
+        f();
+    }
     let text = fs::read(&console).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let console_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
     let session_lines = text
@@ -1234,12 +1417,12 @@ pub fn session_launch(
     }
     let restart_render = tree.render(launcher_exit);
     drop(tree);
-    Ok(SessionLaunch {
-        label: label.to_string(),
+    SessionLaunch {
+        label,
         exit_mode: exit,
         visible,
-        urls: urls.to_vec(),
-        expected: expect.to_vec(),
+        urls,
+        expected: expect,
         exit: code,
         killed,
         settled_ms,
@@ -1272,7 +1455,7 @@ pub fn session_launch(
         restarted,
         restart_render,
         troubleshoot_prompt,
-    })
+    }
 }
 
 /// Processes whose image is under `dir` ("name (pid N)"), none killed.
