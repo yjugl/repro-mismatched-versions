@@ -712,6 +712,10 @@ pub struct SeqStep {
     pub click: Option<ClickSpec>,
     /// SR6b-run `+free=<BYTES>` / `+hold=<BYTES>` / `+unfill` (`--profile-root`).
     pub fill: Option<StepFill>,
+    /// SR-O14 `+pref=<NAME>=<VALUE>` (repeatable): `user_pref(NAME, VALUE)`
+    /// written into `prefs.js` before the launch and kept (a user setting
+    /// changed for good, unlike `+nopage`); VALUE is the raw literal.
+    pub prefs: Vec<(String, String)>,
 }
 
 impl SeqStep {
@@ -730,6 +734,7 @@ impl SeqStep {
         let mut mods = Vec::new();
         let mut click: Option<ClickSpec> = None;
         let mut fill: Option<StepFill> = None;
+        let mut prefs: Vec<(String, String)> = Vec::new();
         for m in parts {
             let bytes = |v: &str| {
                 crate::parse_signed_bytes(v)
@@ -753,6 +758,10 @@ impl SeqStep {
                 fill = Some(f);
                 continue;
             }
+            if let Some(kv) = m.strip_prefix("pref=") {
+                prefs.push(parse_step_pref(kv).map_err(|e| format!("step '{s}': +pref: {e}"))?);
+                continue;
+            }
             if let Some(name) = m.strip_prefix("click=") {
                 if click.is_some() {
                     return Err(format!("step '{s}': one +click=<name> per step"));
@@ -769,7 +778,7 @@ impl SeqStep {
                 _ => {
                     return Err(format!(
                         "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, purge, \
-click=<name>, free=<BYTES>, hold=<BYTES>, unfill)"
+click=<name>, free=<BYTES>, hold=<BYTES>, unfill, pref=<NAME>=<VALUE>)"
                     ))
                 }
             };
@@ -783,7 +792,10 @@ click=<name>, free=<BYTES>, hold=<BYTES>, unfill)"
         if mods.contains(&StepMod::Headless) && click.is_some() {
             return Err(format!("step '{s}': +click needs a visible launch (not +headless)"));
         }
-        Ok(SeqStep { text: s.to_string(), tree, exit, mods, click, fill })
+        if mods.contains(&StepMod::NoPage) && prefs.iter().any(|(n, _)| n == PAGE_PREF) {
+            return Err(format!("step '{s}': +nopage and +pref={PAGE_PREF}=... in one step"));
+        }
+        Ok(SeqStep { text: s.to_string(), tree, exit, mods, click, fill, prefs })
     }
 
     pub fn parse_list(v: &str) -> Result<Vec<SeqStep>, String> {
@@ -818,8 +830,29 @@ click=<name>, free=<BYTES>, hold=<BYTES>, unfill)"
             l.push('-');
             l.push_str(&f.label());
         }
+        if !self.prefs.is_empty() {
+            l.push_str("-pref");
+        }
         l
     }
+}
+
+/// SR-O14: `<NAME>=<VALUE>` of a `+pref=` step mod; VALUE = `true`, `false`,
+/// an integer or a double-quoted string (no `+` / `,` / `:`, the step
+/// separators).
+fn parse_step_pref(kv: &str) -> Result<(String, String), String> {
+    let (name, value) = kv.split_once('=').ok_or_else(|| format!("'{kv}': expected <NAME>=<VALUE>"))?;
+    if name.is_empty() || name.contains(['"', '\\', ' ']) {
+        return Err(format!("'{kv}': bad pref name"));
+    }
+    let ok = value == "true"
+        || value == "false"
+        || value.parse::<i64>().is_ok()
+        || (value.len() >= 2 && value.starts_with('"') && value.ends_with('"') && !value[1..value.len() - 1].contains(['"', '\\']));
+    if !ok {
+        return Err(format!("'{kv}': VALUE must be true, false, an integer or a \"string\""));
+    }
+    Ok((name.to_string(), value.to_string()))
 }
 
 /// SR6b-run: `size B, mtime <ms since the epoch>` of a file (`None` if absent).
@@ -1572,6 +1605,22 @@ profile-root.txt)\n",
         let label = format!("step{n}-{}", step.label());
         let step_dir = dir.join(format!("step{n}"));
         let launched = install.join("firefox.exe").exists();
+        // SR-O14 +pref: user prefs written into prefs.js for good.
+        let mut pref_notes: Vec<(String, String, Option<String>)> = Vec::new();
+        if launched && !step.prefs.is_empty() {
+            let prefs_path = profile.join("prefs.js");
+            let user_js = PrefsFile::read(&profile.join("user.js"));
+            for (name, value) in &step.prefs {
+                if let Some(v) = user_js.raw(name) {
+                    return Err(format!("+pref: user.js sets {name} = {v}, which a prefs.js value would not beat"));
+                }
+                let before = PrefsFile::read(&prefs_path).raw(name).map(str::to_string);
+                set_pref_line(&prefs_path, name, Some(value))?;
+                log(format!("  +pref {name}: {} -> {value} in prefs.js
+", before.as_deref().unwrap_or("(unset)")));
+                pref_notes.push((name.clone(), value.clone(), before));
+            }
+        }
         // SR-C1 +nopage: page 1 in prefs.js for this launch.
         let mut nopage = if step.has(StepMod::NoPage) && launched {
             Some(NoPage::begin(&profile, &step_dir.join("nopage"))?)
@@ -1691,6 +1740,29 @@ profile-root.txt)\n",
             let ok = files.iter().all(|f| f.error.is_none() && f.clean);
             all_ran &= ok;
             mod_notes.push(format!("strip {stripped}/{}{}", files.len(), if ok { "" } else { " FAIL" }));
+        }
+        // SR-O14 +pref: what the launch left of each written pref (Firefox
+        // drops a user pref equal to its default when it saves prefs.js).
+        if !pref_notes.is_empty() {
+            let after = PrefsFile::read(&profile.join("prefs.js"));
+            let mut kept = 0;
+            for (name, value, _) in &pref_notes {
+                let now = after.raw(name);
+                if now == Some(value.as_str()) {
+                    kept += 1;
+                }
+                log(format!(
+                    "  +pref {name}: {} after the launch{}
+",
+                    now.unwrap_or("(unset)"),
+                    match now {
+                        Some(v) if v == value => "",
+                        Some(_) => " (CHANGED by the launch)",
+                        None => " (dropped: equal to the default, or cleared)",
+                    }
+                ));
+            }
+            mod_notes.push(format!("pref {kept}/{} kept", pref_notes.len()));
         }
         if let Some(np) = nopage.as_mut() {
             np.finish(&profile, &step_dir.join("nopage"))?;

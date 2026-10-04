@@ -1387,7 +1387,12 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           MOZ_PURGE_CACHES=1 for this launch only; the
                           summary's cache column: purge / purge(env) =
                           inherited from the harness's environment /
-                          ff-purged / kept). No URL on the
+                          ff-purged / kept), +pref=<NAME>=<VALUE> (SR-O14,
+                          repeatable: user_pref(NAME, VALUE) written into
+                          prefs.js before the launch and kept, VALUE = true,
+                          false, an integer or a quoted string without + , :;
+                          refused if user.js sets NAME; the report says what
+                          the launch left of it). No URL on the
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or STALLED /

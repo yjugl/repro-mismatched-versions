@@ -89,6 +89,7 @@ cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-se
 powershell -ExecutionPolicy Bypass -File docs\sr-vm\Prepare-SrPayload.ps1  # SR1-prep: work\sr-payload\ (C:\sr in the VM: FROM / TO / D7 trees, both full installers, policies.json, the VM scripts, the harness exe) for SR1 / SR8; the Firefox scripts refuse to run unless BUG1681745_VM=1 in a VM (-DryRunRoot work\<dir> = host dry run, fake profile root, explicit --profile)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepare-only   # SR-C1: build work/mix-156.0b5-157.0b1-<hash8>/install (FROM + the listed files from TO; `binaries` = every differing file but omni.ja / browser/omni.ja), file-status.txt + mix.txt; reused if still the mix; with --session-seq a `mix:<exit>` step runs it (a mix with FROM's application.ini runs the profile's cached FROM chrome unless the step has `+purge`, SR3-run / SR-O9)
 cargo run --release -- --from 152.0.6 --to 153.0 --mix omni.ja --seed-session 5 --session-seq mix:clean,mix:clean+purge --drop-window-geometry --tag sr-o9-a  # SR-O9: +purge = MOZ_PURGE_CACHES=1 for that launch only (sweep: --session-relaunch-purge); every session launch says whether its startup cache was purged (by +purge, by MOZ_PURGE_CACHES inherited from the harness's environment, by Firefox itself = compatibility.ini rewritten, or kept); the summary's cache column
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq "to:clean+pref=privacy.sanitize.sanitizeOnShutdown=true,to:clean" --drop-window-geometry --tag sr-o14-hist  # SR-O14: +pref=<NAME>=<VALUE> (repeatable) = user_pref written into prefs.js before that launch and kept (refused if user.js sets it; true / false / integer / quoted string, no + , :); clear history on shutdown wipes every session file and sessionstore-backups/ at the clean exit: LOST
 cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING OPTIONS", with --update-lock-check): decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
 cargo run --release -- --stall-check work           # debugging (SR-O8): the STALLED console rule (SessionStore lines, no initSession before the first shutdown line) on every console-*.txt under PATH; live launches report STALLED / `delayed startup:` themselves
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
@@ -541,7 +542,8 @@ building blocks.
   check). `session_launch`'s `final_write_then_killed` (CLEAN-THEN-KILLED:
   a `Clean` exit killed 30 s after `WM_CLOSE` with `sessionstore.jsonlz4`
   and a complete `sessionCheckpoints.json` from this launch) counts as clean
-  (`clean_exit_ok`) for the seed. SR-O9 `+purge` (`StepMod::Purge`,
+  (`clean_exit_ok`) for the seed. SR-O14 `+pref=<NAME>=<VALUE>` (`SeqStep.prefs`, `parse_step_pref`,
+  written by `set_pref_line` before the launch, kept). SR-O9 `+purge` (`StepMod::Purge`,
   `session_launch::set_purge_next`), the summary's `cache` column.
 - **`session_sweep.rs`** — SR-D1, the seeded sweep (`--seed-session`
   without `--session-seq`): `seed_attempt` (`seed_profile` on the attempt's
