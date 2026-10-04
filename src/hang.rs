@@ -1,9 +1,12 @@
-//! SR-O1: what a launch was doing when it did not exit `CLOSE_TIMEOUT`
-//! after `WM_CLOSE`. `capture` runs just before the harness kills the tree
-//! (`session_launch::drive`, `stray_session::end_stray`) and changes nothing
+//! SR-O1: what a launch was doing when it had not exited
+//! `HANG_CAPTURE_AFTER` (15 s) after `WM_CLOSE`. `capture` runs while the
+//! tree is still alive, the kill stays at `CLOSE_TIMEOUT` (45 s)
+//! (`session_launch::drive`, `stray_session::end_stray`), and changes nothing
 //! in Firefox: every process of the launch tree (image, parent, kind from the
 //! command line, thread count, CPU time used over a 1 s sample: busy or
-//! blocked), every top-level window of those processes (visible or not), and
+//! blocked; the process object and its threads' states, 2026-10-04: the first
+//! natural captures at 30 s found the tree exiting by itself), every
+//! top-level window of those processes (visible or not), and
 //! a minidump of each process (`MiniDumpWriteDump`: thread stacks, data
 //! segments, memory referenced from the stacks, handles; read with
 //! `cdb -z <dmp>` and the Mozilla symbol server, see `CLAUDE.md`), into
@@ -37,6 +40,15 @@ pub struct HangProc {
     pub cpu_ms: Option<u64>,
     /// The minidump: (file name, bytes), or the error.
     pub dump: Result<(String, u64), String>,
+    /// SR-O1 (2026-10-04): the process object at the start of the capture and
+    /// after the dumps (`proc_status`: open error, signaled / exit code,
+    /// `ProcessExtendedBasicInformation` flags).
+    pub status: String,
+    pub status_end: String,
+    /// Its threads (`SystemProcessInformation`, no handle needed): handle
+    /// count, state / wait reason histogram, the oldest thread (main), the
+    /// ones that ran during the sample.
+    pub thread_states: Vec<String>,
 }
 
 /// The capture (`hang.txt`).
@@ -130,6 +142,213 @@ fn cpu_time(pid: u32) -> Option<u64> {
     ok.then(|| ft(k) + ft(u))
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    fn NtQueryInformationProcess(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        class: u32,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        ret: *mut u32,
+    ) -> i32;
+}
+
+/// One thread of `SystemProcessInformation` (x64 `SYSTEM_THREAD_INFORMATION`).
+#[derive(Clone, Copy, Debug)]
+struct ThreadSample {
+    tid: u32,
+    create: i64,
+    cpu: i64,
+    state: u32,
+    wait_reason: u32,
+    switches: u32,
+}
+
+/// Per pid: (handle count, threads), from one `SystemProcessInformation` call.
+fn system_threads() -> std::collections::BTreeMap<u32, (u32, Vec<ThreadSample>)> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    let mut out = std::collections::BTreeMap::new();
+    let mut buf: Vec<u64> = vec![0; 1 << 17];
+    loop {
+        let mut ret = 0u32;
+        let st = unsafe {
+            NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut ret)
+        };
+        if st == 0xC000_0004u32 as i32 && buf.len() < (1 << 24) {
+            // STATUS_INFO_LENGTH_MISMATCH
+            buf = vec![0; (ret as usize / 8 + 4096).max(buf.len() * 2)];
+            continue;
+        }
+        if st < 0 {
+            return out;
+        }
+        break;
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), buf.len() * 8) };
+    let rd32 = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    let rd64 = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
+    let mut off = 0usize;
+    loop {
+        if off + 0x100 > bytes.len() {
+            break;
+        }
+        let next = rd32(off) as usize;
+        let n = rd32(off + 4) as usize;
+        let pid = rd64(off + 0x50) as u32;
+        let handles = rd32(off + 0x60);
+        let mut threads = Vec::new();
+        for t in 0..n {
+            let o = off + 0x100 + t * 0x50;
+            if o + 0x50 > bytes.len() {
+                break;
+            }
+            threads.push(ThreadSample {
+                tid: rd64(o + 48) as u32,
+                create: rd64(o + 16) as i64,
+                cpu: rd64(o) as i64 + rd64(o + 8) as i64,
+                switches: rd32(o + 64),
+                state: rd32(o + 68),
+                wait_reason: rd32(o + 72),
+            });
+        }
+        out.insert(pid, (handles, threads));
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    out
+}
+
+const THREAD_STATES: [&str; 10] = [
+    "Initialized",
+    "Ready",
+    "Running",
+    "Standby",
+    "Terminated",
+    "Waiting",
+    "Transition",
+    "DeferredReady",
+    "GateWait",
+    "WaitingForProcessInSwap",
+];
+const WAIT_REASONS: [&str; 43] = [
+    "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended", "UserRequest", "WrExecutive",
+    "WrFreePage", "WrPageIn", "WrPoolAllocation", "WrDelayExecution", "WrSuspended", "WrUserRequest", "WrEventPair",
+    "WrQueue", "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut", "WrRendezvous", "WrKeyedEvent",
+    "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack", "WrKernel", "WrResource", "WrPushLock",
+    "WrMutex", "WrQuantumEnd", "WrDispatchInt", "WrPreempted", "WrYieldExecution", "WrFastMutex", "WrGuardedMutex",
+    "WrRundown", "WrAlertByThreadId", "WrDeferredPreempt", "WrPhysicalFault", "WrIoRing", "WrMdlCache", "WrRcu",
+];
+
+fn thread_state_name(t: &ThreadSample) -> String {
+    let st = THREAD_STATES.get(t.state as usize).map(|s| s.to_string()).unwrap_or_else(|| format!("state{}", t.state));
+    if t.state == 5 {
+        let r = WAIT_REASONS
+            .get(t.wait_reason as usize)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("reason{}", t.wait_reason));
+        format!("{st}:{r}")
+    } else {
+        st
+    }
+}
+
+/// The thread lines of one process: histogram, main thread, busy threads.
+fn thread_lines(before: Option<&(u32, Vec<ThreadSample>)>, after: Option<&(u32, Vec<ThreadSample>)>) -> Vec<String> {
+    let Some((handles, threads)) = after.or(before) else {
+        return vec!["not in SystemProcessInformation".to_string()];
+    };
+    let mut hist = std::collections::BTreeMap::<String, u32>::new();
+    for t in threads {
+        *hist.entry(thread_state_name(t)).or_default() += 1;
+    }
+    let mut lines = vec![format!(
+        "{} thread(s), {} handle(s){}: {}",
+        threads.len(),
+        handles,
+        if after.is_none() { " (gone after the sample)" } else { "" },
+        hist.iter().map(|(k, v)| format!("{k} x{v}")).collect::<Vec<_>>().join(", ")
+    )];
+    if let Some(m) = threads.iter().min_by_key(|t| t.create) {
+        lines.push(format!(
+            "oldest (main) thread {}: {}, CPU {} ms in all, {} context switches",
+            m.tid,
+            thread_state_name(m),
+            m.cpu / 10_000,
+            m.switches
+        ));
+    }
+    if let (Some((_, b)), Some((_, a))) = (before, after) {
+        let mut busy: Vec<String> = a
+            .iter()
+            .filter_map(|t| {
+                let p = b.iter().find(|x| x.tid == t.tid)?;
+                let d = (t.cpu - p.cpu) / 10_000;
+                let sw = t.switches.wrapping_sub(p.switches);
+                (d > 0 || sw > 0).then(|| format!("{} {} +{} ms +{} sw", t.tid, thread_state_name(t), d, sw))
+            })
+            .collect();
+        let n = busy.len();
+        busy.truncate(12);
+        lines.push(format!("ran during the sample: {n}{}{}", if n > 0 { ": " } else { "" }, busy.join("; ")));
+    }
+    lines
+}
+
+/// The process object of `pid`: open error, signaled / exit code,
+/// `ProcessExtendedBasicInformation` flags.
+fn proc_status(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return format!("cannot open: {}", std::io::Error::last_os_error());
+    }
+    let signaled = unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+    let mut code = 0u32;
+    let code_ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+    // PROCESS_EXTENDED_BASIC_INFORMATION (x64): Size, PROCESS_BASIC_INFORMATION (48 bytes), Flags.
+    let mut info = [0u64; 8];
+    info[0] = 64;
+    let mut ret = 0u32;
+    let st = unsafe { NtQueryInformationProcess(h, 0, info.as_mut_ptr().cast(), 64, &mut ret) };
+    unsafe { CloseHandle(h) };
+    let mut s = format!(
+        "{}, exit code {}",
+        if signaled { "SIGNALED (exited)" } else { "not signaled" },
+        if !code_ok {
+            "?".to_string()
+        } else if code == 259 {
+            "STILL_ACTIVE".to_string()
+        } else {
+            format!("{code:#x}")
+        }
+    );
+    if st >= 0 && ret >= 60 {
+        let flags = info[7] as u32;
+        let names = [
+            (0, "protected"),
+            (1, "wow64"),
+            (2, "DELETING"),
+            (3, "cross-session"),
+            (4, "FROZEN"),
+            (5, "background"),
+            (6, "strongly-named"),
+            (7, "secure"),
+            (8, "subsystem"),
+        ];
+        let set: Vec<&str> = names.iter().filter(|(b, _)| flags & (1 << b) != 0).map(|(_, n)| *n).collect();
+        let _ = write!(s, ", flags {:#x} [{}]", flags, set.join(" "));
+    } else {
+        let _ = write!(s, ", extended info: status {st:#x}");
+    }
+    s
+}
+
 /// A minidump of `pid` into `path` (bytes written).
 fn write_dump(pid: u32, path: &Path) -> Result<u64, String> {
     use std::os::windows::io::AsRawHandle;
@@ -155,6 +374,49 @@ fn write_dump(pid: u32, path: &Path) -> Result<u64, String> {
         | MiniDumpWithThreadInfo;
     let ok = unsafe {
         MiniDumpWriteDump(h, pid, file.as_raw_handle() as _, ty, std::ptr::null(), std::ptr::null(), std::ptr::null())
+    } != 0;
+    let err = std::io::Error::last_os_error();
+    unsafe { CloseHandle(h) };
+    drop(file);
+    if !ok {
+        let _ = fs::remove_file(path);
+        return Err(format!("MiniDumpWriteDump pid {pid}: {err}"));
+    }
+    Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+}
+
+/// `write_dump`, then (SR-O1, 2026-10-04: the first natural hang's dumps all
+/// failed with ERROR_PARTIAL_COPY) a stacks-only `MiniDumpNormal` retry.
+fn write_dump_retry(pid: u32, path: &Path) -> Result<(String, u64), String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match write_dump(pid, path) {
+        Ok(n) => Ok((name, n)),
+        Err(e) => {
+            let small = path.with_extension("normal.dmp");
+            let sname = small.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match write_dump_normal(pid, &small) {
+                Ok(n) => Ok((format!("{sname} (MiniDumpNormal; the full dump failed: {e})"), n)),
+                Err(e2) => Err(format!("{e}; MiniDumpNormal: {e2}")),
+            }
+        }
+    }
+}
+
+fn write_dump_normal(pid: u32, path: &Path) -> Result<u64, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWriteDump};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if h.is_null() {
+        return Err(format!("open pid {pid}: {}", std::io::Error::last_os_error()));
+    }
+    let file = fs::File::create(path).map_err(|e| {
+        unsafe { CloseHandle(h) };
+        format!("create {}: {e}", path.display())
+    })?;
+    let ok = unsafe {
+        MiniDumpWriteDump(h, pid, file.as_raw_handle() as _, MiniDumpNormal, std::ptr::null(), std::ptr::null(), std::ptr::null())
     } != 0;
     let err = std::io::Error::last_os_error();
     unsafe { CloseHandle(h) };
@@ -241,9 +503,12 @@ pub fn capture(
     let _ = fs::create_dir_all(dir);
     let entries = updater::process_entries();
     let threads = thread_counts();
+    let status: Vec<String> = pids.iter().map(|p| proc_status(*p)).collect();
+    let sys_before = system_threads();
     let before: Vec<Option<u64>> = pids.iter().map(|p| cpu_time(*p)).collect();
     let windows = windows_of(pids);
     std::thread::sleep(CPU_SAMPLE);
+    let sys_after = system_threads();
     let mut procs = Vec::new();
     // The browser (and launcher) first: content processes last, within the budget.
     let mut order: Vec<usize> = (0..pids.len()).collect();
@@ -273,9 +538,24 @@ pub fn capture(
         let dump = if t0.elapsed() >= DUMP_BUDGET {
             Err(format!("skipped: the capture took {} s already", t0.elapsed().as_secs()))
         } else {
-            write_dump(pid, &dir.join(&name)).map(|n| (name, n))
+            write_dump_retry(pid, &dir.join(&name))
         };
-        procs.push(HangProc { pid, ppid, image, kind, threads: threads.get(&pid).copied().unwrap_or(0), cpu_ms, dump });
+        let thread_states = thread_lines(sys_before.get(&pid), sys_after.get(&pid));
+        procs.push(HangProc {
+            pid,
+            ppid,
+            image,
+            kind,
+            threads: threads.get(&pid).copied().unwrap_or(0),
+            cpu_ms,
+            dump,
+            status: status[i].clone(),
+            status_end: String::new(),
+            thread_states,
+        });
+    }
+    for p in procs.iter_mut() {
+        p.status_end = proc_status(p.pid);
     }
     let text = fs::read(console).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -358,6 +638,10 @@ impl HangCapture {
                 p.cpu_ms.map(|c| format!("{c} ms")).unwrap_or_else(|| "?".to_string()),
                 dump
             );
+            let _ = writeln!(s, "    process: {}; after the dumps: {}", p.status, p.status_end);
+            for l in &p.thread_states {
+                let _ = writeln!(s, "    threads: {l}");
+            }
         }
         let _ = writeln!(
             s,

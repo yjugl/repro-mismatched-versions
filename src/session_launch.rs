@@ -6,7 +6,7 @@
 //! line (one tab each), waits until it has settled (every expected marker
 //! request arrived, or 20 s), and ends it:
 //! - `Clean`: `WM_CLOSE` to each visible `MozillaWindowClass` window (the
-//!   last-window close = quit, a real clean shutdown), wait 30 s for the exit;
+//!   last-window close = quit, a real clean shutdown), wait 45 s for the exit (SR-O1);
 //! - `KillAfterWrite`: wait until `sessionstore-backups/recovery.jsonlz4` was
 //!   written after the start (holding the URLs), then kill the tree (a crash,
 //!   as far as session restore can tell: no `final-state-write-complete`);
@@ -36,8 +36,13 @@ pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// during startup, before that write, hung in shutdown in the first SR-B2
 /// run: `profile-before-change` reached, no exit in 30 s).
 pub(crate) const CLOSE_AFTER_WRITE: Duration = Duration::from_secs(2);
-/// `Clean`: wait for the exit after `WM_CLOSE`, then kill.
-pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `Clean`: wait for the exit after `WM_CLOSE`, then kill. SR-O1
+/// (2026-10-04): 45 s, was 30 s; the natural "hangs" end by themselves with
+/// exit 0 about 30 s after `WM_CLOSE`, so a 30 s kill landed on their exit.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
+/// SR-O1: `hang::capture` of a `Clean` launch still running this long after
+/// `WM_CLOSE` (normal exits take < 10 s); the kill stays at `CLOSE_TIMEOUT`.
+pub(crate) const HANG_CAPTURE_AFTER: Duration = Duration::from_secs(15);
 /// `Clean`: re-post `WM_CLOSE` if a window is still there after this.
 pub(crate) const CLOSE_REPOST: Duration = Duration::from_secs(10);
 /// `Clean`: no browser window this long after settling: give up (kill).
@@ -123,7 +128,7 @@ pub enum SessionExit {
     KillAfterWrite,
     Wait(Duration),
     /// SR-O17 `close<secs>`: kept open, then `WM_CLOSE` `secs` after the
-    /// launch's start (once settled), then as `Clean` (30 s exit wait,
+    /// launch's start (once settled), then as `Clean` (45 s exit wait,
     /// CLEAN-THEN-KILLED): a user who keeps the window open and closes it.
     CloseAfter(Duration),
 }
@@ -1752,13 +1757,17 @@ fn drive(
                     None => {}
                     Some(at) => {
                         let since = now.duration_since(at);
-                        if since >= CLOSE_TIMEOUT {
-                            clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
-                            // SR-O1: the hung tree's state, before the kill; the
-                            // CLEAN-THEN-KILLED rule after it (on a slow host the
-                            // final write can land during the capture).
+                        if since >= HANG_CAPTURE_AFTER && hang.is_none() {
+                            // SR-O1: the slow tree's state, HANG_CAPTURE_AFTER after
+                            // WM_CLOSE (no kill: the natural cases exit by themselves
+                            // ~30 s after WM_CLOSE).
                             let dir = console.with_file_name(format!("hang-{label}"));
                             hang = Some(crate::hang::capture(&label, &pids, profile, &console, &dir, ms(now), since));
+                        }
+                        if since >= CLOSE_TIMEOUT {
+                            clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
+                            // The CLEAN-THEN-KILLED rule at the kill (on a slow host
+                            // the final write can land late).
                             final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {

@@ -442,7 +442,7 @@ building blocks.
   (`updater::marker_hits`, path `/bug1681745-repro/session/<run>/<i>`, page
   title `seed <i>`) or 20 s. `SessionExit::Clean` = `WM_CLOSE` to the
   `MozillaWindowClass` windows 2 s after the first `recovery.jsonlz4` write
-  (a close during startup hung in shutdown), 30 s for the exit;
+  (a close during startup hung in shutdown), 45 s for the exit (SR-O1: was 30 s);
   `KillAfterWrite` = `kill_tree` once `recovery.jsonlz4` holds the URLs;
   `Wait(d)`. `SESSION_USER_JS` (appended to `user.js`: 2 s save interval also
   when idle, `restore_on_demand` off, no close/quit prompts, chrome console +
@@ -531,15 +531,17 @@ building blocks.
   restarts). Install paths are made absolute (`--relaunch work/<run>`).
 - **`hang.rs`** — SR-O1: `capture` (called by `session_launch::drive` and
   `stray_session::end_stray` when a `Clean` / `close` launch is still
-  running 30 s after `WM_CLOSE`, just before the kill; the CLEAN-THEN-KILLED
-  rule is checked after it, since a slow host can land the final write
-  during the capture): every process of the tree (kind from the command
-  line, threads, CPU used over 1 s), every top-level window (hidden ones
+  running 15 s after `WM_CLOSE` (`HANG_CAPTURE_AFTER`; normal exits take
+  < 10 s), without killing it: the kill stays at `CLOSE_TIMEOUT` = 45 s and
+  the CLEAN-THEN-KILLED rule is checked at the kill): every process of the
+  tree (kind from the command line, threads, CPU used over 1 s; the process
+  object: signaled / exit code / `DELETING` flag, and its threads' states
+  and wait reasons from `SystemProcessInformation`), every top-level window (hidden ones
   too), `sessionCheckpoints.json` (CrashMonitor's topics in order: the last
   shutdown phase reached), the console's shutdown warnings and tail, and a
   minidump per process (`MiniDumpWriteDump`, stacks + data segments +
   referenced memory + handles; browser and launcher first, no new dump
-  after 20 s) into `<run>/hang-<label>/` (`hang-stray/`), `hang.txt`, a
+  after 20 s; a `MiniDumpNormal` retry) into `<run>/hang-<label>/` (`hang-stray/`), `hang.txt`, a
   `hang capture (SR-O1):` line in the launch's report. Reading a dump (by
   hand, the harness contacts no symbol server): `cdb -z <dmp> -y
   "srv*<cache>*https://symbols.mozilla.org/;srv*<cache>*https://msdl.microsoft.com/download/symbols"
@@ -547,6 +549,13 @@ building blocks.
   the first time); the nsTerminator phase table is `x
   xul!*sShutdownSteps*` then `dd <address> L14` (phase / ticks pairs, -1 =
   not reached) and `gHeartbeat` x 100 ms = time in the current phase.
+  SR-O1 result: the natural "hangs" (~1 % of visible clean exits) are a
+  30 s Glean stall in `XPCOMShutdown`: FOG's shutdown blocks the main thread
+  in `glean_core::uploader_shutdown` (`recv_timeout(30 s)`) while the
+  `glean.upload` thread waits in `viaduct::Client::send_sync` for a
+  viaduct-necko upload that needs the main thread; Firefox then exits 0 by
+  itself ~30.5 s after `WM_CLOSE`, the ping left in
+  `datareporting/glean/pending_pings/`.
 - **`session_seq.rs`** — SR-B3: `seed_profile` (fresh session profile,
   `prefs.js` before the first launch: `browser.startup.page` and FROM's
   `homepage_override.mstone` / `.buildID` so a later URL-less launch does not
@@ -570,7 +579,7 @@ building blocks.
   lose `lastSessionState` and the seeded `_closedTabs` / `_closedWindows` /
   `closedGroups` / `savedGroups` tabs; re-encoded, mtime kept, re-read to
   check). `session_launch`'s `final_write_then_killed` (CLEAN-THEN-KILLED:
-  a `Clean` exit killed 30 s after `WM_CLOSE` with `sessionstore.jsonlz4`
+  a `Clean` exit killed 45 s (was 30 s) after `WM_CLOSE` with `sessionstore.jsonlz4`
   and a complete `sessionCheckpoints.json` from this launch) counts as clean
   (`clean_exit_ok`) for the seed. SR-O14 `+pref=<NAME>=<VALUE>` (`SeqStep.prefs`, `parse_step_pref`,
   written by `set_pref_line` before the launch, kept). SR-O9 `+purge` (`StepMod::Purge`,
@@ -614,7 +623,7 @@ building blocks.
   write from 20 s, 30 s timeout; SR5-run `--stray-write-any`,
   `set_write_any`: the first write whatever it holds, for a carried
   session without the seed), then kills the tree or `WM_CLOSE`s its
-  browser windows 2 s later (30 s exit wait; SR-O11: killed at 30 s after
+  browser windows 2 s later (45 s exit wait, SR-O1; SR-O11: killed at 45 s after
   a complete final write = CLEAN-THEN-KILLED, `final_write_then_killed` by
   `session_launch::final_write_done_since`, the SR-C1 rule, and
   `clean_exit_ok`; SR-O15: a Troubleshoot Mode restart followed by the
@@ -860,7 +869,7 @@ work/relaunch-probe/           --relaunch profile copy
 work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), profile-<i>-<exit>/,
                                console-<i>-<exit>.txt, session-launch.txt, environment.txt
                                (any run dir: hang-<label>/ = SR-O1 capture of a launch still
-                               running 30 s after WM_CLOSE: hang.txt + one minidump per process)
+                               running 15 s after WM_CLOSE: hang.txt + one minidump per process)
 work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first free): install/ (the
                                last step's tree), ffprofile/, seed/ + step<N>/ (session files, prefs.js,
                                sessionCheckpoints.json, compatibility.ini, xulstore.json), console-*.txt,

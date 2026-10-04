@@ -1401,7 +1401,7 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           place); exit = clean, kill, wait<secs>, close<secs>
                           (SR-O17: kept open, WM_CLOSE that long after the
                           start, then as clean) (a clean exit
-                          killed 30 s after WM_CLOSE but after a complete final
+                          killed 45 s after WM_CLOSE but after a complete final
                           write is CLEAN-THEN-KILLED, accepted as clean); mods:
                           +headless (kill / wait only), +allow-downgrade,
                           +nopage (SR-C1: browser.startup.page = 1 written into

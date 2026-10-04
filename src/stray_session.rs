@@ -22,7 +22,7 @@ use crate::session::{self, SEED_PATH_PREFIX};
 use crate::launch_tree::{Follow, FollowRecord};
 use crate::session_launch::{
     ensure_session_user_js, final_write_complete_since, final_write_done_since, processes_in, seeded_in, written_since, SessionHit,
-    StartupProgress, WindowGeometry, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
+    StartupProgress, WindowGeometry, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, HANG_CAPTURE_AFTER, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
     TROUBLESHOOT_TITLE,
 };
 use crate::updater;
@@ -547,11 +547,13 @@ pub fn end_stray(
                     None => {}
                     Some(at) => {
                         let since = now.duration_since(at);
+                        if since >= HANG_CAPTURE_AFTER && hang.is_none() {
+                            // SR-O1: the slow tree's state (as session_launch).
+                            hang = Some(crate::hang::capture("stray", &pids, profile, console, &run_dir.join("hang-stray"), ms(now), since));
+                        }
                         if since >= CLOSE_TIMEOUT {
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
-                            // SR-O1: the hung tree's state, before the kill; the
-                            // CLEAN-THEN-KILLED rule after it (as session_launch).
-                            hang = Some(crate::hang::capture("stray", &pids, profile, console, &run_dir.join("hang-stray"), ms(now), since));
+                            // The CLEAN-THEN-KILLED rule at the kill (as session_launch).
                             final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
                         } else if since >= CLOSE_REPOST && !close_reposted && !browser.is_empty() {
