@@ -3114,6 +3114,7 @@ pub fn relaunch_on_profile_ui(
     }
 
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
+    ensure_glean_pref(profile_dir)?; // SR-O21 (also an older run's profile)
     // SR-O15: `--startup-crashes` planted, and what the start's startup-crash
     // check will read (stamp_before is read above, unchanged by the planting).
     let follow_pre = crate::launch_tree::Follow::prepare(profile_dir);
@@ -3754,7 +3755,60 @@ user_pref("datareporting.policy.dataSubmissionEnabled", false);
 
 fn write_harness_user_js(profile_dir: &Path) -> Result<(), String> {
     fs::write(profile_dir.join("user.js"), HARNESS_USER_JS)
-        .map_err(|e| format!("write user.js: {e}"))
+        .map_err(|e| format!("write user.js: {e}"))?;
+    ensure_glean_pref(profile_dir)
+}
+
+/// SR-O21: FOG's test pref. At -1 its uploader fakes a 200 for every ping
+/// before any request (`viaduct_uploader.rs`, after the `FOG_TooLateToSend`
+/// check) and keeps recording on (`init/mod.rs`), so no Glean ping reaches
+/// Mozilla's servers and SR-O20's 30 s shutdown stall (a doomed upload left
+/// uncompleted by viaduct-necko) cannot happen. `datareporting.policy.
+/// dataSubmissionEnabled` (`HARNESS_USER_JS`) only gates legacy telemetry.
+pub const GLEAN_PORT_PREF: &str = "telemetry.fog.test.localhost_port";
+
+/// SR-O21 `--glean-upload`: keep FOG's real uploads (the pref written at its
+/// default 0, overriding a -1 that `prefs.js` kept from an earlier launch).
+static GLEAN_UPLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_glean_upload() {
+    GLEAN_UPLOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn glean_upload() -> bool {
+    GLEAN_UPLOAD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The `user.js` line for `GLEAN_PORT_PREF`.
+pub fn glean_pref_line() -> String {
+    format!("user_pref(\"{GLEAN_PORT_PREF}\", {});", if glean_upload() { 0 } else { -1 })
+}
+
+/// SR-O21: make `profile/user.js` carry `glean_pref_line()` (any other line
+/// for the pref dropped, the file rewritten only if that changes it). Called
+/// for every harness profile (`write_harness_user_js`), every session
+/// launch's profile (`session_launch::ensure_session_user_js`, so carried
+/// and copied profiles of older runs too) and every relaunch.
+pub fn ensure_glean_pref(profile: &Path) -> Result<(), String> {
+    let path = profile.join("user.js");
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let want = glean_pref_line();
+    let needle = format!("\"{GLEAN_PORT_PREF}\"");
+    let mut js = String::with_capacity(old.len() + want.len() + 2);
+    for line in old.split_inclusive('\n') {
+        if !line.contains(&needle) {
+            js.push_str(line);
+        }
+    }
+    if !js.is_empty() && !js.ends_with('\n') {
+        js.push_str("\r\n");
+    }
+    js.push_str(&want);
+    js.push_str("\r\n");
+    if js == old {
+        return Ok(());
+    }
+    fs::write(&path, js).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn firefox_command(firefox: &Path, install_dir: &Path, profile_dir: &Path) -> Command {

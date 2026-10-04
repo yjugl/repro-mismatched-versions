@@ -405,7 +405,8 @@ building blocks.
   version resource, `TokenElevation`, `sc.exe query MozillaMaintenance`,
   staging, updater path/sha256/stock-or-custom; each piece "unknown" on
   failure). `main.rs` prints its one-line `summary()` at the start of a run
-  and re-probes to write `environment.txt` into every attempt.
+  and re-probes to write `environment.txt` into every attempt (SR-O21: plus
+  the Glean upload mode, `faked` / `real`).
 - **`scanner.rs`** — G15 `--scanner <ms>` (G17: `ScanSpec` share mode +
   err-32 retry): `Scanner::start` / `set_updater`
   / `finish` -> `ScannerInfo` (every open with its Win32 result and hold
@@ -447,7 +448,8 @@ building blocks.
   `Wait(d)`. `SESSION_USER_JS` (appended to `user.js`: 2 s save interval also
   when idle, `restore_on_demand` off, no close/quit prompts, chrome console +
   SessionStore debug log on stdout, first-run pages off) never holds a pref
-  under test. Console in `<profile's parent>/console-<label>.txt`.
+  under test; `ensure_session_user_js` also runs SR-O21's
+  `updater::ensure_glean_pref`. Console in `<profile's parent>/console-<label>.txt`.
   `--session-launch` (`session_launch_test`) is the acceptance driver.
   SR-B3: `expect` (the URLs whose hits settle the launch, a seed's for a
   URL-less launch; once settled without them, `Clean` / `KillAfterWrite` act
@@ -731,7 +733,15 @@ building blocks.
   image is under `work/<run>\` (`reap_processes_in`: kept stray, content
   processes, updater; 10 s), retries 10 s and names survivors (O6). The
   callback is forwarded `--headless --new-instance --profile <run>/cbprofile`
-  (or `ffprofile` with `--callback-profile same`) so it never touches the developer's real profiles. Downgrade additions:
+  (or `ffprofile` with `--callback-profile same`) so it never touches the developer's real profiles.
+  Every harness profile's `user.js` (`HARNESS_USER_JS`: no update, no
+  restart / login registration, no default-browser check, no legacy
+  telemetry) also gets SR-O21's `telemetry.fog.test.localhost_port = -1`
+  (`ensure_glean_pref`, also before every session launch and relaunch, so
+  on older runs' profiles): FOG fakes every Glean upload, no request to
+  Mozilla, and SR-O20's 30 s shutdown stall cannot happen; `--glean-upload`
+  writes 0 instead (real uploads, the stall back). Crash pings sent by
+  `crashreporter.exe` are not covered (SR-O22). Downgrade additions:
   `StampWatch` (when the stray stamped the profile, i.e. `compatibility.ini`
   appeared or, SR-D1 on a seeded profile, its stamp / mtime changed; O11: also the
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in

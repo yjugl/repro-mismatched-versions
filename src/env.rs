@@ -119,8 +119,9 @@ impl Environment {
             )
         };
         format!(
-            "Environment: Defender RTP={} ({}), elevated={}, MozillaMaintenance={}, {updater}",
+            "Environment: Defender RTP={} ({}), elevated={}, MozillaMaintenance={}, {updater}, Glean upload={}",
             self.defender_rtp, self.defender_mode, self.elevated, self.maintenance_service,
+            if crate::updater::glean_upload() { "real" } else { "faked" },
         )
     }
 
@@ -135,7 +136,8 @@ impl Environment {
              updater:                    {}\n\
              updater path:               {}\n\
              updater sha256:             {}\n\
-             updater version resource:   {}\n",
+             updater version resource:   {}\n\
+             Glean ping upload:          {}\n",
             self.when,
             self.defender_rtp,
             self.defender_mode,
@@ -146,6 +148,7 @@ impl Environment {
             self.updater_path,
             self.updater_sha256,
             self.updater_version,
+            glean_upload_text(),
         )
     }
 
@@ -225,5 +228,15 @@ fn is_elevated() -> Option<bool> {
         );
         CloseHandle(token);
         (ok != 0).then_some(elev.TokenIsElevated != 0)
+    }
+}
+
+/// SR-O21: how harness-launched Firefox uploads Glean pings.
+fn glean_upload_text() -> String {
+    let line = crate::updater::glean_pref_line();
+    if crate::updater::glean_upload() {
+        format!("real (--glean-upload; user.js {line})")
+    } else {
+        format!("faked by FOG, no request (user.js {line})")
     }
 }

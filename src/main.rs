@@ -1255,6 +1255,12 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           (updater + --hold only): an injected, race-free
                           failure. With --pause-at only together with
                           --probe-open / --hold-at-trigger.
+    --glean-upload        (SR-O21) Let harness-launched Firefox upload its Glean
+                          pings to Mozilla's servers (real behaviour; needed to
+                          see SR-O20's 30 s shutdown stall). By default every
+                          harness profile's user.js has
+                          telemetry.fog.test.localhost_port = -1 (FOG fakes
+                          each upload, no request); with this flag it is 0.
     --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
                           AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
                           against <RUN>/install, then stop. Read-only.
@@ -5453,6 +5459,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--relaunch-check" => cfg.relaunch_check = true,
             "--drop-window-geometry" => session_launch::set_drop_window_geometry(),
+            "--glean-upload" => updater::set_glean_upload(),
             "--seed-pad" => {
                 let v = next_val(&mut args, "--seed-pad")?;
                 session_seq::set_seed_pad(session_seq::SeedPad::parse(&v)?);

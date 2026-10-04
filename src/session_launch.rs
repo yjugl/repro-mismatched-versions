@@ -87,18 +87,20 @@ user_pref(\"startup.homepage_welcome_url.additional\", \"\");\r\n\
 user_pref(\"datareporting.policy.firstRunURL\", \"\");\r\n\
 user_pref(\"termsofuse.bypassNotification\", true);\r\n";
 
-/// Append `SESSION_USER_JS` to `profile/user.js` unless it is there already.
+/// Append `SESSION_USER_JS` to `profile/user.js` unless it is there already,
+/// then SR-O21's Glean pref (`updater::ensure_glean_pref`, also on a profile
+/// whose `SESSION_USER_JS` predates it).
 pub fn ensure_session_user_js(profile: &Path) -> Result<(), String> {
     let path = profile.join("user.js");
     let mut js = fs::read_to_string(&path).unwrap_or_default();
-    if js.contains(SESSION_USER_JS_HEAD) {
-        return Ok(());
+    if !js.contains(SESSION_USER_JS_HEAD) {
+        if !js.is_empty() && !js.ends_with('\n') {
+            js.push_str("\r\n");
+        }
+        js.push_str(SESSION_USER_JS);
+        fs::write(&path, js).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
-    if !js.is_empty() && !js.ends_with('\n') {
-        js.push_str("\r\n");
-    }
-    js.push_str(SESSION_USER_JS);
-    fs::write(&path, js).map_err(|e| format!("write {}: {e}", path.display()))
+    updater::ensure_glean_pref(profile)
 }
 
 /// The pref names `SESSION_USER_JS` sets.
