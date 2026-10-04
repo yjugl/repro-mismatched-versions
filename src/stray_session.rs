@@ -22,7 +22,7 @@ use crate::session::{self, SEED_PATH_PREFIX};
 use crate::launch_tree::{Follow, FollowRecord};
 use crate::session_launch::{
     ensure_session_user_js, final_write_complete_since, final_write_done_since, processes_in, seeded_in, written_since, SessionHit,
-    StartupProgress, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
+    StartupProgress, WindowGeometry, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
     TROUBLESHOOT_TITLE,
 };
 use crate::updater;
@@ -71,6 +71,7 @@ impl StrayEnd {
 /// added to the profile's `user.js` (already there on a seeded profile).
 pub fn stray_session_command(firefox: &Path, install: &Path, profile: &Path, visible: bool, console: &Path) -> Result<Command, String> {
     ensure_session_user_js(profile)?;
+    *GEOMETRY_AT_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowGeometry::read(profile));
     let out = fs::File::create(console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
     let mut cmd = Command::new(firefox);
@@ -83,6 +84,10 @@ pub fn stray_session_command(firefox: &Path, install: &Path, profile: &Path, vis
         .stderr(Stdio::from(err));
     Ok(cmd)
 }
+
+/// SR-O18: the `main-window` entry the stray read, taken when its command
+/// is built (just before the spawn), picked up by `end_stray`.
+static GEOMETRY_AT_SPAWN: std::sync::Mutex<Option<WindowGeometry>> = std::sync::Mutex::new(None);
 
 /// The session file names of a profile (`sessionstore.jsonlz4`,
 /// `sessionstore-backups/*`), taken before the stray's launch: a name absent
@@ -210,6 +215,8 @@ pub struct StraySession {
     /// SR-O8: how far SessionStore's startup got (STALLED: no `initSession`
     /// before the harness's `WM_CLOSE` / kill, SR-O5).
     pub startup: StartupProgress,
+    /// SR-O18: the profile's `xulstore.json` `main-window` entry at the spawn.
+    pub geometry: WindowGeometry,
     /// SR-O15: the stray followed across a Troubleshoot Mode restart
     /// (`launch_tree::Follow`: prediction, restart processes, the prompt
     /// closed = quit; headless: ended after the predicted restart).
@@ -375,6 +382,7 @@ impl StraySession {
             let _ = writeln!(s, "    +{} ms {} ({})", h.ms, h.path, h.owner);
         }
         let _ = writeln!(s, "  {}", self.startup.render());
+        let _ = writeln!(s, "  {}", self.geometry.render());
         s.push_str(&self.follow.render());
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
@@ -656,6 +664,7 @@ pub fn end_stray(
         drained,
         copied,
         startup,
+        geometry: GEOMETRY_AT_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default(),
         follow,
     }
 }

@@ -1075,11 +1075,19 @@ impl StepVerdict {
 }
 
 /// Copy the profile's session files, `prefs.js` (and `Invalidprefs.js`),
-/// `sessionCheckpoints.json` and `compatibility.ini` to `dst` (mtimes kept by
-/// `CopyFileEx`). Returns the relative paths copied.
+/// `sessionCheckpoints.json`, `compatibility.ini` and (SR-O18)
+/// `xulstore.json` (the `main-window` entry the next launch reads) to `dst`
+/// (mtimes kept by `CopyFileEx`). Returns the relative paths copied.
 pub fn copy_session_files(profile: &Path, dst: &Path) -> Result<Vec<String>, String> {
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
-    let mut rels: Vec<String> = ["sessionstore.jsonlz4", "prefs.js", "Invalidprefs.js", "sessionCheckpoints.json", "compatibility.ini"]
+    let mut rels: Vec<String> = [
+        "sessionstore.jsonlz4",
+        "prefs.js",
+        "Invalidprefs.js",
+        "sessionCheckpoints.json",
+        "compatibility.ini",
+        "xulstore.json",
+    ]
         .iter()
         .map(|s| s.to_string())
         .collect();

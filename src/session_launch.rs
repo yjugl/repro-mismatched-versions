@@ -227,6 +227,8 @@ pub struct SessionLaunch {
     /// SR2-run `--drop-window-geometry`: the `main-window` entry removed from
     /// the profile's `xulstore.json` before the launch (its JSON), if any.
     pub dropped_geometry: Option<String>,
+    /// SR-O18: the `main-window` entry the launch read (after any drop).
+    pub geometry: WindowGeometry,
     /// SR-O9: whether the startup cache was purged (`CachePurge`).
     pub cache: CachePurge,
     /// SR-O8: how far SessionStore's startup got (`StartupProgress`; STALLED).
@@ -423,6 +425,7 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         if let Some(g) = &self.dropped_geometry {
             let _ = writeln!(s, "  xulstore.json main-window removed before the launch (--drop-window-geometry): {g}");
         }
+        let _ = writeln!(s, "  {}", self.geometry.render());
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
             let _ = writeln!(s, "  message boxes (closed): {}", self.dialogs.join("; "));
@@ -811,6 +814,42 @@ pub fn drop_main_window(profile: &Path) -> Result<Option<String>, String> {
     Ok(Some(removed.to_string()))
 }
 
+/// SR-O18: the `main-window` entry of `browser.xhtml` in a profile's
+/// `xulstore.json` as a launch is about to read it (after
+/// `--drop-window-geometry`). Sized = `width` and `height` both non-empty:
+/// `BrowserGlue._earlyBlankFirstPaint` (140-157 alike) then shows the early
+/// blank window (`browser.startup.blankWindow`, default on), the SR-O5 stall
+/// trigger; without them ("the clean profile case") it shows none.
+#[derive(Clone, Debug, Default)]
+pub struct WindowGeometry {
+    /// `xulstore.json` exists and parses.
+    pub file: bool,
+    /// The entry's JSON, if any.
+    pub entry: Option<String>,
+    pub sized: bool,
+}
+
+impl WindowGeometry {
+    pub fn read(profile: &Path) -> WindowGeometry {
+        let Ok(bytes) = fs::read(profile.join("xulstore.json")) else { return WindowGeometry::default() };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return WindowGeometry::default() };
+        let entry = v.get("chrome://browser/content/browser.xhtml").and_then(|d| d.get("main-window"));
+        let attr = |k: &str| entry.and_then(|e| e.get(k)).and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty());
+        WindowGeometry { file: true, entry: entry.map(|e| e.to_string()), sized: attr("width") && attr("height") }
+    }
+
+    pub fn render(&self) -> String {
+        match (&self.entry, self.file) {
+            (Some(e), _) if self.sized => {
+                format!("xulstore.json main-window at the spawn (SR-O18): {e}: sized (early blank window, unless browser.startup.blankWindow is off)")
+            }
+            (Some(e), _) => format!("xulstore.json main-window at the spawn (SR-O18): {e}: not sized (no early blank window)"),
+            (None, true) => "xulstore.json main-window at the spawn (SR-O18): none (no early blank window)".to_string(),
+            (None, false) => "xulstore.json main-window at the spawn (SR-O18): no xulstore.json (no early blank window)".to_string(),
+        }
+    }
+}
+
 /// SR6b-run: a hook run once just before the next `session_launch`'s spawn,
 /// after the harness's own profile edits (`user.js`, `xulstore.json`, the
 /// console file): `--session-seq`'s per-step filler level (`+free=` /
@@ -957,6 +996,7 @@ pub fn session_launch(
     ensure_session_user_js(profile)?;
     let dropped_geometry =
         if DROP_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed) { drop_main_window(profile)? } else { None };
+    let geometry = WindowGeometry::read(profile);
     let console = console_dir(profile).join(format!("console-{label}.txt"));
     let out = fs::File::create(&console).map_err(|e| format!("create {}: {e}", console.display()))?;
     let err = out.try_clone().map_err(|e| format!("console handle: {e}"))?;
@@ -1004,6 +1044,7 @@ pub fn session_launch(
         visible,
         console,
         dropped_geometry,
+        geometry,
         cache,
         crash_tracking,
         start,
@@ -1021,6 +1062,7 @@ struct LaunchPre {
     visible: bool,
     console: PathBuf,
     dropped_geometry: Option<String>,
+    geometry: WindowGeometry,
     cache: CachePurge,
     crash_tracking: CrashTracking,
     start: Instant,
@@ -1099,6 +1141,7 @@ pub struct AdoptPre {
     pub start: Instant,
     pub start_sys: SystemTime,
     pub dropped_geometry: Option<String>,
+    pub geometry: WindowGeometry,
     pub crash_tracking: CrashTracking,
     pub canary: bool,
 }
@@ -1114,6 +1157,7 @@ pub fn adopt_pre(profile: &Path, start: Instant, start_sys: SystemTime) -> Adopt
         start,
         start_sys,
         dropped_geometry,
+        geometry: WindowGeometry::read(profile),
         crash_tracking: CrashTracking::read(profile),
         canary: profile.join(".startup-incomplete").exists(),
     }
@@ -1155,6 +1199,7 @@ pub fn adopt_launch(
         visible: true,
         console: console.clone(),
         dropped_geometry: pre.dropped_geometry,
+        geometry: pre.geometry,
         cache: CachePurge {
             requested: false,
             inherited: std::env::var_os(PURGE_ENV).map(|v| v.to_string_lossy().into_owned()),
@@ -1179,8 +1224,20 @@ fn drive(
     click: Option<&ClickSpec>,
     before_read: Option<&dyn Fn()>,
 ) -> SessionLaunch {
-    let LaunchPre { label, urls, expect, exit, visible, console, dropped_geometry, mut cache, crash_tracking, start, start_sys } =
-        pre;
+    let LaunchPre {
+        label,
+        urls,
+        expect,
+        exit,
+        visible,
+        console,
+        dropped_geometry,
+        geometry,
+        mut cache,
+        crash_tracking,
+        start,
+        start_sys,
+    } = pre;
     let expected: BTreeSet<String> = expect.iter().filter_map(|u| seed_path(u)).collect();
     let recovery = profile.join("sessionstore-backups").join("recovery.jsonlz4");
     let clean = profile.join("sessionstore.jsonlz4");
@@ -1497,6 +1554,7 @@ fn drive(
         leftover,
         drained,
         dropped_geometry,
+        geometry,
         cache,
         startup,
         crash_tracking,

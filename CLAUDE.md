@@ -457,6 +457,10 @@ building blocks.
   SR2-run `--drop-window-geometry` (`set_drop_window_geometry`,
   `drop_main_window`): the `main-window` entry of `xulstore.json` removed
   before every session launch, recorded in its render (SR-O5 stall cascade).
+  SR-O18: `WindowGeometry` (`geometry` in `SessionLaunch` / `AdoptPre`,
+  `StraySession`, read at the spawn after any drop): the `main-window`
+  entry the launch read and whether it is sized (`width` + `height`: the
+  early blank window), a line in every launch record.
   SR-O9: `set_purge_next` (`MOZ_PURGE_CACHES=1` for the next launch only,
   taken at its start) and `CachePurge` in every `SessionLaunch` (`cache`):
   requested, inherited from the harness's environment, the
@@ -539,7 +543,8 @@ building blocks.
   `SeedInfo` = `session-seed.txt`), reusable by the
   sweep (SR-D1); `SeqStep` (`<tree>:<exit>[+<mod>...]`, `StepTree` /
   `StepMod`), `StepVerdict`
-  (launch outcome first, then the seed's hits), `copy_session_files`, and
+  (launch outcome first, then the seed's hits), `copy_session_files` (session
+  files, `prefs.js`, checkpoints, `compatibility.ini`, SR-O18 `xulstore.json`), and
   `session_seq` (`--session-seq`, `work/[<tag>-]session-<n>/`, first free n).
   SR-C1: `StepTree::Mix` (the `--mix` tree), `+nopage` (`NoPage`:
   `set_pref_line` writes `browser.startup.page = 1` into `prefs.js`, the
@@ -821,7 +826,7 @@ work/[<tag>-]<run>-<STATE>[-AHEAD][-LOCKOUT][-N]/  snapshot of every attempt (--
                                a rewritten MAR adds updatev3.manifest.txt (H1);
                                --expect-signature-failure adds signature-control.txt;
                                --seed-session (SR-D1) adds session-seed.txt, session-seed/,
-                               session-after-updater/ (session files, prefs.js, checkpoints),
+                               session-after-updater/ (session files, prefs.js, checkpoints, xulstore.json),
                                console-seed-*.txt, session-status.txt, and with
                                --session-relaunch ffprofile-session-<kind>/ + console-session-<kind>.txt
                                (repair-<kind>/ exists only during the relaunch);
@@ -843,7 +848,7 @@ work/[<tag>-]session-launch/   --session-launch (SR-B2): install/ (FROM copy), p
                                running 30 s after WM_CLOSE: hang.txt + one minidump per process)
 work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first free): install/ (the
                                last step's tree), ffprofile/, seed/ + step<N>/ (session files, prefs.js,
-                               sessionCheckpoints.json, compatibility.ini), console-*.txt,
+                               sessionCheckpoints.json, compatibility.ini, xulstore.json), console-*.txt,
                                session-seed.txt, session-status.txt, environment.txt;
                                +nopage adds step<N>/nopage/prefs.before.js, prefs.after-launch.js (SR-C1);
                                --seed-from (SR-E1): ffprofile/ copied, seed-from.txt, session-seed.txt copied;
