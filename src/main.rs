@@ -683,7 +683,7 @@ OPTIONS:
                           prefs, and is driven as a clean session launch: its
                           browser process (the launcher's child) is closed with
                           WM_CLOSE 2 s after its first recovery.jsonlz4 write
-                          (30 s exit wait, CLEAN-THEN-KILLED), its downgrade
+                          (45 s exit wait, CLEAN-THEN-KILLED), its downgrade
                           window / message boxes closed; verdict RESTORED /
                           LOCKOUT / STALLED / ... in the report and
                           session-status.txt, console (from MOZ_LOG=Dump in the
@@ -907,7 +907,7 @@ OPTIONS:
                           write from 20 s; 30 s timeout), then kills it;
                           close (needs --stray-visible) WM_CLOSEs its windows
                           2 s after that write and waits for its exit (hung
-                          30 s after a complete final write, then killed:
+                          45 s after a complete final write, then killed:
                           CLEAN-THEN-KILLED, counted as clean, SR-O11). Both
                           record the timings, the write-to-kill delay, the
                           files, latestBuildID and upgrade backups
@@ -1317,7 +1317,7 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           desktop and the harness closes them) unless
                           +headless. EXIT: clean (WM_CLOSE to the browser
                           window 2 s after the first recovery.jsonlz4 write,
-                          30 s for the exit), kill (kill the tree once
+                          45 s for the exit), kill (kill the tree once
                           recovery.jsonlz4 holds the URLs), wait<secs> (kill
                           after that long), close<secs> (SR-O17: WM_CLOSE that
                           long after the start, then as clean). Test-speed prefs are appended to

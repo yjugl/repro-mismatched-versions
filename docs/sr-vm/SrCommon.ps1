@@ -99,7 +99,9 @@ function New-SrContext {
 
 # The dry run's fake profile root: one dedicated profile, as a first launch
 # of an installed Firefox would leave, and the harness's side-effect prefs
-# (updater.rs HARNESS_USER_JS) in its user.js (never a pref under test).
+# (updater.rs HARNESS_USER_JS) in its user.js (never a pref under test);
+# not SR-O21's telemetry.fog.test.localhost_port: the install's policies.json
+# DisableTelemetry already keeps Glean from recording and uploading.
 function Initialize-SrDryRunRoot([string]$FxRoot) {
     $prof = Join-Path $FxRoot 'Profiles\dry.default-beta'
     if (Test-Path -LiteralPath (Join-Path $FxRoot 'installs.ini')) { return }
@@ -506,8 +508,9 @@ function Format-SrArgs([string[]]$A) {
     -Exit clean: once a browser window is there, every expected marker is hit
     (or -Settle seconds), and the profile in use has written recovery.jsonlz4
     since the launch (or -Settle + 20 s), WM_CLOSE its browser windows 2 s
-    later (SR-B2), kill 30 s after that. leave: the operator closes it (30 min
-    cap). kill: kill after -Settle s. stamp: kill as soon as the watched
+    later (SR-B2), kill 45 s after that (the harness's CLOSE_TIMEOUT; SR-O1:
+    a Glean shutdown stall exits by itself at ~30.5 s). leave: the operator
+    closes it (30 min cap). kill: kill after -Settle s. stamp: kill as soon as the watched
     profile's compatibility.ini changes (the D1 stray). write: kill at the
     watched profile's first recovery.jsonlz4 write (SR-D2 kill-after-write).
 #>
@@ -695,9 +698,9 @@ function Invoke-SrLaunch {
                             }
                         }
                     }
-                    if ($closeSent -and ((Get-Date) - $closeSent).TotalSeconds -ge 30) {
+                    if ($closeSent -and ((Get-Date) - $closeSent).TotalSeconds -ge 45) {
                         Stop-SrFirefox $Ctx
-                        $ended = 'killed 30 s after WM_CLOSE (clean exit did not finish)'
+                        $ended = 'killed 45 s after WM_CLOSE (clean exit did not finish)'
                         break poll
                     }
                 }

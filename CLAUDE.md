@@ -61,7 +61,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --iterations 3 --stray-before
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 1 --no-stray --scanner 50  # G15 S6: scanner holds every created/renamed install file 50 ms (GENERIC_READ, FILE_SHARE_READ); scanner.txt
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --callback-profile same  # G16 O3: D1 with the updater's callback on the stray's profile: DOWNGRADE BLOCK (D2a, --stray-exit keep: PROFILE LOCKED)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit keep --hold-draft --relaunch-check --callback-profile same --callback-remote  # O13: remoting allowed (callback not headless, no --new-instance): the callback remotes into the stray (exit 0, no dialog); marker URL + stray-console.txt
-cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --hold-draft --stray-exit kill-after-write --seed-session 5 --callback-profile same --callback-visible --session-relaunch tree --drop-window-geometry --tag sr-o12-s-a-kill  # SR-O12: the callback visible (no --headless, still --new-instance --profile ffprofile, MOZ_NO_REMOTE) and driven as a clean session launch (WM_CLOSE 2 s after its first recovery write): RESTORED / LOCKOUT / ... in the report and session-status.txt (row "after the updater (visible callback)"), console-callback.txt from MOZ_LOG=raw,sync,Dump:5; needs a seed and no stray alive at the callback (--no-stray, or --pause-at with --stray-exit kill|kill-after-write|close)
+cargo run --release -- --from 157.0b1 --to 157.0b2 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --hold-draft --stray-exit kill-after-write --seed-session 5 --callback-profile same --callback-visible --session-relaunch tree --drop-window-geometry --tag sr-o12-s-a-kill  # SR-O12: the callback visible (no --headless, still --new-instance --profile ffprofile, MOZ_NO_REMOTE) and driven as a clean session launch (WM_CLOSE 2 s after its first recovery write): RESTORED / LOCKOUT / ... in the report and session-status.txt (row "after the updater (visible callback)"), console-callback.txt from MOZ_LOG=raw,sync,Dump:5; needs a seed and no stray alive at the callback (--no-stray, or --pause-at with --stray-exit kill|kill-after-write|close); SR-O17 --callback-exit close<secs>|wait<secs>|kill instead of that close: kept open then WM_CLOSE (a user who keeps the restarted Firefox open), killed later (crash / power loss), or killed at its first recovery write
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 3 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --relaunch-visible  # G16 O5: relaunch without --headless; the Gecko downgrade window is recorded (UIA text) and closed: LOCKOUT
 cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --no-stray --stale-backup firefox.exe=install-base/firefox-152.0.6/firefox.exe --pause-at commit:xul.dll --hold-draft --custom-updater UPDATER_BINARIES_NO_VERIF/156.0.1/updater.exe --manifest-variant MR1  # H4 M3: Fe (pure EXECUTE failure at xul.dll, no stray): ROLLBACK, S back under firefox.exe.moz-backup
 cargo run --release -- --from 156.0b5 --to 157.0b1 --manifest-variant MR1 --expect-signature-failure --iterations 1  # H1 / M0 negative control: stock updater refuses the rewritten MAR (failed: 19), tree byte-identical to FROM; exit 0
@@ -445,7 +445,8 @@ building blocks.
   `MozillaWindowClass` windows 2 s after the first `recovery.jsonlz4` write
   (a close during startup hung in shutdown), 45 s for the exit (SR-O1: was 30 s);
   `KillAfterWrite` = `kill_tree` once `recovery.jsonlz4` holds the URLs;
-  `Wait(d)`. `SESSION_USER_JS` (appended to `user.js`: 2 s save interval also
+  `Wait(d)`; SR-O17 `CloseAfter(d)` (`close<secs>`: `WM_CLOSE` `d` after the
+  start, or the adopted callback's first sight, then as `Clean`). `SESSION_USER_JS` (appended to `user.js`: 2 s save interval also
   when idle, `restore_on_demand` off, no close/quit prompts, chrome console +
   SessionStore debug log on stdout, first-run pages off) never holds a pref
   under test; `ensure_session_user_js` also runs SR-O21's
@@ -584,7 +585,9 @@ building blocks.
   a `Clean` exit killed 45 s (was 30 s) after `WM_CLOSE` with `sessionstore.jsonlz4`
   and a complete `sessionCheckpoints.json` from this launch) counts as clean
   (`clean_exit_ok`) for the seed. SR-O14 `+pref=<NAME>=<VALUE>` (`SeqStep.prefs`, `parse_step_pref`,
-  written by `set_pref_line` before the launch, kept). SR-O9 `+purge` (`StepMod::Purge`,
+  written by `set_pref_line` before the launch, kept). SR-O16 `+safe`
+  (`StepMod::Safe`: `-safe-mode` on the command line = Shift held, the
+  requested Troubleshoot Mode prompt closed = quit unless `+click=Open`). SR-O9 `+purge` (`StepMod::Purge`,
   `session_launch::set_purge_next`), the summary's `cache` column.
 - **`session_sweep.rs`** — SR-D1, the seeded sweep (`--seed-session`
   without `--session-seq`): `seed_attempt` (`seed_profile` on the attempt's
@@ -678,6 +681,9 @@ building blocks.
   `WM_CLOSE` (`WM_CLOSE` still if the click fails or the window stays 10 s),
   or the button of an `about:sessionrestore` browser window (title `Restore
   Session ...`), once; `--session-seq`'s `+click=<NAME>` (`SeqStep.click`).
+  SR-O16: `+click=Open+click=<NAME>` (`ClickSpec::with_then`,
+  `SessionLaunch.then_click`): the second button in the Troubleshoot Mode
+  browser's `about:sessionrestore`, only after a working `Open`.
 - **`update_lock.rs`** — SR-O6: **no harness-launched Firefox can check for,
   download, stage or apply an application update.** `hold(install)` takes
   Firefox's per-install update mutex (`parent.lock`, no sharing, in
@@ -806,7 +812,9 @@ building blocks.
   stdout), `drive_visible` finds the browser (the launcher's non
   `-contentproc` child) and runs `session_launch::adopt_launch` in `settle`,
   `merge_callback_log` -> `console-callback.txt`, `CallbackInfo.session` /
-  `verdict_text()` `VISIBLE <StepVerdict>`); O13 `--callback-remote`:
+  `verdict_text()` `VISIBLE <StepVerdict>`; SR-O17 `--callback-exit <EXIT>`,
+  `set_callback_exit` -> `adopt_launch(.., exit, ..)`: `close<secs>` /
+  `wait<secs>` / `kill` instead of `Clean`, named in the verdict line); O13 `--callback-remote`:
   `stray_command` / `remote_env`, the loopback `marker()` URL with the
   requesting pid, `remote_servers`, `stray-console.txt`), `suspend_process()` /
   `resume_process()` for `--pause-at` (freeze the updater, launch the stray,
