@@ -1265,20 +1265,25 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           harness profile's user.js has
                           telemetry.fog.test.localhost_port = -1 (FOG fakes
                           each upload, no request); with this flag it is 0.
-                          Also leaves MOZ_DISABLE_NONLOCAL_CONNECTIONS unset
-                          (FOG needs the network), so crash pings are real
-                          too (SR-O22).
-    --crash-upload        (SR-O22) Let crashes of harness-launched Firefox reach
-                          Mozilla (real behaviour). By default the harness sets
-                          MOZ_DISABLE_NONLOCAL_CONNECTIONS=1 (crashreporter.exe's
-                          Glean then fakes its crash / cleanup ping uploads, no
-                          request; Firefox refuses non-local connections,
-                          loopback allowed) and MOZ_CRASHREPORTER_URL = a dead
-                          loopback URL (no report submission) for every child
-                          process, and moves each harness crash report out of
-                          the real Crash Reports\\pending\\ into
-                          work\\crash-reports\\ (index.txt) when a teardown
-                          finds crashreporter.exe. This flag does none of it.
+                          Crash pings are --crash-upload's (SR-O22).
+    --crash-upload        (SR-O22 / SR-O23) Let crashes of harness-launched
+                          Firefox reach Mozilla (real behaviour). By default
+                          every child process gets MOZ_AUTOMATION=1 (a 148+
+                          crashreporter.exe's Glean then fakes its crash /
+                          cleanup ping uploads, no request),
+                          MOZ_CRASHREPORTER_URL = a dead loopback URL (no
+                          report submission), USERPROFILE / APPDATA /
+                          LOCALAPPDATA in work\\crash-home\\ (Firefox's user
+                          data directory, so every crashreporter.exe works on
+                          the harness's own Crash Reports\\ and Glean store,
+                          never on yours; refused if your AppData folder is
+                          redirected) and CURL_HOME = work\\crash-home\\ (a
+                          .curlrc with a dead proxy: ESR 140's client uploads
+                          with curl); 141-147 trees are refused (their client
+                          uploads through Necko first); a teardown that finds
+                          a crash client moves the harness's crash reports
+                          into work\\crash-reports\\ (index.txt). This flag
+                          does none of it.
     --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
                           AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
                           against <RUN>/install, then stop. Read-only.
@@ -1534,9 +1539,19 @@ fn main() -> ExitCode {
         }
     };
 
-    // SR-O22: before any thread or child process, so every Firefox,
-    // updater and crashreporter.exe inherits it.
-    crash_report::apply_env();
+    // SR-O22 / SR-O23: before any thread or child process, so every
+    // Firefox, updater and crashreporter.exe inherits it.
+    // Not for the read-only modes run() handles first (no Firefox launch;
+    // --session-report also runs in the SR1 VM).
+    let read_only = !cfg.scan_logs.is_empty()
+        || cfg.session_report.is_some()
+        || cfg.mozlz4.is_some()
+        || cfg.update_lock_check.is_some()
+        || !cfg.stall_check.is_empty();
+    if let Err(e) = if read_only { Ok(()) } else { crash_report::apply_env() } {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     match run(&cfg) {
         Ok(code) => code,
         Err(e) => {
@@ -2564,6 +2579,12 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
         let pr = profile::ProfileReport::build(&dir.join("ffprofile"), &report, &expected);
         print!("{}", pr.render());
         return Ok(ExitCode::SUCCESS);
+    }
+
+    // SR-O23: a tree whose crashreporter.exe no switch reaches is refused
+    // before any launch (without --crash-upload).
+    if !cfg.prepare_only {
+        crash_report::check_trees(&[("FROM", &expected.from.version), ("TO", &expected.to.version)])?;
     }
 
     // --- Diagnostic: relaunch <run>/install on a copy of <run>/ffprofile ---

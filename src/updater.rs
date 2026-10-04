@@ -4161,13 +4161,13 @@ pub(crate) fn uia_text(hwnd: usize, timeout: Duration) -> Result<String, String>
          }}; \
          $names | Select-Object -Unique | ForEach-Object {{ $_.Trim() }}"
     );
-    let mut child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("start powershell: {e}"))?;
+        .stderr(Stdio::null());
+    crate::crash_report::host_env(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("start powershell: {e}"))?;
     let mut out = child.stdout.take();
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
@@ -5132,8 +5132,27 @@ pub(crate) fn process_entries() -> Vec<(u32, u32, String)> {
 }
 
 /// Kill `firefox.exe` and `crashreporter.exe` processes whose image path is under `install_dir`.
-/// Returns `true` if a `crashreporter.exe` was found (indicates Firefox had a startup crash).
+/// Returns `true` if a crash client was found (indicates Firefox had a startup crash); a
+/// `CrashManager` helper (`--ping-cleanup`, `--send-ping`, `--analyze`, SR-O23) is killed too,
+/// printed, and not counted.
 pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
+    let t = teardown_in(install_dir);
+    for h in &t.helpers {
+        println!("  SR-O23: crashreporter.exe {h} killed by the teardown, not counted as a crash");
+    }
+    t.crash
+}
+
+/// `kill_firefox_in`'s result.
+pub(crate) struct Teardown {
+    /// A crash client (`crashreporter.exe <dump>`) was found.
+    pub crash: bool,
+    /// The `crashreporter.exe` helpers found (`crash_report::ClientKind::label`).
+    pub helpers: Vec<String>,
+}
+
+/// `kill_firefox_in`, with the helpers returned instead of printed.
+pub(crate) fn teardown_in(install_dir: &Path) -> Teardown {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -5150,11 +5169,12 @@ pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
     let install_dir = std::path::absolute(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
     let dir_lower = install_dir.to_string_lossy().to_lowercase();
     let mut crashreporter_found = false;
+    let mut helpers = Vec::new();
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return false;
+            return Teardown { crash: false, helpers };
         }
 
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
@@ -5178,7 +5198,14 @@ pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
                             let path = OsString::from_wide(&buf[..len as usize]);
                             if path.to_string_lossy().to_lowercase().starts_with(&dir_lower) {
                                 if is_crashreporter {
-                                    crashreporter_found = true;
+                                    // SR-O23: read before the kill.
+                                    let cmdline = crate::launch_tree::command_line_of(entry.th32ProcessID);
+                                    let kind = crate::crash_report::client_kind(cmdline.as_deref());
+                                    if kind.is_crash() {
+                                        crashreporter_found = true;
+                                    } else {
+                                        helpers.push(kind.label().to_string());
+                                    }
                                 }
                                 let _ = TerminateProcess(handle, 1);
                             }
@@ -5193,14 +5220,14 @@ pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
         }
         CloseHandle(snap);
     }
-    // SR-O22: the crash report the killed client moved into the real
-    // Crash Reports\pending\ goes to work\crash-reports\.
+    // SR-O22: the crash report the killed client moved into pending\
+    // (SR-O23: the isolated one) goes to work\crash-reports\.
     if crashreporter_found {
         for line in crate::crash_report::contain_pending("teardown") {
             println!("  {line}");
         }
     }
-    crashreporter_found
+    Teardown { crash: crashreporter_found, helpers }
 }
 
 /// Remove Windows startup registrations (Run keys + scheduled tasks) that

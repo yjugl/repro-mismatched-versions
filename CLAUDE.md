@@ -95,7 +95,7 @@ cargo run --release -- --stall-check work           # debugging (SR-O8): the STA
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 cargo run --release -- --from 157.0b1 --to 157.0b2 --relaunch work/<run> --startup-crashes 3 --relaunch-visible  # SR-O15: 3 counted startup crashes planted (+ a crashed previous start): the relaunch restarts into Troubleshoot Mode, followed, prompt closed: TROUBLESHOOT (also --relaunch-check, --verify, --interrupt-test, --stray-exit kill-after-write|close)
-cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, move harness crash reports out of the real Crash Reports\pending\ (SR-O22), then exit
+cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, move harness crash reports out of Crash Reports\pending\ (work\crash-home\'s and the real one, SR-O22 / SR-O23) into work\crash-reports\, then exit
 ```
 
 D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) use the
@@ -693,25 +693,48 @@ building blocks.
   install tree (152+ updaters read `distribution/policies.json`) or the
   profile. Debugging `--update-lock-check [<INSTALL>...]`: computed hashes vs
   the registry's `TaskBarIDs`, and each path's update root.
-- **`crash_report.rs`** — SR-O22: **no harness crash reaches Mozilla.**
-  A main-process crash starts `crashreporter.exe` (the crashing Firefox's
-  environment), which moves the dump into the developer's real
-  `%APPDATA%\Mozilla\Firefox\Crash Reports\pending\` and sends its Glean
-  `crash` ping first thing, from a store in `Crash Reports\glean\` shared
-  with the developer's crashes, configured only from the profile's
-  `prefs.js` (SR-O21's `user.js` pref is not read). `apply_env` (from
-  `main`, before any child): `MOZ_AUTOMATION=1` (152+ clients then have no
-  uploader: Glean's default `HttpUploader` fakes a 200, the ping is deleted;
-  140-151 clients still send; in Firefox: the launcher waits for the
-  browser, ASRouter `skip_in_tests` messages skipped, FOG pings tagged) and
-  `MOZ_CRASHREPORTER_URL` = a dead loopback URL (no report submission).
-  Not `MOZ_DISABLE_NONLOCAL_CONNECTIONS`: Firefox `MOZ_CRASH`es on a
-  refused HTTP channel. `contain_pending` (from `kill_firefox_in` when it
-  found `crashreporter.exe`, and `--cleanup`) moves harness crash reports
-  (`.extra` `ProfileDirectory` under `work\` or a `user.js` with SR-O21's
-  pref) into `work\crash-reports\` (`index.txt`; copy + delete across
-  volumes). `--crash-upload` = none of it; `environment.txt` /
-  `Environment:` say `crash ping=faked|REAL`.
+- **`crash_report.rs`** — SR-O22 / SR-O23: **no harness crash reaches
+  Mozilla, and no harness crash reporter touches the developer's crash
+  data.** A main-process crash starts `crashreporter.exe` (the crashing
+  Firefox's environment), which moves the dump into `UAppData\Crash
+  Reports\pending\` and sends its Glean `crash` ping first thing, from the
+  store in `Crash Reports\glean\`; Firefox's `CrashManager` also runs
+  `crashreporter.exe --send-ping` and `--ping-cleanup` (57 s after
+  startup: uploads every pending ping of that store), no pref turns them
+  off. `apply_env` (from `main`, before any child; not for the read-only
+  modes; an error stops the harness): `MOZ_AUTOMATION=1` (148+ clients,
+  the `crashping` crate: no uploader, Glean's default `HttpUploader` fakes
+  a 200, the ping is deleted; in Firefox: the launcher waits for the
+  browser, ASRouter `skip_in_tests` messages skipped, FOG pings tagged),
+  `MOZ_CRASHREPORTER_URL` = a dead loopback URL (no report submission),
+  SR-O23's isolated user data directory: `USERPROFILE` / `APPDATA` /
+  `LOCALAPPDATA` in `work\crash-home\` (Firefox's `UAppData` is
+  `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`, which expands
+  `%USERPROFILE%` with the process's environment; `check_redirect` refuses
+  a redirected AppData folder), so every harness `crashreporter.exe` works
+  on `work\crash-home\AppData\Roaming\Mozilla\Firefox\Crash Reports\`
+  (its own Glean store, `pending\`, `submit.log`): a faked cleanup can no
+  longer discard the developer's own pending crash pings; and `CURL_HOME` =
+  `work\crash-home\` (`.curlrc` / `_curlrc`: proxy `127.0.0.1:9`), so the
+  ESR 140 client, which has no test switch and uploads with `curl.exe`,
+  fails to connect and its ping stays pending in the isolated store.
+  `check_trees` refuses 141-147 FROM / TO trees (their client uploads
+  through `firefox.exe --backgroundtask crashreporterNetworkBackend`
+  first, no lever). `host_env` gives the harness's PowerShell children the
+  real directories back. Not `MOZ_DISABLE_NONLOCAL_CONNECTIONS`: Firefox
+  `MOZ_CRASH`es on a refused HTTP channel. `client_kind` reads a
+  `crashreporter.exe` command line (`launch_tree::command_line_of`): only
+  `crashreporter.exe <dump>` (or `--memtest`, or unreadable) is a crash;
+  `updater::teardown_in` / `kill_firefox_in` kill `--ping-cleanup` /
+  `--send-ping` / `--analyze` helpers without counting them (printed;
+  `SessionLaunch.crash_helpers`). `contain_pending` (from
+  `kill_firefox_in` when it found a crash client, and `--cleanup`) moves
+  harness crash reports into `work\crash-reports\` (`index.txt`; copy +
+  delete across volumes): every report of the isolated `pending\`, and
+  those of the real one from before SR-O23 (`.extra` `ProfileDirectory`
+  under `work\` or a `user.js` with SR-O21's pref). `--crash-upload` = none
+  of it; `environment.txt` / `Environment:` say `crash ping=faked,
+  isolated|faked|REAL`.
 - **`docs/sr-vm/`** (PowerShell, not Rust) — SR1-prep, the SR1 / SR8 VM
   scripts: `Prepare-SrPayload.ps1` (host),
   `SrCommon.ps1` (dot-sourced: the guard `BUG1681745_VM=1` + VM model,
@@ -760,7 +783,7 @@ building blocks.
   on older runs' profiles): FOG fakes every Glean upload, no request to
   Mozilla, and SR-O20's 30 s shutdown stall cannot happen; `--glean-upload`
   writes 0 instead (real uploads, the stall back). Crash pings sent by
-  `crashreporter.exe` are not covered (SR-O22). Downgrade additions:
+  `crashreporter.exe` are `crash_report.rs`'s (SR-O22 / SR-O23). Downgrade additions:
   `StampWatch` (when the stray stamped the profile, i.e. `compatibility.ini`
   appeared or, SR-D1 on a seeded profile, its stamp / mtime changed; O11: also the
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in
@@ -908,8 +931,10 @@ work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first 
                                --profile-root (SR-E2): profile-root.txt, ffprofile/ back from <DIR>\<run>\
 work/mix-<from>-<to>-<hash8>/  --mix (SR-C1): install/ (FROM + the listed files from TO),
                                file-status.txt, mix.txt (reused across runs)
-work/crash-reports/            harness crash reports moved out of %APPDATA%\Mozilla\Firefox\Crash Reports\pending\
-                               (<id>.dmp / .extra / ..., index.txt; SR-O22)
+work/crash-reports/            harness crash reports moved out of Crash Reports\pending\ (work\crash-home\'s; before
+                               SR-O23 the real %APPDATA%\Mozilla\Firefox\ one; <id>.dmp / .extra / ..., index.txt; SR-O22)
+work/crash-home/               SR-O23: USERPROFILE of every harness child (AppData\Roaming\Mozilla\Firefox\ = Firefox's
+                               UAppData: Crash Reports\ with the harness's own Glean store, submit.log), .curlrc / _curlrc
 work/sr-payload/               SR1-prep payload (Prepare-SrPayload.ps1), copied into the VM as C:\sr
 work/sr-vm/<variant>/          SR1 / SR8 results copied back from the VM (collect\<step>\, launches\,
                                markers.log, session-seed.txt)

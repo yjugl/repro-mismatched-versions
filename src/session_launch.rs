@@ -234,6 +234,9 @@ pub struct SessionLaunch {
     /// Message boxes seen (then closed).
     pub dialogs: Vec<String>,
     pub crashreporter: bool,
+    /// SR-O23: `crashreporter.exe` helpers (`--ping-cleanup`, ...) the
+    /// teardown killed, not counted as a crash.
+    pub crash_helpers: Vec<String>,
     pub console: PathBuf,
     pub console_lines: usize,
     /// Console lines mentioning SessionStore / SessionFile / SessionStartup / SessionWriter.
@@ -456,6 +459,9 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         }
         if self.crashreporter {
             let _ = writeln!(s, "  crashreporter.exe seen");
+        }
+        if !self.crash_helpers.is_empty() {
+            let _ = writeln!(s, "  crashreporter.exe helper(s) killed by the teardown, not a crash (SR-O23): {}", self.crash_helpers.join("; "));
         }
         let _ = writeln!(
             s,
@@ -1807,7 +1813,8 @@ fn drive(
             thread::sleep(Duration::from_millis(200));
         }
     }
-    let crashreporter = updater::kill_firefox_in(install);
+    let teardown = updater::teardown_in(install);
+    let (crashreporter, crash_helpers) = (teardown.crash, teardown.helpers);
     updater::cleanup_firefox_registrations(install);
     let mut leftover = processes_in(install);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1873,6 +1880,7 @@ fn drive(
         windows,
         dialogs,
         crashreporter,
+        crash_helpers,
         console,
         console_lines,
         session_lines,

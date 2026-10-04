@@ -177,6 +177,7 @@ fn powershell_probe(exe: Option<&Path>) -> Vec<(String, String)> {
               if ($v.ProductVersion) { 'ProductVersion=' + $v.ProductVersion } }";
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    crate::crash_report::host_env(&mut cmd);
     match exe {
         Some(p) => cmd.env("G3_UPDATER", p),
         None => cmd.env_remove("G3_UPDATER"),

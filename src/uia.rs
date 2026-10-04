@@ -251,12 +251,13 @@ pub fn click_button(hwnd: usize, window: &str, spec: &ClickSpec, timeout: Durati
         ms = timeout.as_millis()
     );
     let start = Instant::now();
-    let child = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+        .stderr(Stdio::piped());
+    crate::crash_report::host_env(&mut cmd);
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
