@@ -95,7 +95,7 @@ cargo run --release -- --stall-check work           # debugging (SR-O8): the STA
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 cargo run --release -- --from 157.0b1 --to 157.0b2 --relaunch work/<run> --startup-crashes 3 --relaunch-visible  # SR-O15: 3 counted startup crashes planted (+ a crashed previous start): the relaunch restarts into Troubleshoot Mode, followed, prompt closed: TROUBLESHOOT (also --relaunch-check, --verify, --interrupt-test, --stray-exit kill-after-write|close)
-cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, then exit
+cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, move harness crash reports out of the real Crash Reports\pending\ (SR-O22), then exit
 ```
 
 D1/D2a (deterministic lockout on the post-fix 156.0b5 -> 157.0b1 pair) use the
@@ -341,7 +341,7 @@ detects and closes it itself. Do not click it.
 
 ## Architecture
 
-Twenty modules; `main.rs` orchestrates the pipeline and the others are the
+Twenty-one modules; `main.rs` orchestrates the pipeline and the others are the
 building blocks.
 
 - **`main.rs`** — CLI parsing (hand-rolled, no clap), `Config`, and the
@@ -693,6 +693,25 @@ building blocks.
   install tree (152+ updaters read `distribution/policies.json`) or the
   profile. Debugging `--update-lock-check [<INSTALL>...]`: computed hashes vs
   the registry's `TaskBarIDs`, and each path's update root.
+- **`crash_report.rs`** — SR-O22: **no harness crash reaches Mozilla.**
+  A main-process crash starts `crashreporter.exe` (the crashing Firefox's
+  environment), which moves the dump into the developer's real
+  `%APPDATA%\Mozilla\Firefox\Crash Reports\pending\` and sends its Glean
+  `crash` ping first thing, from a store in `Crash Reports\glean\` shared
+  with the developer's crashes, configured only from the profile's
+  `prefs.js` (SR-O21's `user.js` pref is not read). `apply_env` (from
+  `main`, before any child): `MOZ_AUTOMATION=1` (152+ clients then have no
+  uploader: Glean's default `HttpUploader` fakes a 200, the ping is deleted;
+  140-151 clients still send; in Firefox: the launcher waits for the
+  browser, ASRouter `skip_in_tests` messages skipped, FOG pings tagged) and
+  `MOZ_CRASHREPORTER_URL` = a dead loopback URL (no report submission).
+  Not `MOZ_DISABLE_NONLOCAL_CONNECTIONS`: Firefox `MOZ_CRASH`es on a
+  refused HTTP channel. `contain_pending` (from `kill_firefox_in` when it
+  found `crashreporter.exe`, and `--cleanup`) moves harness crash reports
+  (`.extra` `ProfileDirectory` under `work\` or a `user.js` with SR-O21's
+  pref) into `work\crash-reports\` (`index.txt`; copy + delete across
+  volumes). `--crash-upload` = none of it; `environment.txt` /
+  `Environment:` say `crash ping=faked|REAL`.
 - **`docs/sr-vm/`** (PowerShell, not Rust) — SR1-prep, the SR1 / SR8 VM
   scripts: `Prepare-SrPayload.ps1` (host),
   `SrCommon.ps1` (dot-sourced: the guard `BUG1681745_VM=1` + VM model,
@@ -889,6 +908,8 @@ work/[<tag>-]session-<n>/      --seed-session + --session-seq (SR-B3; n = first 
                                --profile-root (SR-E2): profile-root.txt, ffprofile/ back from <DIR>\<run>\
 work/mix-<from>-<to>-<hash8>/  --mix (SR-C1): install/ (FROM + the listed files from TO),
                                file-status.txt, mix.txt (reused across runs)
+work/crash-reports/            harness crash reports moved out of %APPDATA%\Mozilla\Firefox\Crash Reports\pending\
+                               (<id>.dmp / .extra / ..., index.txt; SR-O22)
 work/sr-payload/               SR1-prep payload (Prepare-SrPayload.ps1), copied into the VM as C:\sr
 work/sr-vm/<variant>/          SR1 / SR8 results copied back from the VM (collect\<step>\, launches\,
                                markers.log, session-seed.txt)

@@ -119,9 +119,10 @@ impl Environment {
             )
         };
         format!(
-            "Environment: Defender RTP={} ({}), elevated={}, MozillaMaintenance={}, {updater}, Glean upload={}",
+            "Environment: Defender RTP={} ({}), elevated={}, MozillaMaintenance={}, {updater}, Glean upload={}, crash ping={}",
             self.defender_rtp, self.defender_mode, self.elevated, self.maintenance_service,
             if crate::updater::glean_upload() { "real" } else { "faked" },
+            crate::crash_report::short(),
         )
     }
 
@@ -137,7 +138,8 @@ impl Environment {
              updater path:               {}\n\
              updater sha256:             {}\n\
              updater version resource:   {}\n\
-             Glean ping upload:          {}\n",
+             Glean ping upload:          {}\n\
+             crash reporting:            {}\n",
             self.when,
             self.defender_rtp,
             self.defender_mode,
@@ -149,6 +151,7 @@ impl Environment {
             self.updater_sha256,
             self.updater_version,
             glean_upload_text(),
+            crate::crash_report::text(),
         )
     }
 

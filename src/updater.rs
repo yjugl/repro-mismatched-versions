@@ -5193,6 +5193,13 @@ pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
         }
         CloseHandle(snap);
     }
+    // SR-O22: the crash report the killed client moved into the real
+    // Crash Reports\pending\ goes to work\crash-reports\.
+    if crashreporter_found {
+        for line in crate::crash_report::contain_pending("teardown") {
+            println!("  {line}");
+        }
+    }
     crashreporter_found
 }
 

@@ -2,6 +2,7 @@
 //! Sweeps launch delays x iterations, classifies each resulting tree by content,
 //! and snapshots every DAMAGED (mixed-version) tree it produces.
 
+mod crash_report;
 mod env;
 mod hang;
 mod launch_tree;
@@ -1247,7 +1248,10 @@ OPTIONS:
                           the attempts so far are tallied and reported as
                           usual (same exit code rules), plus a stop message.
     --cleanup         Remove Firefox startup registrations (Run keys +
-                          scheduled tasks) left by this harness, then exit.
+                          scheduled tasks) left by this harness, move the
+                          harness's crash reports out of %APPDATA%\\Mozilla\\
+                          Firefox\\Crash Reports\\pending\\ into
+                          work\\crash-reports\\ (SR-O22), then exit.
     -h, --help            Print this help
 
 DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
@@ -1261,6 +1265,20 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           harness profile's user.js has
                           telemetry.fog.test.localhost_port = -1 (FOG fakes
                           each upload, no request); with this flag it is 0.
+                          Also leaves MOZ_DISABLE_NONLOCAL_CONNECTIONS unset
+                          (FOG needs the network), so crash pings are real
+                          too (SR-O22).
+    --crash-upload        (SR-O22) Let crashes of harness-launched Firefox reach
+                          Mozilla (real behaviour). By default the harness sets
+                          MOZ_DISABLE_NONLOCAL_CONNECTIONS=1 (crashreporter.exe's
+                          Glean then fakes its crash / cleanup ping uploads, no
+                          request; Firefox refuses non-local connections,
+                          loopback allowed) and MOZ_CRASHREPORTER_URL = a dead
+                          loopback URL (no report submission) for every child
+                          process, and moves each harness crash report out of
+                          the real Crash Reports\\pending\\ into
+                          work\\crash-reports\\ (index.txt) when a teardown
+                          finds crashreporter.exe. This flag does none of it.
     --profile-status <RUN>  Print the profile verdict (stamp, exe/xul source,
                           AHEAD / NOT-AHEAD / NO-STAMP) of <RUN>/ffprofile
                           against <RUN>/install, then stop. Read-only.
@@ -1516,6 +1534,9 @@ fn main() -> ExitCode {
         }
     };
 
+    // SR-O22: before any thread or child process, so every Firefox,
+    // updater and crashreporter.exe inherits it.
+    crash_report::apply_env();
     match run(&cfg) {
         Ok(code) => code,
         Err(e) => {
@@ -5302,6 +5323,10 @@ fn parse_args() -> Result<Option<Config>, String> {
                     .map_err(|e| format!("cwd: {e}"))?;
                 println!("Cleaning up Firefox startup registrations under {} ...", root.display());
                 updater::cleanup_firefox_registrations(&root);
+                // SR-O22: and the harness's crash reports in the real pending\ (after any --crash-upload before it).
+                for line in crash_report::contain_pending("--cleanup") {
+                    println!("{line}");
+                }
                 println!("Done.");
                 return Ok(None);
             }
@@ -5460,6 +5485,7 @@ fn parse_args() -> Result<Option<Config>, String> {
             "--relaunch-check" => cfg.relaunch_check = true,
             "--drop-window-geometry" => session_launch::set_drop_window_geometry(),
             "--glean-upload" => updater::set_glean_upload(),
+            "--crash-upload" => crash_report::set_crash_upload(),
             "--seed-pad" => {
                 let v = next_val(&mut args, "--seed-pad")?;
                 session_seq::set_seed_pad(session_seq::SeedPad::parse(&v)?);
