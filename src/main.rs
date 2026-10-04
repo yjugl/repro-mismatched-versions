@@ -1381,7 +1381,13 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           +click=Restore Session / +click=Start New Session;
                           quote the argument; `Create New Profile` refused
                           unless BUG1681745_VM=1; a click that does not happen
-                          fails the exit code), +free=<BYTES> / +hold=<BYTES> /
+                          fails the exit code; SR-O7: +click=Open continues
+                          past the Troubleshoot Mode prompt; SR-O16: a second
+                          +click=<NAME> only with +click=Open, clicked in the
+                          Troubleshoot Mode browser's about:sessionrestore),
+                          +safe (SR-O16: -safe-mode on the command line, as
+                          Shift held: requested Troubleshoot Mode, its prompt
+                          closed = quit unless +click=Open), +free=<BYTES> / +hold=<BYTES> /
                           +unfill (SR6b-run, with --profile-root: see
                           --fill-profile; one per step), +purge (SR-O9:
                           MOZ_PURGE_CACHES=1 for this launch only; the

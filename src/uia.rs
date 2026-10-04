@@ -51,6 +51,10 @@ pub fn vm_allowed() -> bool {
 pub struct ClickSpec {
     pub requested: String,
     pub names: Vec<String>,
+    /// SR-O16: with an `Open` click (the Troubleshoot Mode prompt), a second
+    /// click in the same launch, in the `about:sessionrestore` window that
+    /// Troubleshoot Mode opens (`+click=Open+click=Restore Session`).
+    pub then: Option<Box<ClickSpec>>,
 }
 
 impl ClickSpec {
@@ -69,7 +73,7 @@ impl ClickSpec {
             "refresh" => vec![REFRESH_PROFILE.to_string()],
             _ => vec![requested.clone()],
         };
-        let spec = ClickSpec { requested, names };
+        let spec = ClickSpec { requested, names, then: None };
         spec.guard()?;
         Ok(spec)
     }
@@ -93,14 +97,40 @@ impl ClickSpec {
 (set {VM_ENV}=1 only in the SR1 VM)"
             ));
         }
-        Ok(())
+        match &self.then {
+            Some(t) => t.guard(),
+            None => Ok(()),
+        }
     }
 
-    /// For file names: `click-<name>` lowercased, other characters as `-`.
+    /// SR-O16: `Open` then `then` (an `about:sessionrestore` button) in one
+    /// launch; either order given, `Err` unless exactly one is `Open`.
+    pub fn with_then(first: ClickSpec, second: ClickSpec) -> Result<ClickSpec, String> {
+        let (mut open, then) = match (first.is_troubleshoot(), second.is_troubleshoot()) {
+            (true, false) => (first, second),
+            (false, true) => (second, first),
+            _ => {
+                return Err("two clicks in one launch need exactly one 'Open' (the Troubleshoot Mode prompt) \
+and one about:sessionrestore button"
+                    .to_string())
+            }
+        };
+        if open.then.is_some() || then.then.is_some() {
+            return Err("at most two clicks per launch".to_string());
+        }
+        open.then = Some(Box::new(then));
+        Ok(open)
+    }
+
+    /// For file names: `click-<name>` lowercased, other characters as `-`
+    /// (SR-O16: `-click-<then>` appended).
     pub fn label(&self) -> String {
         let n: String =
             self.requested.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-        format!("click-{n}")
+        match &self.then {
+            Some(t) => format!("click-{n}-{}", t.label()),
+            None => format!("click-{n}"),
+        }
     }
 }
 

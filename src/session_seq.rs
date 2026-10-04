@@ -686,6 +686,9 @@ pub enum StepMod {
     /// SR-O9: `MOZ_PURGE_CACHES=1` for this launch only (the startup cache
     /// rebuilt from the tree, as after a version change).
     Purge,
+    /// SR-O16: `-safe-mode` on the command line (= Shift held at the start):
+    /// requested Troubleshoot Mode, its prompt closed = quit unless `+click=Open`.
+    Safe,
 }
 
 impl StepMod {
@@ -696,6 +699,7 @@ impl StepMod {
             StepMod::NoPage => "nopage",
             StepMod::Strip => "strip",
             StepMod::Purge => "purge",
+            StepMod::Safe => "safe",
         }
     }
 }
@@ -763,10 +767,12 @@ impl SeqStep {
                 continue;
             }
             if let Some(name) = m.strip_prefix("click=") {
-                if click.is_some() {
-                    return Err(format!("step '{s}': one +click=<name> per step"));
-                }
-                click = Some(ClickSpec::parse(name).map_err(|e| format!("step '{s}': +click: {e}"))?);
+                let c = ClickSpec::parse(name).map_err(|e| format!("step '{s}': +click: {e}"))?;
+                // SR-O16: a second click only as `+click=Open` + an about:sessionrestore button.
+                click = Some(match click.take() {
+                    None => c,
+                    Some(first) => ClickSpec::with_then(first, c).map_err(|e| format!("step '{s}': +click: {e}"))?,
+                });
                 continue;
             }
             let m = match m {
@@ -775,9 +781,10 @@ impl SeqStep {
                 "nopage" => StepMod::NoPage,
                 "strip" => StepMod::Strip,
                 "purge" => StepMod::Purge,
+                "safe" => StepMod::Safe,
                 _ => {
                     return Err(format!(
-                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, purge, \
+                        "step '{s}': unknown mod '+{m}' (headless, allow-downgrade, nopage, strip, purge, safe, \
 click=<name>, free=<BYTES>, hold=<BYTES>, unfill, pref=<NAME>=<VALUE>)"
                     ))
                 }
@@ -1595,6 +1602,9 @@ profile-root.txt)\n",
         if step.has(StepMod::AllowDowngrade) {
             extra.push("--allow-downgrade");
         }
+        if step.has(StepMod::Safe) {
+            extra.push("-safe-mode");
+        }
         log(format!(
             "\n[step {n}] {}: {} launch, exit {}, no URL on the command line; install: {tree_note}\n",
             step.text,
@@ -1681,6 +1691,15 @@ profile-root.txt)\n",
                             Some(c) if c.ok() => format!("click '{}' ok", c.clicked.as_deref().unwrap_or(name)),
                             Some(_) => format!("click '{name}' FAILED"),
                             None => format!("click '{name}' no target"),
+                        };
+                        // SR-O16: the second click after `Open`.
+                        let note = match (&r.then_click_requested, &r.then_click) {
+                            (Some(t), Some(c)) if c.ok() => {
+                                format!("{note}, then '{}' ok", c.clicked.as_deref().unwrap_or(t))
+                            }
+                            (Some(t), Some(_)) => format!("{note}, then '{t}' FAILED"),
+                            (Some(t), None) => format!("{note}, then '{t}' no target"),
+                            (None, _) => note,
                         };
                         all_ran &= r.click_ok();
                         click_note = Some(note);

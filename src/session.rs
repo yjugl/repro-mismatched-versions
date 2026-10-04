@@ -154,7 +154,9 @@ pub struct WindowSummary {
     /// SR7-run: seeded-or-not URLs of the session an `about:sessionrestore`
     /// tab carries in its form data (`formdata.id.sessionData`, the crashed
     /// session the crash-loop interstitial offers: open tabs, closed tabs /
-    /// windows and `lastSessionState` of that copy).
+    /// windows and `lastSessionState` of that copy). SR-O16: also of a
+    /// recently closed `about:sessionrestore` tab (reopened, it offers the
+    /// same session).
     pub interstitial_urls: Vec<String>,
 }
 
@@ -228,11 +230,17 @@ fn summarize_window(w: &Value) -> WindowSummary {
         tabs: w.get("tabs").and_then(Value::as_array).map(|ts| ts.iter().map(tab_url).collect()).unwrap_or_default(),
         closed_tabs: closed.len(),
         closed_urls: closed.iter().filter_map(|c| c.get("state")).map(tab_url).collect(),
+        // SR-O16: also a recently closed `about:sessionrestore` tab (a page-1
+        // launch defers a closed interstitial window into `_closedTabs`).
         interstitial_urls: w
             .get("tabs")
             .and_then(Value::as_array)
-            .map(|ts| ts.iter().flat_map(interstitial_urls).collect())
-            .unwrap_or_default(),
+            .map(|ts| ts.iter().collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(closed.iter().filter_map(|c| c.get("state")))
+            .flat_map(interstitial_urls)
+            .collect(),
     }
 }
 

@@ -206,6 +206,10 @@ pub struct SessionLaunch {
     pub click: Option<Click>,
     /// SR-F1: a click was requested (the name), whether or not a window for it came.
     pub click_requested: Option<String>,
+    /// SR-O16: the second click of `+click=Open+click=<button>` (in the
+    /// `about:sessionrestore` window of the Troubleshoot Mode browser).
+    pub then_click: Option<Click>,
+    pub then_click_requested: Option<String>,
     /// Visible Gecko top-level windows seen (`class: title`).
     pub windows: Vec<String>,
     /// Message boxes seen (then closed).
@@ -389,6 +393,19 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
             }
             (None, None) => {}
         }
+        match (&self.then_click, &self.then_click_requested) {
+            (Some(c), _) => {
+                let _ = write!(s, "  then (SR-O16): {}", c.render());
+            }
+            (None, Some(name)) => {
+                let _ = writeln!(
+                    s,
+                    "  then click '{name}' requested (SR-O16): no '{}' browser window after a working 'Open', nothing clicked",
+                    uia::SESSIONRESTORE_TITLE
+                );
+            }
+            (None, None) => {}
+        }
         let _ = writeln!(s, "  {}", self.cache.render());
         let _ = writeln!(s, "  {}", self.startup.render());
         let predicted = self.crash_tracking.predict().restart;
@@ -489,9 +506,11 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         }
     }
 
-    /// SR-F1: the requested click happened and worked.
+    /// SR-F1: the requested click happened and worked (SR-O16: and the
+    /// second one, if requested).
     pub fn click_ok(&self) -> bool {
         self.click.as_ref().is_some_and(Click::ok)
+            && (self.then_click_requested.is_none() || self.then_click.as_ref().is_some_and(Click::ok))
     }
 
     /// SR-O10 `NO-START`: a startup message box other than the lockout's,
@@ -1186,6 +1205,8 @@ fn drive(
     let mut final_write_then_killed = false;
     let mut hang: Option<crate::hang::HangCapture> = None;
     let mut clicked: Option<Click> = None;
+    // SR-O16: the second click of `+click=Open+click=<button>`.
+    let mut then_clicked: Option<Click> = None;
     // The downgrade window may be closed by the harness from then on (no
     // click requested: at once; click failed: at once; else 10 s after it).
     let mut downgrade_close_from: Option<Instant> = if click.is_none() { Some(start) } else { None };
@@ -1279,8 +1300,16 @@ fn drive(
                 updater::close_dialog(*hwnd);
             }
         }
-        // SR-F1: about:sessionrestore (the crash-loop interstitial).
-        if let (Some(spec), None) = (click.filter(|c| !c.is_troubleshoot()), clicked.as_ref()) {
+        // SR-F1: about:sessionrestore (the crash-loop interstitial); SR-O16:
+        // or the second click of `+click=Open+click=<button>`, once `Open` worked.
+        let restore_click = match click {
+            Some(c) if c.is_troubleshoot() => {
+                c.then.as_deref().filter(|_| clicked.as_ref().is_some_and(Click::ok) && then_clicked.is_none())
+            }
+            Some(c) => Some(c).filter(|_| clicked.is_none()),
+            None => None,
+        };
+        if let Some(spec) = restore_click {
             if let Some((hwnd, class, title)) = moz
                 .iter()
                 .find(|(_, class, title)| class == "MozillaWindowClass" && title.starts_with(uia::SESSIONRESTORE_TITLE))
@@ -1293,7 +1322,11 @@ fn drive(
                 if c.ok() {
                     c.after = Some(uia::observe_after(*hwnd, title));
                 }
-                clicked = Some(c);
+                if click.is_some_and(|c| c.is_troubleshoot()) {
+                    then_clicked = Some(c);
+                } else {
+                    clicked = Some(c);
+                }
                 moz = updater::find_moz_windows_in(pids.clone())
                     .into_iter()
                     .filter(|(_, _, title)| !title.contains(updater::DOWNGRADE_TITLE) && !title.contains(TROUBLESHOOT_TITLE))
@@ -1453,6 +1486,8 @@ fn drive(
         downgrade_window,
         click_requested: click.map(|c| c.requested.clone()),
         click: clicked,
+        then_click_requested: click.and_then(|c| c.then.as_ref()).map(|t| t.requested.clone()),
+        then_click: then_clicked,
         windows,
         dialogs,
         crashreporter,
