@@ -1308,6 +1308,7 @@ pub fn session_launch(
     if !firefox.exists() {
         return Err(format!("{} does not exist", firefox.display()));
     }
+    crate::crash_report::check_install(install, &format!("the {label} launch's tree"))?; // SR-O24
     ensure_session_user_js(profile)?;
     let dropped_geometry =
         if DROP_GEOMETRY.load(std::sync::atomic::Ordering::Relaxed) { drop_main_window(profile)? } else { None };

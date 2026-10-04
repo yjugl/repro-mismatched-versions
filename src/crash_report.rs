@@ -79,7 +79,8 @@
 //!   `CURL_HOME`. 141-147 clients upload through `firefox.exe
 //!   --backgroundtask crashreporterNetworkBackend` (Necko, no environment
 //!   lever on Windows) before curl and have no `MOZ_AUTOMATION` check: the
-//!   harness refuses those trees without `--crash-upload` (`check_trees`).
+//!   harness refuses those trees without `--crash-upload` (`check_trees`;
+//!   SR-O24 `check_install`: the tree of every launch, by its own version).
 //! - after a teardown that found a crash client (`contain_pending`, from
 //!   `updater::kill_firefox_in`) and with `--cleanup`: the harness's crash
 //!   reports are moved out of `pending\` (the isolated one: all of them;
@@ -299,6 +300,31 @@ pub fn check_trees(trees: &[(&str, &str)]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// SR-O24: `check_trees` on the tree a launch is about to start, by its
+/// own version: `application.ini` `[App] Version`, else `platform.ini`
+/// `[Build] Milestone`. Called where every harness launch of a quiescent
+/// tree starts (`session_launch::session_launch`,
+/// `updater::relaunch_on_profile_ui`, `verify_startup`, `stamp_profile`),
+/// so `--relaunch <run>`, `--session-seq <dir>:<exit>` steps, mix trees,
+/// seeds and repairs are covered whatever path picked the tree. A tree
+/// with neither file is let through (Firefox runs on its compiled-in app
+/// data; such a tree can only be a damaged harness tree, its binaries
+/// from FROM / TO, which `run()` checked). The mid-update spawns (sweep
+/// strays, the updater's callback) are not checked here: their tree is
+/// FROM / TO / a `--chain-mar` / `--chain-next` TO2, each checked before
+/// the sweep, and its `application.ini` may be mid-rename then.
+pub fn check_install(install: &Path, label: &str) -> Result<(), String> {
+    if crash_upload() {
+        return Ok(());
+    }
+    let version = crate::mar::read_ini_value(&install.join("application.ini"), "App", "Version")
+        .or_else(|| crate::mar::read_ini_value(&install.join("platform.ini"), "Build", "Milestone"));
+    match version {
+        Some(v) => check_trees(&[(&format!("{label} ({})", install.display()), &v)]),
+        None => Ok(()),
+    }
 }
 
 /// SR-O23: what a `crashreporter.exe` is doing, from its command line.

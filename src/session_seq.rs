@@ -1476,6 +1476,8 @@ pub fn session_seq(
             StepTree::Path(p) if !p.is_dir() => {
                 return Err(format!("--session-seq step '{}': {} is not a directory", s.text, p.display()));
             }
+            // SR-O24: refused before the seed, not at the step's launch.
+            StepTree::Path(p) => crate::crash_report::check_install(p, &format!("--session-seq step '{}'", s.text))?,
             StepTree::Mix if mix.is_none() => return Err(format!("--session-seq step '{}': the `mix` tree needs --mix", s.text)),
             _ => {}
         }

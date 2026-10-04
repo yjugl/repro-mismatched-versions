@@ -724,9 +724,14 @@ building blocks.
   `work\crash-home\` (`.curlrc` / `_curlrc`: proxy `127.0.0.1:9`), so the
   ESR 140 client, which has no test switch and uploads with `curl.exe`,
   fails to connect and its ping stays pending in the isolated store.
-  `check_trees` refuses 141-147 FROM / TO trees (their client uploads
-  through `firefox.exe --backgroundtask crashreporterNetworkBackend`
-  first, no lever). `host_env` gives the harness's PowerShell children the
+  `check_trees` refuses 141-147 FROM / TO / `--chain-mar` /
+  `--chain-next` TO2 trees (their client uploads through `firefox.exe
+  --backgroundtask crashreporterNetworkBackend` first, no lever); SR-O24
+  `check_install` (`application.ini` Version, else `platform.ini`
+  Milestone, neither = let through) does the same on the tree of every
+  quiescent-tree launch (`session_launch`, `relaunch_on_profile_ui`,
+  `verify_startup`, `stamp_profile`; up front for `--relaunch <run>` and
+  `--session-seq <dir>:` steps). `host_env` gives the harness's PowerShell children the
   real directories back. Not `MOZ_DISABLE_NONLOCAL_CONNECTIONS`: Firefox
   `MOZ_CRASH`es on a refused HTTP channel. `client_kind` reads a
   `crashreporter.exe` command line (`launch_tree::command_line_of`): only

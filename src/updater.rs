@@ -2825,6 +2825,7 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     if !firefox.exists() {
         return Ok(StartupCheck::NoExe);
     }
+    crate::crash_report::check_install(install_dir, "the startup-check tree")?; // SR-O24
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(profile_dir)?;
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
@@ -3113,6 +3114,7 @@ pub fn relaunch_on_profile_ui(
         });
     }
 
+    crate::crash_report::check_install(install_dir, "the relaunched tree")?; // SR-O24
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
     ensure_glean_pref(profile_dir)?; // SR-O21 (also an older run's profile)
     // SR-O15: `--startup-crashes` planted, and what the start's startup-crash
@@ -3333,6 +3335,7 @@ pub fn stamp_profile(
     linger: Duration,
 ) -> Result<Option<u64>, String> {
     let firefox = install_dir.join("firefox.exe");
+    crate::crash_report::check_install(install_dir, "the stamping tree")?; // SR-O24
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
     let start = Instant::now();
     let mut proc = firefox_command(&firefox, install_dir, profile_dir)

@@ -2592,6 +2592,7 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     if let Some(dir) = &cfg.relaunch {
         println!("
 == Relaunch of {} on a copy of its ffprofile ==", dir.display());
+        crash_report::check_install(&dir.join("install"), "--relaunch's tree")?; // SR-O24, before the copy
         let probe = work.join("relaunch-probe");
         if probe.exists() {
             std::fs::remove_dir_all(&probe).map_err(|e| format!("clean {}: {e}", probe.display()))?;
@@ -3344,6 +3345,8 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
                         app_ver(to2)
                     ));
                 }
+                // SR-O24: TO2 is installed (and its callback launched) by step 2 / 3.
+                crash_report::check_trees(&[(&format!("{flag} TO2"), &version)])?;
                 let manifest = manifest::Manifest::load_or_build(
                     &base,
                     &install_base_root.join(format!("firefox-{to2}.manifest.tsv")),
