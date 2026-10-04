@@ -313,6 +313,8 @@ struct Config {
     callback_remote: bool,
     /// `--callback-visible` (SR-O12): a visible callback, closed cleanly.
     callback_visible: bool,
+    /// `--callback-exit <EXIT>` (SR-O17): how the visible callback ends.
+    callback_exit: Option<session_launch::SessionExit>,
     lock_test: bool,
     interrupt_test: bool,
     complete_update: bool,
@@ -525,6 +527,7 @@ impl Default for Config {
             callback_profile: updater::CallbackProfile::Separate,
             callback_remote: false,
             callback_visible: false,
+            callback_exit: None,
             lock_test: false,
             interrupt_test: false,
             complete_update: false,
@@ -690,6 +693,15 @@ OPTIONS:
                           --stray-before / --staged / --chain /
                           --kill-at-discard / --lock-test / --interrupt-test /
                           --swap-test / --windbgx.
+    --callback-exit <EXIT>
+                          With --callback-visible (SR-O17): how the visible
+                          callback ends instead of clean (WM_CLOSE 2 s after its
+                          first recovery write): close<secs> (kept open, WM_CLOSE
+                          that long after its first sight, then as clean: a user
+                          who keeps the restarted Firefox open and closes it),
+                          wait<secs> (kept open, killed that long after: a crash
+                          / power loss), kill (killed at its first recovery
+                          write). The next launch is --session-relaunch's.
     --scan-logs <PATH>... Scan update.logs for the signature of a stale
                           .moz-backup restored by a rollback (G2), then
                           stop (no download/prepare). PATHs are files, or
@@ -1278,7 +1290,8 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           window 2 s after the first recovery.jsonlz4 write,
                           30 s for the exit), kill (kill the tree once
                           recovery.jsonlz4 holds the URLs), wait<secs> (kill
-                          after that long). Test-speed prefs are appended to
+                          after that long), close<secs> (SR-O17: WM_CLOSE that
+                          long after the start, then as clean). Test-speed prefs are appended to
                           user.js (2 s save interval, also when idle; no close
                           prompts; first-run pages off; console on stdout, to
                           console-<i>-<exit>.txt). Prints the marker hits, the
@@ -1385,7 +1398,9 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           <tree>:<exit>[+<mod>...]; tree = from, to, mix (the
                           --mix tree), or a path to an install directory
                           (copied to <dir>/install in turn, an update in
-                          place); exit = clean, kill, wait<secs> (a clean exit
+                          place); exit = clean, kill, wait<secs>, close<secs>
+                          (SR-O17: kept open, WM_CLOSE that long after the
+                          start, then as clean) (a clean exit
                           killed 30 s after WM_CLOSE but after a complete final
                           write is CLEAN-THEN-KILLED, accepted as clean); mods:
                           +headless (kill / wait only), +allow-downgrade,
@@ -1911,6 +1926,9 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             }
         }
     }
+    if cfg.callback_exit.is_some() && !cfg.callback_visible {
+        return Err("--callback-exit needs --callback-visible".to_string());
+    }
     if cfg.relaunch_visible && !cfg.relaunch_check && cfg.relaunch.is_none() {
         return Err("--relaunch-visible requires --relaunch-check or --relaunch <RUN>".to_string());
     }
@@ -2225,6 +2243,9 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
     }
     if cfg.callback_visible {
         updater::set_callback_visible(true);
+    }
+    if let Some(e) = cfg.callback_exit {
+        updater::set_callback_exit(e);
     }
 
     let channel_id = if cfg.nightly {
@@ -5364,7 +5385,7 @@ fn parse_args() -> Result<Option<Config>, String> {
                         None => (item, false),
                     };
                     let exit = session_launch::SessionExit::parse(mode).map_err(|e| format!("--session-launch: {e}"))?;
-                    if headless && exit == session_launch::SessionExit::Clean {
+                    if headless && exit.is_clean() {
                         return Err("--session-launch: clean+headless: a clean exit needs a window (WM_CLOSE)".to_string());
                     }
                     exits.push((exit, !headless));
@@ -5444,6 +5465,11 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--callback-remote" => cfg.callback_remote = true,
             "--callback-visible" => cfg.callback_visible = true,
+            "--callback-exit" => {
+                let v = next_val(&mut args, "--callback-exit")?;
+                cfg.callback_exit =
+                    Some(session_launch::SessionExit::parse(&v).map_err(|e| format!("--callback-exit: {e}"))?);
+            }
             "--split-dirty" => cfg.split_dirty = true,
             "--lock-test" => cfg.lock_test = true,
             "--interrupt-test" => cfg.interrupt_test = true,

@@ -122,17 +122,23 @@ pub enum SessionExit {
     Clean,
     KillAfterWrite,
     Wait(Duration),
+    /// SR-O17 `close<secs>`: kept open, then `WM_CLOSE` `secs` after the
+    /// launch's start (once settled), then as `Clean` (30 s exit wait,
+    /// CLEAN-THEN-KILLED): a user who keeps the window open and closes it.
+    CloseAfter(Duration),
 }
 
 impl SessionExit {
-    /// `clean`, `kill` (KillAfterWrite) or `wait<secs>`.
+    /// `clean`, `kill` (KillAfterWrite), `wait<secs>` or `close<secs>`.
     pub fn parse(s: &str) -> Result<SessionExit, String> {
+        let secs = |p: &str| s.strip_prefix(p).map(str::parse::<u64>).and_then(Result::ok).map(Duration::from_secs);
         match s {
             "clean" => Ok(SessionExit::Clean),
             "kill" => Ok(SessionExit::KillAfterWrite),
-            _ => match s.strip_prefix("wait").map(str::parse::<u64>) {
-                Some(Ok(secs)) => Ok(SessionExit::Wait(Duration::from_secs(secs))),
-                _ => Err(format!("unknown session exit '{s}' (clean, kill, wait<secs>)")),
+            _ => match (secs("wait"), secs("close")) {
+                (Some(d), _) => Ok(SessionExit::Wait(d)),
+                (_, Some(d)) => Ok(SessionExit::CloseAfter(d)),
+                _ => Err(format!("unknown session exit '{s}' (clean, kill, wait<secs>, close<secs>)")),
             },
         }
     }
@@ -142,7 +148,13 @@ impl SessionExit {
             SessionExit::Clean => "clean".to_string(),
             SessionExit::KillAfterWrite => "kill".to_string(),
             SessionExit::Wait(d) => format!("wait{}", d.as_secs()),
+            SessionExit::CloseAfter(d) => format!("close{}", d.as_secs()),
         }
+    }
+
+    /// Ended by `WM_CLOSE` (needs a window): `Clean` or `CloseAfter`.
+    pub fn is_clean(&self) -> bool {
+        matches!(self, SessionExit::Clean | SessionExit::CloseAfter(_))
     }
 }
 
@@ -1270,7 +1282,7 @@ pub fn session_launch(
 ) -> Result<SessionLaunch, String> {
     // SR-O9: the purge request belongs to this launch, whatever happens to it.
     let purge_requested = PURGE_NEXT.swap(false, std::sync::atomic::Ordering::Relaxed);
-    if exit == SessionExit::Clean && !visible {
+    if exit.is_clean() && !visible {
         return Err("a clean exit needs a visible launch (WM_CLOSE on its window)".to_string());
     }
     if click.is_some() && !visible {
@@ -1462,7 +1474,8 @@ pub fn adopt_pre(profile: &Path, start: Instant, start_sys: SystemTime) -> Adopt
 /// launch's), `ignore` = processes never taken for a restart (its
 /// launcher). `before_read` runs once the launch is over, before its console
 /// `console-<label>.txt` is read (the callback has no stdout: its log is
-/// assembled there).
+/// assembled there). SR-O17: `exit` other than `Clean` (`--callback-exit`):
+/// kept open then closed (`close<secs>`) or killed (`wait<secs>`, `kill`).
 #[allow(clippy::too_many_arguments)]
 pub fn adopt_launch(
     install: &Path,
@@ -1471,6 +1484,7 @@ pub fn adopt_launch(
     ignore: &[u32],
     pre: AdoptPre,
     expect: &[String],
+    exit: SessionExit,
     label: &str,
     before_read: &dyn Fn(&Path),
 ) -> SessionLaunch {
@@ -1485,7 +1499,7 @@ pub fn adopt_launch(
         label: label.to_string(),
         urls: Vec::new(),
         expect: expect.to_vec(),
-        exit: SessionExit::Clean,
+        exit,
         visible: true,
         console: console.clone(),
         dropped_geometry: pre.dropped_geometry,
@@ -1709,11 +1723,18 @@ fn drive(
         let write_ms = if settled && settled_ms.is_none() { recovery_ms.or(recovery_any_ms) } else { recovery_ms };
         let mut kill = false;
         match exit {
-            SessionExit::Clean => {
-                // Settled, then the first recovery write (+ CLOSE_AFTER_WRITE), or 20 s.
-                let ready = settled
-                    && (write_ms.is_some_and(|w| ms(now) >= w + CLOSE_AFTER_WRITE.as_millis() as u64)
-                        || elapsed >= SETTLE_TIMEOUT);
+            SessionExit::Clean | SessionExit::CloseAfter(_) => {
+                // Settled, then the first recovery write (+ CLOSE_AFTER_WRITE), or 20 s;
+                // SR-O17 `close<secs>`: settled and `secs` from the start.
+                let (ready, no_window_at) = match exit {
+                    SessionExit::CloseAfter(d) => (settled && elapsed >= d, d.max(SETTLE_TIMEOUT) + NO_WINDOW_TIMEOUT),
+                    _ => (
+                        settled
+                            && (write_ms.is_some_and(|w| ms(now) >= w + CLOSE_AFTER_WRITE.as_millis() as u64)
+                                || elapsed >= SETTLE_TIMEOUT),
+                        SETTLE_TIMEOUT + NO_WINDOW_TIMEOUT,
+                    ),
+                };
                 let browser: Vec<usize> =
                     moz.iter().filter(|(_, class, _)| class == "MozillaWindowClass").map(|(h, _, _)| *h).collect();
                 match close_at {
@@ -1724,7 +1745,7 @@ fn drive(
                         closed_windows = browser.len();
                         close_at = Some(now);
                     }
-                    None if ready && elapsed >= SETTLE_TIMEOUT + NO_WINDOW_TIMEOUT => {
+                    None if ready && elapsed >= no_window_at => {
                         clean_exit_failed = Some("no browser window to close".to_string());
                         kill = true;
                     }
@@ -1965,7 +1986,7 @@ pub fn session_launch_test(
         let mut checks: Vec<(String, bool)> = Vec::new();
         checks.push((format!("{} marker hit(s) of {}", r.hits.iter().filter(|h| expected.paths.contains(&h.path)).count(), n), r.all_hit()));
         match exit {
-            SessionExit::Clean => {
+            SessionExit::Clean | SessionExit::CloseAfter(_) => {
                 // SR-O1: a launch killed after a complete final write counts as clean (SR-C1).
                 checks.push((
                     format!("exit 0, or CLEAN-THEN-KILLED ({})", r.end_label()),

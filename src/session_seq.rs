@@ -793,8 +793,8 @@ click=<name>, free=<BYTES>, hold=<BYTES>, unfill, pref=<NAME>=<VALUE>)"
                 mods.push(m);
             }
         }
-        if mods.contains(&StepMod::Headless) && exit == SessionExit::Clean {
-            return Err(format!("step '{s}': +headless needs a kill or wait<secs> exit (a clean exit needs a window)"));
+        if mods.contains(&StepMod::Headless) && exit.is_clean() {
+            return Err(format!("step '{s}': +headless needs a kill or wait<secs> exit (a clean or close<secs> exit needs a window)"));
         }
         if mods.contains(&StepMod::Headless) && click.is_some() {
             return Err(format!("step '{s}': +click needs a visible launch (not +headless)"));

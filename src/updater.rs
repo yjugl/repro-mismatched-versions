@@ -4223,8 +4223,13 @@ impl CallbackInfo {
         match &self.session {
             Some(l) => {
                 let (g, o) = l.hit_count();
+                // SR-O17: a --callback-exit other than clean is named.
+                let mode = match l.exit_mode {
+                    crate::session_launch::SessionExit::Clean => String::new(),
+                    m => format!(" (--callback-exit {})", m.label()),
+                };
                 format!(
-                    "VISIBLE {} (hits {g}/{o}, {}, startup cache {})",
+                    "VISIBLE {} (hits {g}/{o}, {}{mode}, startup cache {})",
                     crate::session_seq::StepVerdict::of(l).text(),
                     l.end_label(),
                     l.cache.short()
@@ -4603,11 +4608,19 @@ impl CallbackWatch {
             return;
         };
         let urls = crate::session::read_seed_urls(&v.run_dir.join("session-seed.txt"));
-        println!("    callback (visible, SR-O12): {note}; closing it after its first recovery write ...");
+        let exit = callback_exit();
+        let how = match exit {
+            crate::session_launch::SessionExit::Clean => "closing it after its first recovery write".to_string(),
+            crate::session_launch::SessionExit::CloseAfter(d) => format!("keeping it open, closing it {} s after its first sight (SR-O17)", d.as_secs()),
+            crate::session_launch::SessionExit::Wait(d) => format!("keeping it open, killing it {} s after its first sight (SR-O17)", d.as_secs()),
+            crate::session_launch::SessionExit::KillAfterWrite => "killing it at its first recovery write (SR-O17)".to_string(),
+        };
+        println!("    callback (visible, SR-O12): {note}; {how} ...");
         let ignore: Vec<u32> = if browser != launcher { vec![launcher] } else { Vec::new() };
         let run_dir = v.run_dir.clone();
         let merge = move |console: &Path| merge_callback_log(&run_dir, console);
-        let launch = crate::session_launch::adopt_launch(&v.install, &v.profile, browser, &ignore, pre, &urls, "callback", &merge);
+        let launch =
+            crate::session_launch::adopt_launch(&v.install, &v.profile, browser, &ignore, pre, &urls, exit, "callback", &merge);
         let mut info = self.shared.lock().unwrap();
         info.visible_note = note;
         info.session = Some(launch);
@@ -4681,6 +4694,19 @@ pub fn set_callback_visible(on: bool) {
 
 fn callback_visible() -> bool {
     CALLBACK_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CALLBACK_EXIT: std::sync::Mutex<Option<crate::session_launch::SessionExit>> = std::sync::Mutex::new(None);
+
+/// `--callback-exit` (SR-O17): set once, before the sweep. How the visible
+/// callback's drive ends it (default `Clean`, SR-O12): `close<secs>` = kept
+/// open, then `WM_CLOSE`; `wait<secs>` / `kill` = killed.
+pub fn set_callback_exit(exit: crate::session_launch::SessionExit) {
+    *CALLBACK_EXIT.lock().unwrap() = Some(exit);
+}
+
+fn callback_exit() -> crate::session_launch::SessionExit {
+    CALLBACK_EXIT.lock().unwrap().unwrap_or(crate::session_launch::SessionExit::Clean)
 }
 
 /// SR-O12: the callback's console. `Dump` = every `dump()` (the SessionStore
