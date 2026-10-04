@@ -30,7 +30,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
@@ -39,6 +40,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::session::{self, PrefsFile};
+use crate::session_launch::{TroubleshootPrompt, TROUBLESHOOT_TITLE};
 use crate::updater;
 
 /// FILETIME ticks (100 ns) between 1601-01-01 and the Unix epoch.
@@ -155,7 +157,9 @@ pub struct LaunchTree {
 
 impl LaunchTree {
     pub fn new(root: u32, install: &Path, start: SystemTime) -> LaunchTree {
-        let mut prefix = install.to_string_lossy().to_lowercase();
+        // SR-O15: absolute, as the image paths are (`--relaunch work/<run>` is relative).
+        let install = std::path::absolute(install).unwrap_or_else(|_| install.to_path_buf());
+        let mut prefix = install.to_string_lossy().replace('/', "\\").to_lowercase();
         if !prefix.ends_with('\\') {
             prefix.push('\\');
         }
@@ -415,5 +419,308 @@ max_resumed_crashes {}{}, parent.lock mtime {}{}; {}: {verdict}",
             if self.env.is_empty() { String::new() } else { format!(", env {}", self.env.join(" ")) },
             p.why
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SR-O15: the restart followed in the other launch paths
+
+/// `--startup-crashes <N>` (SR-O15): before each launch `Follow` drives
+/// (`relaunch_on_profile_ui`, `verify_startup`, the SR-D2 stray), the
+/// profile's startup-crash bookkeeping is planted (`plant_startup_crashes`).
+/// -1 = off.
+static STARTUP_CRASHES: AtomicI64 = AtomicI64::new(-1);
+
+pub fn set_startup_crashes(n: Option<i64>) {
+    STARTUP_CRASHES.store(n.unwrap_or(-1), Ordering::Relaxed);
+}
+
+/// `last_success` planted this long before the launch (s).
+const PLANT_LAST_SUCCESS_AGO_S: u64 = 3600;
+/// `parent.lock` mtime planted this long before the launch (s).
+const PLANT_LOCK_AGO_S: u64 = 60;
+
+/// SR-O15 `--startup-crashes <N>`: make `profile` look as if its previous
+/// start crashed after `n` counted startup crashes: `prefs.js` gets
+/// `toolkit.startup.recent_crashes = n` and `toolkit.startup.last_success` =
+/// 1 h ago, `parent.lock` (created if missing, the previous start's lock on
+/// Windows) gets an mtime 60 s ago. `TrackStartupCrashBegin` then counts one
+/// more crash (lock > 10 s from `last_success`, within 6 h): `n + 1`, an
+/// automatic Troubleshoot Mode restart when that exceeds
+/// `max_resumed_crashes` (3), i.e. from `n` = 3 (`CrashTracking::predict`
+/// says it). Firefox must not be running on the profile. The record line.
+pub fn plant_startup_crashes(profile: &Path, n: i64) -> Result<String, String> {
+    let now = SystemTime::now();
+    let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = now_s.saturating_sub(PLANT_LAST_SUCCESS_AGO_S);
+    std::fs::create_dir_all(profile).map_err(|e| format!("create {}: {e}", profile.display()))?;
+    let prefs = profile.join("prefs.js");
+    crate::session_seq::set_pref_line(&prefs, PREF_RECENT_CRASHES, Some(&n.to_string()))?;
+    crate::session_seq::set_pref_line(&prefs, PREF_LAST_SUCCESS, Some(&last.to_string()))?;
+    let lock = profile.join("parent.lock");
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|e| format!("open {}: {e}", lock.display()))?;
+    f.set_modified(now - Duration::from_secs(PLANT_LOCK_AGO_S))
+        .map_err(|e| format!("set the mtime of {}: {e}", lock.display()))?;
+    Ok(format!(
+        "--startup-crashes {n} (SR-O15): planted {PREF_RECENT_CRASHES} = {n}, {PREF_LAST_SUCCESS} = {last} \
+({PLANT_LAST_SUCCESS_AGO_S} s ago), parent.lock mtime {PLANT_LOCK_AGO_S} s ago (the previous start crashed)"
+    ))
+}
+
+/// How long a headless launch is followed once its predicted Troubleshoot
+/// Mode restart is seen: the prompt is a modal window of a headless process
+/// (no HWND to close), so it would wait until the launch's timeout (SR-O7
+/// `k1`); the launch is ended (killed) this long after the restart instead.
+pub const HEADLESS_PROMPT_GRACE: Duration = Duration::from_secs(5);
+
+/// SR-O15: a launch outside `session_launch` followed across a Troubleshoot
+/// Mode restart (SR-O7): its `LaunchTree`, the startup-crash prediction read
+/// before the spawn, and the prompt (visible: recorded through UI
+/// Automation and closed = quit; headless: invisible, the launch ended
+/// `HEADLESS_PROMPT_GRACE` after the predicted restart). The caller polls
+/// it, reports its launched process's exit (`root_exited`), stops at
+/// `done()` (or kills with `kill()`), then takes the record (`finish`).
+pub struct Follow {
+    tree: LaunchTree,
+    crash_tracking: CrashTracking,
+    planted: Option<Result<String, String>>,
+    visible: bool,
+    start: Instant,
+    launcher_exit: Option<(Option<i32>, u64)>,
+    prompt: Option<TroubleshootPrompt>,
+    prompt_closed_at: Option<Instant>,
+    first_restart_at: Option<Instant>,
+    headless_ended: bool,
+}
+
+/// What `Follow::prepare` did before the spawn.
+pub struct FollowPre {
+    planted: Option<Result<String, String>>,
+    crash_tracking: CrashTracking,
+}
+
+impl Follow {
+    /// Before the spawn: `--startup-crashes` planted, then what the start's
+    /// startup-crash check will read.
+    pub fn prepare(profile: &Path) -> FollowPre {
+        let n = STARTUP_CRASHES.load(Ordering::Relaxed);
+        let planted = (n >= 0).then(|| plant_startup_crashes(profile, n));
+        FollowPre { planted, crash_tracking: CrashTracking::read(profile) }
+    }
+
+    /// Right after the spawn of `root` from `install` at `start` / `start_sys`.
+    pub fn new(pre: FollowPre, root: u32, install: &Path, start: Instant, start_sys: SystemTime, visible: bool) -> Follow {
+        Follow {
+            tree: LaunchTree::new(root, install, start_sys),
+            crash_tracking: pre.crash_tracking,
+            planted: pre.planted,
+            visible,
+            start,
+            launcher_exit: None,
+            prompt: None,
+            prompt_closed_at: None,
+            first_restart_at: None,
+            headless_ended: false,
+        }
+    }
+
+    fn ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    /// One poll: restart processes adopted, the Troubleshoot Mode prompt
+    /// recorded and closed (visible). The launch's pids (the launched
+    /// process's tree and every live restart process's).
+    pub fn poll(&mut self) -> Vec<u32> {
+        let pids = self.tree.poll(self.ms());
+        if self.first_restart_at.is_none() && self.tree.restarted() {
+            self.first_restart_at = Some(Instant::now());
+        }
+        if self.visible {
+            for (hwnd, class, title) in updater::find_moz_windows_in(pids.clone()) {
+                if !title.contains(TROUBLESHOOT_TITLE) {
+                    continue;
+                }
+                if self.prompt.is_none() {
+                    let seen_ms = self.ms();
+                    let text = updater::uia_text(hwnd, Duration::from_secs(10));
+                    self.prompt = Some(TroubleshootPrompt {
+                        window: format!("{class}: {title}"),
+                        text,
+                        seen_ms,
+                        in_restart: self.tree.restarted(),
+                        closes: 0,
+                        continued: false,
+                    });
+                }
+                if self.prompt_closed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                    updater::close_dialog(hwnd);
+                    if let Some(p) = self.prompt.as_mut() {
+                        p.closes += 1;
+                    }
+                    self.prompt_closed_at = Some(Instant::now());
+                }
+            }
+        }
+        pids
+    }
+
+    /// The launched process exited (`code`, `None` = unknown). Once.
+    pub fn root_exited(&mut self, code: Option<i32>) {
+        if self.launcher_exit.is_none() {
+            self.launcher_exit = Some((code, self.ms()));
+            // One more look: the restart process, if any, is up by now.
+            self.poll();
+        }
+    }
+
+    pub fn root_has_exited(&self) -> bool {
+        self.launcher_exit.is_some()
+    }
+
+    /// The launch is over by itself: the launched process exited and no
+    /// restart process is alive.
+    pub fn done(&self) -> bool {
+        self.launcher_exit.is_some() && !self.tree.alive()
+    }
+
+    /// The exit code the launch ended with: the followed restart process's,
+    /// else the launched process's.
+    pub fn exit_code(&self) -> Option<i32> {
+        match self.tree.followed() {
+            Some(r) => r.exit.map(|e| e.0),
+            None => self.launcher_exit.and_then(|e| e.0),
+        }
+    }
+
+    /// Headless: the predicted restart has been followed `HEADLESS_PROMPT_GRACE`
+    /// and is still running (its invisible prompt waits): end the launch
+    /// (`end_headless_prompt`).
+    pub fn headless_prompt_wait(&self) -> bool {
+        !self.visible
+            && self.tree.alive()
+            && self.crash_tracking.predict().restart
+            && self.first_restart_at.is_some_and(|t| t.elapsed() >= HEADLESS_PROMPT_GRACE)
+    }
+
+    /// End a headless launch at its invisible prompt: the restart processes
+    /// are killed (the caller kills its own tree).
+    pub fn end_headless_prompt(&mut self) {
+        self.headless_ended = true;
+        self.tree.kill();
+    }
+
+    /// Kill every live restart process (the caller kills the launched tree).
+    pub fn kill(&mut self) {
+        self.tree.kill();
+    }
+
+    /// The Troubleshoot Mode prompt was seen (visible).
+    pub fn prompt_seen(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// The record (the tree's handles are closed). `ended_before`: the start
+    /// ended before the startup-crash check (the downgrade lockout, a
+    /// NO-START message box).
+    pub fn finish(self, ended_before: bool) -> FollowRecord {
+        let restarted = self.tree.restarted();
+        let restart_render = self.tree.render(self.launcher_exit);
+        FollowRecord {
+            crash_tracking: self.crash_tracking,
+            planted: self.planted,
+            visible: self.visible,
+            restarted,
+            restart_render,
+            prompt: self.prompt,
+            headless_ended: self.headless_ended,
+            ended_before,
+        }
+    }
+}
+
+/// `Follow`'s record (SR-O15).
+#[derive(Clone, Debug)]
+pub struct FollowRecord {
+    pub crash_tracking: CrashTracking,
+    /// `--startup-crashes`: the planting line, or why it failed.
+    pub planted: Option<Result<String, String>>,
+    pub visible: bool,
+    pub restarted: bool,
+    /// `LaunchTree::render` (empty without a restart).
+    pub restart_render: String,
+    pub prompt: Option<TroubleshootPrompt>,
+    /// Headless: ended `HEADLESS_PROMPT_GRACE` after the predicted restart.
+    pub headless_ended: bool,
+    /// The start ended before the startup-crash check (`Follow::finish`).
+    pub ended_before: bool,
+}
+
+impl FollowRecord {
+    /// `TROUBLESHOOT` (as `SessionLaunch::troubleshoot`): the Troubleshoot
+    /// Mode prompt seen (and closed = quit), or, headless, a restart where
+    /// the startup-crash tracking predicted it. The detail.
+    pub fn troubleshoot(&self) -> Option<String> {
+        let p = self.crash_tracking.predict();
+        let closed = |t: &TroubleshootPrompt| if t.closes > 0 { "closed = quit" } else { "not closed" };
+        match &self.prompt {
+            Some(t) if t.automatic() => Some(format!(
+                "automatic Troubleshoot Mode{}, recent_crashes {}; prompt {}",
+                if self.restarted { " restart" } else { "" },
+                p.recent_after,
+                closed(t)
+            )),
+            Some(t) => Some(format!("requested Troubleshoot Mode prompt; {}", closed(t))),
+            None if !self.visible && self.restarted && p.restart => Some(format!(
+                "automatic Troubleshoot Mode restart (headless: prompt not visible{}), recent_crashes {}",
+                if self.headless_ended {
+                    format!(", launch ended {} s after the restart", HEADLESS_PROMPT_GRACE.as_secs())
+                } else {
+                    String::new()
+                },
+                p.recent_after
+            )),
+            None => None,
+        }
+    }
+
+    /// Worth reporting: planted, restarted, a restart predicted, or a prompt.
+    pub fn notable(&self) -> bool {
+        self.planted.is_some() || self.restarted || self.prompt.is_some() || self.crash_tracking.predict().restart
+    }
+
+    /// Report lines, each indented by two spaces.
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        match &self.planted {
+            Some(Ok(l)) => {
+                let _ = writeln!(s, "  {l}");
+            }
+            Some(Err(e)) => {
+                let _ = writeln!(s, "  --startup-crashes (SR-O15): planting FAILED: {e}");
+            }
+            None => {}
+        }
+        let predicted = self.crash_tracking.predict().restart;
+        let observed = if self.restarted { "a restart" } else { "no restart" };
+        let note = match (predicted, self.restarted) {
+            (true, false) if self.ended_before => " (the start ended before the startup-crash check: lockout / message box)",
+            (p, r) if p != r => " (MISMATCH)",
+            _ => "",
+        };
+        let _ = writeln!(s, "  {}; observed: {observed}{note}", self.crash_tracking.render());
+        s.push_str(&self.restart_render);
+        if let Some(t) = &self.prompt {
+            let _ = writeln!(s, "  {}", t.render());
+        }
+        if let Some(t) = self.troubleshoot() {
+            let _ = writeln!(s, "  TROUBLESHOOT (SR-O15): {t}");
+        }
+        s
     }
 }

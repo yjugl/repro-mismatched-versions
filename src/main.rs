@@ -353,6 +353,9 @@ struct Config {
     /// `--stray-write-any` (SR5-run): `kill-after-write` / `close` act on the
     /// stray's first `recovery.jsonlz4` write whatever it holds.
     stray_write_any: bool,
+    /// `--startup-crashes <N>` (SR-O15): plant N counted startup crashes and a
+    /// crashed previous start before each relaunch / verify / SR-D2 stray launch.
+    startup_crashes: Option<i64>,
     /// `--probe-open FILE` (G12): with `--pause-at`, try a shared read open
     /// of FILE at the pause instead of launching a stray.
     probe_open: Option<String>,
@@ -548,6 +551,7 @@ impl Default for Config {
             stray_exit: None,
             stray_visible: false,
             stray_write_any: false,
+            startup_crashes: None,
             probe_open: None,
             hold_at_trigger: None,
             stray_before: false,
@@ -741,6 +745,23 @@ OPTIONS:
                           `Create New Profile` (`extra1`) writes the real
                           %APPDATA%\\Mozilla\\Firefox\\profiles.ini: refused
                           unless BUG1681745_VM=1 (the SR1 VM scripts only).
+    --startup-crashes <N>  (SR-O15) Before each relaunch (--relaunch-check and
+                          its control, --relaunch, --swap-test), --verify /
+                          --interrupt-test startup check and SR-D2 stray
+                          (--stray-exit kill-after-write|close), plant N
+                          counted startup crashes in the launch's profile:
+                          prefs.js toolkit.startup.recent_crashes = N and
+                          last_success = 1 h ago, parent.lock mtime 60 s ago
+                          (the previous start crashed), so the start counts
+                          N + 1 and, from N = 3 (> max_resumed_crashes),
+                          restarts into automatic Troubleshoot Mode. Every
+                          one of those launches follows the restart anyway
+                          (the startup-crash prediction is in its report):
+                          the prompt is recorded and closed (= quit;
+                          headless: invisible, the launch is ended 5 s after
+                          the predicted restart): TROUBLESHOOT (relaunch
+                          verdict, --verify inconclusive, interrupt test 1
+                          INCONCLUSIVE = FAIL, the stray's summary)
     --split-dirty         In the sweep report and tallies, show an UPDATED-DIRTY
                           attempt whose only residue is updater.exe moved to
                           tobedeleted\\ (the in-place updater's own in-use exe,
@@ -1783,6 +1804,20 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
         return Err("--stray-write-any needs --stray-exit kill-after-write|close".to_string());
     }
     crate::stray_session::set_write_any(cfg.stray_write_any);
+    if cfg.startup_crashes.is_some()
+        && !(cfg.relaunch_check
+            || cfg.relaunch.is_some()
+            || cfg.verify
+            || cfg.interrupt_test
+            || cfg.swap_test
+            || cfg.stray_exit.and_then(updater::StrayExit::session_end).is_some())
+    {
+        return Err(
+            "--startup-crashes needs a followed launch: --relaunch-check, --relaunch, --swap-test, --verify, --interrupt-test or --stray-exit kill-after-write|close"
+                .to_string(),
+        );
+    }
+    crate::launch_tree::set_startup_crashes(cfg.startup_crashes);
     if cfg.stray_exit == Some(updater::StrayExit::Close) && !cfg.stray_visible {
         return Err("--stray-exit close needs --stray-visible (WM_CLOSE on the stray's window)".to_string());
     }
@@ -2748,6 +2783,12 @@ used, so restored tabs will not reach the marker (the on-disk seed verdicts stil
             }
             updater::StartupCheck::SpawnFailed(e) => {
                 println!("  FAIL: firefox.exe could not be started: {e}");
+                results[0] = "FAIL";
+                fail_count += 1;
+            }
+            updater::StartupCheck::Troubleshoot(t) => {
+                // SR-O15: the profile's startup-crash count, not the tree.
+                println!("  INCONCLUSIVE (counted as a failure): TROUBLESHOOT ({t})");
                 results[0] = "FAIL";
                 fail_count += 1;
             }
@@ -4073,6 +4114,14 @@ fn report_damaged(
   -> cannot start (Windows refused to load it)");
                         return Ok(ExitCode::SUCCESS);
                     }
+                    updater::StartupCheck::Troubleshoot(t) => {
+                        // SR-O15: the verify profile's startup-crash count, not the tree.
+                        println!(
+                            "firefox.exe restarted into Troubleshoot Mode: TROUBLESHOOT ({t})
+  -> inconclusive (the profile's startup-crash count, not the tree; launch it yourself to observe)"
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -4641,17 +4690,20 @@ fn print_relaunch_tally(
     split_dirty: bool,
 ) {
     use profile::ProfileVerdict::{Ahead, NoStamp, NotAhead};
-    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, NoExe, NoStart, Started};
+    use updater::RelaunchVerdict::{Crashed, Exited, Lockout, NoExe, NoStart, Started, Troubleshoot};
     if tally.is_empty() {
         return;
     }
-    let cols = [Some(Lockout), Some(Started), Some(Crashed), Some(NoStart), Some(Exited), Some(NoExe), None];
+    let cols =
+        [Some(Lockout), Some(Started), Some(Crashed), Some(NoStart), Some(Exited), Some(NoExe), Some(Troubleshoot), None];
     let states = tally_states(split_dirty);
     let w = states.iter().map(|s| s.len() + " x NOT-AHEAD".len() + 1).max().unwrap_or(0).max(26);
     println!("\n== Tally: tree state x profile verdict x relaunch verdict ({} attempts) ==", tally.len());
     print!("  {:<w$}", "");
-    for c in cols {
-        print!("{:>9}", c.map_or("-", |v| v.label()));
+    // Column widths: 9, wider for a longer label (TROUBLESHOOT, SR-O15).
+    let cw: Vec<usize> = cols.iter().map(|c| c.map_or(1, |v| v.label().len()).max(8) + 1).collect();
+    for (c, cw) in cols.iter().zip(&cw) {
+        print!("{:>cw$}", c.map_or("-", |v| v.label()));
     }
     println!();
     for state in states {
@@ -4664,8 +4716,8 @@ fn print_relaunch_tally(
                 continue;
             }
             print!("  {:<w$}", format!("{state} x {}", pv.label()));
-            for n in row {
-                print!("{n:>9}");
+            for (n, cw) in row.iter().zip(&cw) {
+                print!("{n:>cw$}");
             }
             println!();
         }
@@ -5568,6 +5620,11 @@ fn parse_args() -> Result<Option<Config>, String> {
             }
             "--stray-visible" => cfg.stray_visible = true,
             "--stray-write-any" => cfg.stray_write_any = true,
+            "--startup-crashes" => {
+                let v = next_val(&mut args, "--startup-crashes")?;
+                cfg.startup_crashes =
+                    Some(v.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| format!("bad --startup-crashes: {v} (a count >= 0)"))?);
+            }
             "--nightly" => cfg.nightly = true,
             "--version" => cfg.version = Some(next_val(&mut args, "--version")?),
             "--from-version" => cfg.from_version = Some(next_val(&mut args, "--from-version")?),

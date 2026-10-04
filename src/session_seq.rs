@@ -1121,7 +1121,7 @@ const ONCE_PREF: &str = "browser.sessionstore.resume_session_once";
 
 /// Set (`Some(raw value)`) or remove (`None`) the `user_pref` line of `name`
 /// in the prefs file `path`, every other line kept as it is.
-fn set_pref_line(path: &Path, name: &str, value: Option<&str>) -> Result<(), String> {
+pub(crate) fn set_pref_line(path: &Path, name: &str, value: Option<&str>) -> Result<(), String> {
     let text = match fs::read(path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

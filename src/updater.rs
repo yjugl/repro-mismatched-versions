@@ -1744,6 +1744,9 @@ fn launch_during_update_inner(
                 let session_end = spec.stray_exit.session_end();
                 let stray_console = run_dir.join("console-stray.txt");
                 let stray_before_names = crate::stray_session::session_names(&profile_dir);
+                // SR-O15: an SR-D2 stray is followed across a Troubleshoot
+                // Mode restart (`--startup-crashes` planted before its spawn).
+                let mut stray_follow_pre = session_end.map(|_| crate::launch_tree::Follow::prepare(&profile_dir));
                 let stray_start_sys = std::time::SystemTime::now();
                 let stray_start = Instant::now();
                 let spawned = if spec.stray_visible || session_end.is_some() {
@@ -1777,6 +1780,9 @@ fn launch_during_update_inner(
                     if let Some(w) = cb_slot.as_ref() {
                         w.set_stray(ff.id());
                     }
+                    let stray_follow = stray_follow_pre.take().map(|pre| {
+                        crate::launch_tree::Follow::new(pre, ff.id(), &install_dir, stray_start, stray_start_sys, spec.stray_visible)
+                    });
                     watch = StampWatch::new(&profile_dir, &update_log);
                     let stamp_deadline = Instant::now() + Duration::from_secs(20);
                     loop {
@@ -1811,9 +1817,9 @@ fn launch_during_update_inner(
                         thread::sleep(Duration::from_millis(500));
                     }
                     // 4'. SR-D2: kill-after-write / close once it wrote its session.
-                    if let Some(end) = session_end {
+                    if let (Some(end), Some(follow)) = (session_end, stray_follow) {
                         let ss = crate::stray_session::end_stray(
-                            ff, &install_dir, &profile_dir, end, spec.stray_visible,
+                            ff, follow, &install_dir, &profile_dir, end, spec.stray_visible,
                             stray_start, stray_start_sys, &stray_console, &stray_before_names,
                         );
                         println!("    {}", ss.summary());
@@ -2807,6 +2813,11 @@ pub enum StartupCheck {
     /// os error 14001, side-by-side configuration, when the CRT DLLs it
     /// imports are missing from the tree): the error message.
     SpawnFailed(String),
+    /// SR-O15: the start restarted into automatic Troubleshoot Mode (the
+    /// profile's startup-crash count, not the tree; headless, so the
+    /// predicted restart is ended `launch_tree::HEADLESS_PROMPT_GRACE` after
+    /// it): inconclusive about the tree. The detail.
+    Troubleshoot(String),
 }
 
 pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupCheck, String> {
@@ -2817,26 +2828,40 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     fs::create_dir_all(profile_dir).map_err(|e| format!("create profile dir: {e}"))?;
     write_harness_user_js(profile_dir)?;
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
+    // SR-O15: `--startup-crashes` planted; the restart prediction.
+    let follow_pre = crate::launch_tree::Follow::prepare(profile_dir);
+    let start_sys = std::time::SystemTime::now();
+    let start = Instant::now();
     let mut proc = match firefox_command(&firefox, install_dir, profile_dir).spawn() {
         Ok(p) => p,
         Err(e) => return Ok(StartupCheck::SpawnFailed(e.to_string())),
     };
+    let mut follow = crate::launch_tree::Follow::new(follow_pre, proc.id(), install_dir, start, start_sys, false);
 
     // A startup error (e.g. "Platform version ... is not compatible" for an
     // exe/xul mismatch) is a blocking MessageBoxW even under --headless: close
     // it so Firefox exits with its error code instead of looking "still running".
-    let start = Instant::now();
     let mut dialog: Option<String> = None;
     let exit = loop {
-        match proc.try_wait() {
-            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
-            Ok(None) => {}
-            Err(_) => break None,
+        let pids = follow.poll();
+        if !follow.root_has_exited() {
+            match proc.try_wait() {
+                Ok(Some(status)) => follow.root_exited(Some(status.code().unwrap_or(-1))),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+        }
+        if follow.done() {
+            break Some(follow.exit_code().unwrap_or(-1));
+        }
+        if follow.headless_prompt_wait() {
+            follow.end_headless_prompt();
+            break None;
         }
         if start.elapsed() >= Duration::from_secs(30) {
             break None;
         }
-        if let Some((hwnd, text)) = find_dialog(proc.id()) {
+        if let Some((hwnd, text)) = find_dialog_in(pids) {
             println!("  startup dialog (closed): {}", text.replace('\n', " | "));
             if dialog.is_none() {
                 dialog = Some(text);
@@ -2851,6 +2876,7 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
         (Some(code), None) => StartupCheck::Exited(code),
         (None, _) => {
             kill_tree(proc.id());
+            follow.kill();
             let _ = proc.wait();
             StartupCheck::StillRunning
         }
@@ -2861,6 +2887,15 @@ pub fn verify_startup(install_dir: &Path, profile_dir: &Path) -> Result<StartupC
     let result = match result {
         StartupCheck::NoStart(code, _) if crashreporter => StartupCheck::Exited(code),
         r => r,
+    };
+    // SR-O15: the restart followed; a Troubleshoot Mode restart is its own result.
+    let follow = follow.finish(matches!(result, StartupCheck::NoStart(..)));
+    if follow.notable() {
+        print!("{}", follow.render());
+    }
+    let result = match (result, follow.troubleshoot()) {
+        (StartupCheck::StillRunning | StartupCheck::Exited(0), Some(t)) if !crashreporter => StartupCheck::Troubleshoot(t),
+        (r, _) => r,
     };
     Ok(result)
 }
@@ -2904,6 +2939,12 @@ pub enum RelaunchVerdict {
     /// I2b-run: `firefox.exe` is not in the tree (e.g. deleted by a pre-fix
     /// rollback, bug 1661556), so nothing was launched.
     NoExe,
+    /// SR-O15 (SR-O7's verdict): the start restarted into automatic
+    /// Troubleshoot Mode (too many startup crashes) and ended at its prompt
+    /// (visible: closed = quit; headless: the predicted restart, ended
+    /// `launch_tree::HEADLESS_PROMPT_GRACE` after it), or a requested
+    /// Troubleshoot Mode prompt. Detail: `Relaunch.follow`.
+    Troubleshoot,
 }
 
 impl RelaunchVerdict {
@@ -2915,6 +2956,7 @@ impl RelaunchVerdict {
             RelaunchVerdict::NoStart => "NO-START",
             RelaunchVerdict::Exited => "EXITED",
             RelaunchVerdict::NoExe => "NO-EXE",
+            RelaunchVerdict::Troubleshoot => "TROUBLESHOOT",
         }
     }
 }
@@ -2941,6 +2983,10 @@ pub struct Relaunch {
     /// SR-F1 `--relaunch-click`: the downgrade window's button clicked
     /// through UI Automation instead of `WM_CLOSE`.
     pub click: Option<crate::uia::Click>,
+    /// SR-O15: the launch followed across a Troubleshoot Mode restart
+    /// (`launch_tree::Follow`: prediction, restart processes, prompt);
+    /// `None` = nothing launched (`NoExe`).
+    pub follow: Option<crate::launch_tree::FollowRecord>,
 }
 
 impl Relaunch {
@@ -2948,6 +2994,10 @@ impl Relaunch {
     pub fn verdict_text(&self) -> String {
         match (self.verdict, no_start_box(self.dialog.iter())) {
             (RelaunchVerdict::NoStart, Some(t)) => format!("NO-START (message box: {t})"),
+            (RelaunchVerdict::Troubleshoot, _) => match self.follow.as_ref().and_then(|f| f.troubleshoot()) {
+                Some(t) => format!("TROUBLESHOOT ({t})"),
+                None => "TROUBLESHOOT".to_string(),
+            },
             (v, _) => v.label().to_string(),
         }
     }
@@ -2963,7 +3013,13 @@ impl Relaunch {
                 s(&self.stamp_before)
             );
         }
-        let exit = self.exit.map(|c| c.to_string()).unwrap_or_else(|| "killed at timeout".into());
+        let exit = match self.exit {
+            Some(c) => c.to_string(),
+            None if self.follow.as_ref().is_some_and(|f| f.headless_ended) => {
+                "killed at the invisible Troubleshoot Mode prompt".to_string()
+            }
+            None => "killed at timeout".to_string(),
+        };
         let out = self.stdout.trim();
         let out = if out.is_empty() { "(nothing captured)".to_string() } else { out.replace('\n', "\n      ") };
         let ui = if self.visible {
@@ -2976,8 +3032,10 @@ impl Relaunch {
         } else {
             String::new()
         };
+        // SR-O15: the startup-crash prediction and the restart, when notable.
+        let follow = self.follow.as_ref().filter(|f| f.notable()).map_or(String::new(), |f| f.render());
         format!(
-            "relaunch{}: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n{ui}  output: {out}\n",
+            "relaunch{}: {} (exit {exit}, {} ms{})\n  stamp before: {}\n  stamp after:  {}\n  dialog: {}\n{ui}{follow}  output: {out}\n",
             if self.visible { " (visible, no --headless)" } else { "" },
             self.verdict_text(),
             self.elapsed_ms,
@@ -3051,10 +3109,14 @@ pub fn relaunch_on_profile_ui(
             window: None,
             windows: Vec::new(),
             click: None,
+            follow: None,
         });
     }
 
     let _update_lock = crate::update_lock::hold(install_dir); // SR-O6
+    // SR-O15: `--startup-crashes` planted, and what the start's startup-crash
+    // check will read (stamp_before is read above, unchanged by the planting).
+    let follow_pre = crate::launch_tree::Follow::prepare(profile_dir);
     let mut cmd = Command::new(&firefox);
     cmd.current_dir(install_dir)
         .arg(if visible { "--wait-for-browser" } else { "--headless" })
@@ -3068,8 +3130,11 @@ pub fn relaunch_on_profile_ui(
         cmd.creation_flags(0x0000_0008); // DETACHED_PROCESS
     }
 
+    let start_sys = std::time::SystemTime::now();
     let start = Instant::now();
     let mut proc = cmd.spawn().map_err(|e| format!("start {}: {e}", firefox.display()))?;
+    // SR-O15: followed across a Troubleshoot Mode restart (launch_tree.rs).
+    let mut follow = crate::launch_tree::Follow::new(follow_pre, proc.id(), install_dir, start, start_sys, visible);
 
     fn drain<R: std::io::Read + Send + 'static>(mut r: R) -> mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::channel();
@@ -3097,22 +3162,38 @@ pub fn relaunch_on_profile_ui(
     let mut click: Option<crate::uia::Click> = None;
     let mut close_from: Option<Instant> = None;
     let exit = loop {
-        match proc.try_wait() {
-            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
-            Ok(None) => {}
-            Err(_) => break None,
+        // SR-O15: the launched process's tree and any restart process's.
+        let pids = follow.poll();
+        if !follow.root_has_exited() {
+            match proc.try_wait() {
+                Ok(Some(status)) => follow.root_exited(Some(status.code().unwrap_or(-1))),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+        }
+        if follow.done() {
+            break Some(follow.exit_code().unwrap_or(-1));
+        }
+        // Headless: the predicted restart's prompt is invisible and waits.
+        if follow.headless_prompt_wait() {
+            follow.end_headless_prompt();
+            break None;
         }
         if start.elapsed() >= timeout {
             break None;
         }
-        if let Some((hwnd, t)) = find_dialog(proc.id()) {
+        if let Some((hwnd, t)) = find_dialog_in(pids.clone()) {
             if dialog.is_none() {
                 dialog = Some(t);
             }
             close_dialog(hwnd);
         }
         if visible {
-            for (hwnd, class, title) in find_moz_windows(proc.id()) {
+            // The Troubleshoot Mode prompt is `follow`'s (recorded, closed).
+            for (hwnd, class, title) in find_moz_windows_in(pids)
+                .into_iter()
+                .filter(|(_, _, t)| !t.contains(crate::session_launch::TROUBLESHOOT_TITLE))
+            {
                 if title.contains(DOWNGRADE_TITLE) {
                     if !window_closed.contains(&hwnd) {
                         window_closed.push(hwnd);
@@ -3157,6 +3238,7 @@ pub fn relaunch_on_profile_ui(
     let elapsed_ms = start.elapsed().as_millis() as u64;
     if exit.is_none() {
         kill_tree(proc.id());
+        follow.kill();
         let _ = proc.wait();
     }
     let crashreporter = kill_firefox_in(install_dir);
@@ -3202,8 +3284,34 @@ pub fn relaunch_on_profile_ui(
         }
         v => v,
     };
+    // SR-O15: a Troubleshoot Mode restart ended at its prompt (closed = quit,
+    // exit 0 with the stamp unchanged, which the rule above calls LOCKOUT;
+    // headless: killed, which it calls STARTED). A crash stays CRASHED.
+    let follow = follow.finish(dialog_lockout || verdict == RelaunchVerdict::NoStart);
+    let verdict = match verdict {
+        RelaunchVerdict::Started | RelaunchVerdict::Exited | RelaunchVerdict::Lockout
+            if !dialog_lockout && !crashreporter && follow.troubleshoot().is_some() =>
+        {
+            RelaunchVerdict::Troubleshoot
+        }
+        v => v,
+    };
 
-    Ok(Relaunch { verdict, exit, elapsed_ms, stdout, dialog, stamp_before, stamp_after, crashreporter, visible, window, windows, click })
+    Ok(Relaunch {
+        verdict,
+        exit,
+        elapsed_ms,
+        stdout,
+        dialog,
+        stamp_before,
+        stamp_after,
+        crashreporter,
+        visible,
+        window,
+        windows,
+        click,
+        follow: Some(follow),
+    })
 }
 
 /// Create `profile_dir` (if needed) with the harness `user.js`.
@@ -3948,13 +4056,8 @@ pub(crate) fn close_dialog(hwnd: usize) {
 }
 
 /// `--relaunch-visible` (G16, O5): visible top-level Gecko windows
-/// (`MozillaDialogClass` / `MozillaWindowClass`) owned by `pid` or one of its
-/// descendants: `(hwnd, class, title)`.
-pub(crate) fn find_moz_windows(pid: u32) -> Vec<(usize, String, String)> {
-    find_moz_windows_in(process_tree(pid))
-}
-
-/// `find_moz_windows` for a set of processes (SR-O7, as `find_dialog_in`).
+/// (`MozillaDialogClass` / `MozillaWindowClass`) owned by one of `pids`
+/// (SR-O7: a launch's processes, as `find_dialog_in`): `(hwnd, class, title)`.
 pub(crate) fn find_moz_windows_in(pids: Vec<u32>) -> Vec<(usize, String, String)> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -4963,6 +5066,8 @@ pub(crate) fn kill_firefox_in(install_dir: &Path) -> bool {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
+    // SR-O15: an absolute path (a relative one, e.g. `--relaunch work/<run>`, matched no image path).
+    let install_dir = std::path::absolute(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
     let dir_lower = install_dir.to_string_lossy().to_lowercase();
     let mut crashreporter_found = false;
 

@@ -94,6 +94,7 @@ cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING
 cargo run --release -- --stall-check work           # debugging (SR-O8): the STALLED console rule (SessionStore lines, no initSession before the first shutdown line) on every console-*.txt under PATH; live launches report STALLED / `delayed startup:` themselves
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
+cargo run --release -- --from 157.0b1 --to 157.0b2 --relaunch work/<run> --startup-crashes 3 --relaunch-visible  # SR-O15: 3 counted startup crashes planted (+ a crashed previous start): the relaunch restarts into Troubleshoot Mode, followed, prompt closed: TROUBLESHOOT (also --relaunch-check, --verify, --interrupt-test, --stray-exit kill-after-write|close)
 cargo run --release -- --cleanup                     # remove Firefox startup registrations (Run keys, scheduled tasks) left by harness launches, then exit
 ```
 
@@ -500,6 +501,15 @@ building blocks.
   kept) and `CrashTracking` / `CrashPrediction` (`TrackStartupCrashBegin`'s
   inputs: `toolkit.startup.last_success` / `recent_crashes` /
   `max_resumed_crashes`, `parent.lock` mtime, 10 s buffer, 6 h).
+  SR-O15: `Follow` (the same for the other launch paths:
+  `relaunch_on_profile_ui`, `verify_startup`, the SR-D2 stray's
+  `end_stray`; `prepare` before the spawn, `poll` / `root_exited` / `done`,
+  the prompt recorded and closed = quit when visible, a headless predicted
+  restart killed `HEADLESS_PROMPT_GRACE` (5 s) after it, `finish` ->
+  `FollowRecord`: `troubleshoot()`, `render()`) and `--startup-crashes <N>`
+  (`plant_startup_crashes`: `recent_crashes` N, `last_success` 1 h ago,
+  `parent.lock` mtime 60 s ago, before each of those launches; N >= 3
+  restarts). Install paths are made absolute (`--relaunch work/<run>`).
 - **`hang.rs`** — SR-O1: `capture` (called by `session_launch::drive` and
   `stray_session::end_stray` when a `Clean` / `close` launch is still
   running 30 s after `WM_CLOSE`, just before the kill; the CLEAN-THEN-KILLED
@@ -587,9 +597,11 @@ building blocks.
   browser windows 2 s later (30 s exit wait; SR-O11: killed at 30 s after
   a complete final write = CLEAN-THEN-KILLED, `final_write_then_killed` by
   `session_launch::final_write_done_since`, the SR-C1 rule, and
-  `clean_exit_ok`); `StraySession` (timings,
+  `clean_exit_ok`; SR-O15: a Troubleshoot Mode restart followed by the
+  `launch_tree::Follow` made at the stray's spawn, the prompt closed = quit,
+  `TROUBLESHOOT` in its summary); `StraySession` (timings,
   write-to-kill delay, files, `latestBuildID`, upgrade backups written,
-  marker hits) in `PauseInfo.stray_session`, `stray-session.txt`,
+  marker hits, `follow`) in `PauseInfo.stray_session`, `stray-session.txt`,
   `session-status.txt` (point "after the stray", from the
   `session-after-stray/` copy).
 - **`mix.rs`** — SR-C1 `--mix FILE,...`: `expand` (`binaries` = every file
@@ -676,7 +688,9 @@ building blocks.
   `verify_startup()` (`--verify`, `--interrupt-test`'s test 1) re-launches
   Firefox from a damaged tree to observe the failure: a startup error
   MessageBox (shown even under `--headless`) is closed and its text printed,
-  so the exit code is reported instead of a hang (F2-run). Firefox teardown is two-phase, both using native Win32 APIs
+  so the exit code is reported instead of a hang (F2-run); SR-O15: a
+  Troubleshoot Mode restart is followed (`launch_tree::Follow`),
+  `StartupCheck::Troubleshoot` (inconclusive; interrupt test 1 FAIL). Firefox teardown is two-phase, both using native Win32 APIs
   (`windows-sys`): first `kill_tree` terminates the Firefox process tree by PID
   (enumerates the process tree via `CreateToolhelp32Snapshot` and terminates each
   descendant), then `kill_firefox_in` runs a belt-and-suspenders cleanup scoped
@@ -694,10 +708,12 @@ building blocks.
   natural-race stray's `spawn()` result and early exit, `StrayInfo` in
   `Outcome.stray`: a stray that did not run is named in the report, and
   `profile-status.txt` always has its `stray:` line), `relaunch_on_profile()`
-  (`LOCKOUT` / `STARTED` / `CRASHED` / `NO-START` / `EXITED` / `NO-EXE`; `relaunch_on_profile_ui()`
+  (`LOCKOUT` / `STARTED` / `CRASHED` / `NO-START` / `EXITED` / `NO-EXE` /
+  `TROUBLESHOOT`, SR-O15: followed across the restart by
+  `launch_tree::Follow`, `Relaunch.follow`; `relaunch_on_profile_ui()`
   with `--relaunch-visible`: no `--headless`, `--wait-for-browser` so the
   launcher keeps the tree, the Gecko downgrade window found by
-  `find_moz_windows`, its text via UI Automation, closed = Exit),
+  `find_moz_windows_in`, its text via UI Automation, closed = Exit),
   `CallbackWatch` (`--callback-profile same`: the updater's direct
   `firefox.exe` children and the browsers they start, their message boxes
   and exits, waited for before the teardown (15 s; one still running then

@@ -19,9 +19,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::session::{self, SEED_PATH_PREFIX};
+use crate::launch_tree::{Follow, FollowRecord};
 use crate::session_launch::{
     ensure_session_user_js, final_write_complete_since, final_write_done_since, processes_in, seeded_in, written_since, SessionHit,
     StartupProgress, CLOSE_AFTER_WRITE, CLOSE_REPOST, CLOSE_TIMEOUT, DRAIN_TIMEOUT, NO_WINDOW_TIMEOUT, SETTLE_TIMEOUT,
+    TROUBLESHOOT_TITLE,
 };
 use crate::updater;
 
@@ -208,6 +210,10 @@ pub struct StraySession {
     /// SR-O8: how far SessionStore's startup got (STALLED: no `initSession`
     /// before the harness's `WM_CLOSE` / kill, SR-O5).
     pub startup: StartupProgress,
+    /// SR-O15: the stray followed across a Troubleshoot Mode restart
+    /// (`launch_tree::Follow`: prediction, restart processes, the prompt
+    /// closed = quit; headless: ended after the predicted restart).
+    pub follow: FollowRecord,
 }
 
 impl StraySession {
@@ -256,6 +262,8 @@ impl StraySession {
                         CLOSE_TIMEOUT.as_secs()
                     ),
                     (_, Some(f)) => format!("FAILED ({f})"),
+                    // SR-O15: ended at the Troubleshoot Mode prompt (or by itself).
+                    (Some(c), None) if self.close_ms.is_none() => format!("no WM_CLOSE sent, exit {c}"),
                     (Some(c), None) => format!("exit {c} {} ms after WM_CLOSE", self.end_ms.saturating_sub(self.close_ms.unwrap_or(0))),
                     (None, None) => "killed".to_string(),
                 },
@@ -265,9 +273,10 @@ impl StraySession {
         };
         let early = self.exited_early.map_or(String::new(), |(ms, c)| format!("; EXITED BY ITSELF +{ms} ms (code {c})"));
         let stalled = if self.startup.stalled() { "; STALLED (no initSession before the harness ended it, SR-O5)" } else { "" };
+        let troubleshoot = self.follow.troubleshoot().map_or(String::new(), |t| format!("; TROUBLESHOOT ({t})"));
         let (g, o) = self.hit_count();
         format!(
-            "stray session ({}, {}): {write}{held}; {end}{early}{stalled}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
+            "stray session ({}, {}): {write}{held}; {end}{early}{stalled}{troubleshoot}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
             self.end.label(),
             if self.visible { "visible" } else { "headless" },
             self.latest_build_id,
@@ -366,6 +375,7 @@ impl StraySession {
             let _ = writeln!(s, "    +{} ms {} ({})", h.ms, h.path, h.owner);
         }
         let _ = writeln!(s, "  {}", self.startup.render());
+        s.push_str(&self.follow.render());
         let _ = writeln!(s, "  windows: {}", if self.windows.is_empty() { "(none)".to_string() } else { self.windows.join("; ") });
         if !self.dialogs.is_empty() {
             let _ = writeln!(s, "  message boxes (closed): {}", self.dialogs.join("; "));
@@ -406,9 +416,13 @@ fn firefox_in(dir: &Path) -> Vec<String> {
 /// later (SR-B2: a close during startup hung) and waits `CLOSE_TIMEOUT`
 /// (re-post at `CLOSE_REPOST`, then kill). Message boxes are recorded and
 /// closed. The profile's session files then go to `<run>/session-after-stray/`.
+/// SR-O15: `follow` (made at the stray's spawn) follows a Troubleshoot Mode
+/// restart: the prompt is closed (= quit) and the stray ends with it; a
+/// headless predicted restart is killed `HEADLESS_PROMPT_GRACE` after it.
 #[allow(clippy::too_many_arguments)]
 pub fn end_stray(
     proc: &mut std::process::Child,
+    mut follow: Follow,
     install: &Path,
     profile: &Path,
     end: StrayEnd,
@@ -441,22 +455,35 @@ pub fn end_stray(
     let mut dialogs: Vec<String> = Vec::new();
     let mut last_recovery_mtime_ms: Option<u64> = None;
     let code: Option<i32> = loop {
+        // SR-O15: the stray's tree and any restart process's (the prompt is
+        // recorded and closed by `follow`).
+        let pids = follow.poll();
         let now = Instant::now();
         let elapsed = now.duration_since(start);
-        if let Ok(Some(status)) = proc.try_wait() {
-            let c = status.code().unwrap_or(-1);
-            if close_at.is_none() {
+        if !follow.root_has_exited() {
+            if let Ok(Some(status)) = proc.try_wait() {
+                follow.root_exited(Some(status.code().unwrap_or(-1)));
+            }
+        }
+        if follow.done() {
+            let c = follow.exit_code().unwrap_or(-1);
+            if close_at.is_none() && !follow.prompt_seen() {
                 exited_early = Some((ms(now), c));
             }
             break Some(c);
         }
-        if let Some((hwnd, t)) = updater::find_dialog(pid) {
+        // Headless: the predicted restart's prompt is invisible and waits.
+        let headless_prompt = follow.headless_prompt_wait();
+        if headless_prompt {
+            follow.end_headless_prompt();
+        }
+        if let Some((hwnd, t)) = updater::find_dialog_in(pids.clone()) {
             if !dialogs.contains(&t) {
                 dialogs.push(t);
             }
             updater::close_dialog(hwnd);
         }
-        let moz = if visible { updater::find_moz_windows(pid) } else { Vec::new() };
+        let moz = if visible { updater::find_moz_windows_in(pids.clone()) } else { Vec::new() };
         for (_, class, title) in &moz {
             let w = format!("{class}: {title}");
             if !title.trim().is_empty() && !windows.contains(&w) {
@@ -481,12 +508,15 @@ pub fn end_stray(
                 timed_out = true;
             }
         }
-        let mut kill = false;
+        let mut kill = headless_prompt;
         match end {
-            StrayEnd::KillAfterWrite => kill = acted_on.is_some() || timed_out,
+            StrayEnd::KillAfterWrite => kill |= acted_on.is_some() || timed_out,
             StrayEnd::Close => {
-                let browser: Vec<usize> =
-                    moz.iter().filter(|(_, class, _)| class == "MozillaWindowClass").map(|(h, _, _)| *h).collect();
+                let browser: Vec<usize> = moz
+                    .iter()
+                    .filter(|(_, class, title)| class == "MozillaWindowClass" && !title.contains(TROUBLESHOOT_TITLE))
+                    .map(|(h, _, _)| *h)
+                    .collect();
                 let ready = timed_out
                     || acted_on.is_some_and(|(seen, _, _)| ms(now) >= seen + CLOSE_AFTER_WRITE.as_millis() as u64);
                 match close_at {
@@ -508,7 +538,6 @@ pub fn end_stray(
                             clean_exit_failed = Some(format!("no exit {} s after WM_CLOSE (killed)", CLOSE_TIMEOUT.as_secs()));
                             // SR-O1: the hung tree's state, before the kill; the
                             // CLEAN-THEN-KILLED rule after it (as session_launch).
-                            let pids = updater::process_tree(pid);
                             hang = Some(crate::hang::capture("stray", &pids, profile, console, &run_dir.join("hang-stray"), ms(now), since));
                             final_write_then_killed = final_write_done_since(profile, start_sys);
                             kill = true;
@@ -526,6 +555,7 @@ pub fn end_stray(
             last_recovery_mtime_ms = mtime_ms(&recovery, start_sys);
             kill_ms = Some(ms(Instant::now()));
             updater::kill_tree(pid);
+            follow.kill();
             let _ = proc.wait();
             break None;
         }
@@ -582,7 +612,14 @@ pub fn end_stray(
         (None, Some(k)) => Some((k, "kill")),
         (None, None) => None,
     };
-    let startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
+    let mut startup = StartupProgress::of_launch(&text, profile, start_sys, visible, &windows, acted);
+    // A message box (lockout, platform version) ends the start before the check.
+    let follow = follow.finish(!dialogs.is_empty());
+    // SR-O7: a headless Troubleshoot Mode restart waits in its invisible
+    // prompt: no browser window, so not a stall.
+    if !visible && follow.restarted && follow.crash_tracking.predict().restart {
+        startup.browser_window = false;
+    }
     StraySession {
         end,
         visible,
@@ -619,5 +656,6 @@ pub fn end_stray(
         drained,
         copied,
         startup,
+        follow,
     }
 }
