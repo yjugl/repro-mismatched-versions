@@ -74,7 +74,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --delays 0 --iterations 2 --n
 cargo run --release -- --profile-status work/<run>   # print a run's profile verdict (read-only)
 cargo run --release -- --session-report work/<run>   # SR-B1: session files, prefs, load pick and seed verdict of every profile under <run> (read-only, no prepare)
 cargo run --release -- --from 157.0b1 --to 157.0b2 --session-launch clean,kill --tag sr-b2  # SR-B2: FROM copied to work/sr-b2-session-launch/, one visible launch per exit mode on a fresh profile with 3 marker URLs (clean = WM_CLOSE, kill = after the first recovery.jsonlz4 write; also wait<secs>, +headless; --session-urls N, --marker-port P); session-launch.txt, exit 0 if every check holds
-cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE per step, session-status.txt
+cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq to:clean,to:clean --tag sr-b3  # SR-B3: seed work/sr-b3-session-<n>/ffprofile with FROM (page 3, 5 marker URLs, clean exit; --startup-page V, --resume-session-once, --seed-exit kill), then URL-less launches of each step's tree (from / to / <install dir>, :clean|kill|wait<secs>, +headless, +allow-downgrade) at <dir>/install: verdict RESTORED / DEGRADED / NOT-RESTORED / SLOW / LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE per step, session-status.txt
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq from:clean+nopage+strip,from:clean --tag sr-c1  # SR-C1: +nopage = browser.startup.page 1 in prefs.js for that launch, the value found put back after it (step<N>/nopage/); +strip = the seed (lastSessionState, seeded closed tabs / windows / group tabs) removed from every session file the launch wrote (not previous.jsonlz4 / upgrade.jsonlz4-*): a healthy tree plays a broken one (SR4)
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/omni.ja --stray-exit kill --hold-draft --relaunch-check --seed-session 5 --session-relaunch all --tag sr-d1  # SR-D1: D1 on a seeded ffprofile (FROM seeds it on the staged install\ before the updater; any non-staged sweep path), then visible clean session relaunches of the tree / a TO repair / a FROM repair (--allow-downgrade if AHEAD) on profile copies; session-status.txt (seed, points after the updater / relaunch-check, SR6 prefs.js checks, relaunch verdicts); --trim keeps the session files
 cargo run --release -- --from 156.0b5 --to 157.0b1 --complete-update --iterations 1 --pause-at commit:browser/confused_fox.pdf --stray-exit kill-after-write --hold-draft --relaunch-check --seed-session 5 --tag sr-d2  # SR-D2 (152.0.6 -> 153.0: --pause-at new-binaries --hold dependentlibs.list): at commit:browser/omni.ja the stray never writes (browser/omni.ja absent, moved by the precomplete REMOVEFILE), so pause one file later; the stray lives (updater suspended) until its first recovery.jsonlz4 write, then is killed (write-to-kill delay recorded); --stray-visible --stray-exit close: WM_CLOSE after the write, a real clean shutdown; stray-session.txt, session-after-stray/, console-stray.txt
@@ -91,7 +91,7 @@ cargo run --release -- --from 156.0b5 --to 157.0b1 --mix browser/omni.ja --prepa
 cargo run --release -- --from 152.0.6 --to 153.0 --mix omni.ja --seed-session 5 --session-seq mix:clean,mix:clean+purge --drop-window-geometry --tag sr-o9-a  # SR-O9: +purge = MOZ_PURGE_CACHES=1 for that launch only (sweep: --session-relaunch-purge); every session launch says whether its startup cache was purged (by +purge, by MOZ_PURGE_CACHES inherited from the harness's environment, by Firefox itself = compatibility.ini rewritten, or kept); the summary's cache column
 cargo run --release -- --from 157.0b1 --to 157.0b2 --seed-session 5 --session-seq "to:clean+pref=privacy.sanitize.sanitizeOnShutdown=true,to:clean" --drop-window-geometry --tag sr-o14-hist  # SR-O14: +pref=<NAME>=<VALUE> (repeatable) = user_pref written into prefs.js before that launch and kept (refused if user.js sets it; true / false / integer / quoted string, no + , :); clear history on shutdown wipes every session file and sessionstore-backups/ at the clean exit: LOST
 cargo run --release -- --mozlz4 check work         # debugging (USAGE "DEBUGGING OPTIONS", with --update-lock-check): decode, parse, re-encode, decode every *.jsonlz4 / *.baklz4 / upgrade.jsonlz4-* (also decode|encode <IN> <OUT>)
-cargo run --release -- --stall-check work           # debugging (SR-O8): the STALLED console rule (SessionStore lines, no initSession before the first shutdown line) on every console-*.txt under PATH; live launches report STALLED / `delayed startup:` themselves
+cargo run --release -- --stall-check work           # debugging (SR-O8): the STALLED console rule (SessionStore lines, no initSession before the first shutdown line) on every console-*.txt under PATH, plus SR-O13's restore column; live launches report STALLED / SLOW / `delayed startup:` themselves
 cargo run --release -- --scan-logs work path/to/update.log  # G2 stale-backup restore signature, no prepare; exit 0 if any hit
 cargo run --release -- --relaunch work/<run>         # relaunch a run's tree on a copy of its profile
 cargo run --release -- --from 157.0b1 --to 157.0b2 --relaunch work/<run> --startup-crashes 3 --relaunch-visible  # SR-O15: 3 counted startup crashes planted (+ a crashed previous start): the relaunch restarts into Troubleshoot Mode, followed, prompt closed: TROUBLESHOOT (also --relaunch-check, --verify, --interrupt-test, --stray-exit kill-after-write|close)
@@ -479,6 +479,21 @@ building blocks.
   as one; also `--session-relaunch`), a seed check, a flag on the stray's
   line. Debugging `--stall-check <PATH>...` = the console rule on old
   snapshots. `--drop-window-geometry` stays opt-in (SR-O8 decision).
+  SR-O13: `StartupProgress` also parses the restore itself (`initSession
+  willRestore:`, `restoreWindow, will restore N tabs`, `createTabsFor
+  SessionRestore returned`, `restore_threw` = another SessionStore line
+  first: the synchronous `#restoreWindow` threw, SR3's mixes), a `restore
+  (SR-O13):` line; `restore_unfinished()` = a restore with tabs, not thrown,
+  still creating them, or no `sessionstore-windows-restored` before the
+  shutdown, or it < `SLOW_MARGIN_MS` (5 s) before the harness's action.
+  `SessionLaunch::slow()` (not every seeded hit, and that, or a finished
+  restore of >= the expected tabs on a starved host: `HostLoad` mean >=
+  `STARVED_BUSY_PCT` 90 % up to the harness's action) ->
+  `StepVerdict::Slow` (`SLOW`, after STALLED, never NOT-RESTORED /
+  DEGRADED), a flag on the stray's line (unfinished rule only); every
+  launch records `HostLoad` (`HostSampler`, `GetSystemTimes` once a second
+  in `drive`'s loop), a `host CPU` line, quoted in SLOW's text. `--stall-check`
+  has a `restore` column (console only, no hits).
   SR-O7: every launch is followed by a `launch_tree::LaunchTree` (windows
   and message boxes searched in its pids, its restart processes killed with
   the tree, the launch ends when they exit and `exit` is theirs) and

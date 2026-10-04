@@ -233,6 +233,8 @@ pub struct SessionLaunch {
     pub cache: CachePurge,
     /// SR-O8: how far SessionStore's startup got (`StartupProgress`; STALLED).
     pub startup: StartupProgress,
+    /// SR-O13: the host's CPU load during the launch.
+    pub host: HostLoad,
     /// SR-O7: `prefs.js` / `parent.lock` before the launch (the restart prediction).
     pub crash_tracking: CrashTracking,
     /// SR-O7: the launch restarted (`launch_tree::LaunchTree`): a `firefox.exe`
@@ -410,6 +412,9 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
         }
         let _ = writeln!(s, "  {}", self.cache.render());
         let _ = writeln!(s, "  {}", self.startup.render());
+        let (got, of) = self.hit_count();
+        let _ = writeln!(s, "  {}", self.startup.restore_render(of > 0 && got == of));
+        let _ = writeln!(s, "  {}", self.host.render(self.startup.acted_ms));
         let predicted = self.crash_tracking.predict().restart;
         let _ = writeln!(
             s,
@@ -484,6 +489,37 @@ sessionCheckpoints.json has sessionstore-final-state-write-complete): accepted a
     /// SR-O8: the launch stalled before SessionStore's initialization (SR-O5).
     pub fn stalled(&self) -> bool {
         self.startup.stalled()
+    }
+
+    /// SR-O13 `SLOW`: not every expected hit, and either (a) SessionStore's
+    /// restore had not had the time to load its tabs when the harness ended
+    /// the launch (`StartupProgress::restore_unfinished`, whatever the host
+    /// load), or (b) the restore finished with at least as many tabs as
+    /// expected URLs (not thrown) but the host was starved (`HostLoad` mean
+    /// >= `STARVED_BUSY_PCT` up to the harness's action: the tabs' content
+    /// processes too slow to request their pages in time, `sr-o13-load`'s
+    /// DEGRADED steps). The reason and the host's CPU load.
+    pub fn slow(&self) -> Option<String> {
+        let (got, of) = self.hit_count();
+        if of == 0 || got == of {
+            return None;
+        }
+        let p = &self.startup;
+        let host = self.host.short(p.acted_ms);
+        if let Some(why) = p.restore_unfinished() {
+            return Some(format!("{why}; {host}"));
+        }
+        let (mean, _) = self.host.stats(p.acted_ms)?;
+        let created = p.tabs_created.filter(|c| c.1)?.0;
+        if !p.initialized() || p.will_restore != Some(true) || p.restore_tabs < of || mean < STARVED_BUSY_PCT {
+            return None;
+        }
+        Some(format!(
+            "the restore of {} tab(s) created them at {created} ms, but only {got}/{of} seeded tab(s) requested their page before the {} at {} ms; {host}",
+            p.restore_tabs,
+            p.acted_how,
+            p.acted_ms.unwrap_or(0)
+        ))
     }
 
     /// SR-O7 `TROUBLESHOOT`: the launch ended at the Troubleshoot Mode prompt
@@ -571,6 +607,135 @@ pub struct StartupProgress {
     pub acted_ms: Option<u64>,
     /// How the harness ended it (`WM_CLOSE`, `kill`).
     pub acted_how: &'static str,
+    /// SR-O13: the first `initSession willRestore: <bool>` line.
+    pub will_restore: Option<bool>,
+    /// SR-O13: tabs SessionStore set out to restore (`restoreWindow, will
+    /// restore N tabs`, summed before the first shutdown line).
+    pub restore_tabs: usize,
+    /// SR-O13: the first `restoreWindow, will restore` line (ms).
+    pub restore_began_ms: Option<i64>,
+    /// SR-O13: the first `restoreWindow, createTabsForSessionRestore
+    /// returned` line (ms), and whether it came before the first shutdown line.
+    pub tabs_created: Option<(i64, bool)>,
+    /// SR-O13: after the first `restoreWindow, will restore` line, another
+    /// SessionStore line came with no `createTabsForSessionRestore returned`
+    /// line before it: `#restoreWindow` is synchronous main-thread JS, so the
+    /// main thread moved on without it returning, i.e. it threw (SR3's mixes:
+    /// `E10SUtils.predictOriginAttributes is not a function`).
+    pub restore_threw: bool,
+}
+
+/// SR-O13: a restore whose `sessionstore-windows-restored` came less than
+/// this before the harness ended the launch had no time to load its tabs (on
+/// an idle host the first marker request comes ~20 ms *before* that line:
+/// 127 kept RESTORED launches; every kept NOT-RESTORED launch that restored
+/// something had it 13 s or more before the harness's action).
+pub const SLOW_MARGIN_MS: i64 = 5000;
+
+/// SR-O13: the host's CPU load during a launch (`GetSystemTimes`: every
+/// logical processor, the harness's own share included), one sample per
+/// second or so of the poll loop.
+#[derive(Clone, Debug, Default)]
+pub struct HostLoad {
+    /// (end of the sample, ms from the launch; busy %).
+    pub samples: Vec<(u64, f64)>,
+}
+
+/// SR-O13: a mean busy share from this on is a starved host in the reports.
+pub const STARVED_BUSY_PCT: f64 = 90.0;
+
+impl HostLoad {
+    /// Samples ending at or before `to_ms` (all if `None`).
+    fn upto(&self, to_ms: Option<u64>) -> Vec<f64> {
+        self.samples.iter().filter(|(at, _)| to_ms.is_none_or(|t| *at <= t + 1000)).map(|s| s.1).collect()
+    }
+
+    /// (mean, max) busy % up to `to_ms`.
+    pub fn stats(&self, to_ms: Option<u64>) -> Option<(f64, f64)> {
+        let v = self.upto(to_ms);
+        if v.is_empty() {
+            return None;
+        }
+        Some((v.iter().sum::<f64>() / v.len() as f64, v.iter().cloned().fold(0.0, f64::max)))
+    }
+
+    /// Short text: `mean N %, max M % (K samples)` up to `to_ms`.
+    pub fn short(&self, to_ms: Option<u64>) -> String {
+        match self.stats(to_ms) {
+            Some((mean, max)) => format!(
+                "host CPU mean {mean:.0} %, max {max:.0} % over {} s{}",
+                self.upto(to_ms).len(),
+                if mean >= STARVED_BUSY_PCT { ": a starved host" } else { "" }
+            ),
+            None => "host CPU not sampled".to_string(),
+        }
+    }
+
+    /// One report line, up to the harness's action (`to_ms`) and over the launch.
+    pub fn render(&self, to_ms: Option<u64>) -> String {
+        let all = self.stats(None).map_or("-".to_string(), |(m, x)| format!("mean {m:.0} %, max {x:.0} %"));
+        format!(
+            "host CPU (SR-O13, GetSystemTimes, all logical processors): {}{}; whole launch {all}; per second: {}",
+            self.short(to_ms),
+            to_ms.map_or(String::new(), |t| format!(" (to the harness's action at {t} ms)")),
+            self.samples.iter().map(|(_, b)| format!("{b:.0}")).collect::<Vec<_>>().join(" ")
+        )
+    }
+}
+
+/// SR-O13: `HostLoad` sampler, ticked from a poll loop.
+pub struct HostSampler {
+    last: Option<(u64, u64)>,
+    last_at: Instant,
+    start: Instant,
+    load: HostLoad,
+}
+
+impl HostSampler {
+    pub fn start(start: Instant) -> HostSampler {
+        HostSampler { last: system_times(), last_at: Instant::now(), start, load: HostLoad::default() }
+    }
+
+    /// A sample if a second has passed since the last one.
+    pub fn tick(&mut self) {
+        if self.last_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.sample();
+    }
+
+    fn sample(&mut self) {
+        let now = system_times();
+        if let (Some((idle0, total0)), Some((idle1, total1))) = (self.last, now) {
+            let total = total1.saturating_sub(total0);
+            if total > 0 {
+                let busy = 100.0 * (total - idle1.saturating_sub(idle0).min(total)) as f64 / total as f64;
+                self.load.samples.push((self.start.elapsed().as_millis() as u64, busy));
+            }
+        }
+        self.last = now;
+        self.last_at = Instant::now();
+    }
+
+    pub fn finish(mut self) -> HostLoad {
+        if self.last_at.elapsed() >= Duration::from_millis(300) {
+            self.sample();
+        }
+        self.load
+    }
+}
+
+/// (idle, kernel + user) in 100 ns units, summed over the logical processors.
+fn system_times() -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut kernel, mut user) = (z(), z(), z());
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    Some((v(idle), v(kernel) + v(user)))
 }
 
 impl StartupProgress {
@@ -595,6 +760,22 @@ impl StartupProgress {
             }
             if p.windows_restored_ms.is_none() && msg.starts_with("sessionstore-windows-restored") {
                 p.windows_restored_ms = Some(ms);
+            }
+            if p.will_restore.is_none() {
+                if let Some(rest) = msg.strip_prefix("initSession willRestore: ") {
+                    p.will_restore = Some(rest.starts_with("true"));
+                }
+            }
+            if let Some(rest) = msg.strip_prefix("restoreWindow, will restore ") {
+                if !quit_seen {
+                    p.restore_tabs += rest.split(' ').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+                }
+                p.restore_began_ms.get_or_insert(ms);
+            }
+            if p.tabs_created.is_none() && msg.starts_with("restoreWindow, createTabsForSessionRestore returned") {
+                p.tabs_created = Some((ms, !quit_seen));
+            } else if p.tabs_created.is_none() && p.restore_began_ms.is_some() && !msg.starts_with("restoreWindow, will restore ") {
+                p.restore_threw = true;
             }
             if !quit_seen && (msg.starts_with("onClose,") || msg.starts_with("onQuitApplicationGranted")) {
                 quit_seen = true;
@@ -653,6 +834,89 @@ impl StartupProgress {
         }
     }
 
+    /// SR-O13: SessionStore set out to restore tabs (`willRestore: true`, a
+    /// `restoreWindow` with tabs) and the harness ended the launch before
+    /// that restore had time to load them: still inside
+    /// `createTabsForSessionRestore` (no `returned` line and nothing else
+    /// logged after `restoreWindow`), or no `sessionstore-windows-restored`
+    /// before the shutdown, or it less than `SLOW_MARGIN_MS` before the
+    /// harness's action. The reason. `None` for a stall, no restore, a
+    /// finished one, or one that threw (`restore_threw`: a failed restore).
+    pub fn restore_unfinished(&self) -> Option<String> {
+        if !self.session_log || !self.initialized() || self.will_restore != Some(true) || self.restore_tabs == 0 {
+            return None;
+        }
+        let acted = self.acted_ms? as i64;
+        let how = self.acted_how;
+        let began = self.restore_began_ms.unwrap_or(0);
+        match self.tabs_created {
+            Some((ms, true)) => {
+                let wr = self.windows_restored_ms.filter(|w| self.quit_ms.is_none_or(|q| *w <= q));
+                match wr {
+                    None => Some(format!(
+                        "the restore of {} tab(s) created them at {ms} ms ({} ms after restoreWindow) but reached no \
+sessionstore-windows-restored before the {how} at {acted} ms",
+                        self.restore_tabs,
+                        ms - began
+                    )),
+                    Some(w) if acted - w < SLOW_MARGIN_MS => Some(format!(
+                        "the restore of {} tab(s) created them at {ms} ms ({} ms after restoreWindow) and reached \
+sessionstore-windows-restored at {w} ms, only {} ms before the {how} at {acted} ms (< {SLOW_MARGIN_MS} ms)",
+                        self.restore_tabs,
+                        ms - began,
+                        acted - w
+                    )),
+                    Some(_) => None,
+                }
+            }
+            Some((ms, false)) => Some(format!(
+                "the restore of {} tab(s) began at {began} ms and created them only at {ms} ms, after the shutdown began \
+(the {how} at {acted} ms)",
+                self.restore_tabs
+            )),
+            None if !self.restore_threw => Some(format!(
+                "the restore of {} tab(s) began at {began} ms and was still creating them at the {how} at {acted} ms",
+                self.restore_tabs
+            )),
+            None => None,
+        }
+    }
+
+    /// SR-O13: one report line on the restore itself; `all_hit` = every
+    /// expected marker hit arrived (then an early close is no shortfall, and
+    /// `restore_unfinished` is not quoted).
+    pub fn restore_render(&self, all_hit: bool) -> String {
+        if !self.session_log {
+            return "restore (SR-O13): no SessionStore log lines".to_string();
+        }
+        let will = match self.will_restore {
+            Some(b) => format!("willRestore {b}"),
+            None => "no initSession willRestore line".to_string(),
+        };
+        let began = self.restore_began_ms.map_or(String::new(), |ms| format!(", {} tab(s) from {ms} ms", self.restore_tabs));
+        let created = match self.tabs_created {
+            Some((ms, before)) => format!(
+                ", tabs created at {ms} ms (+{} ms){}",
+                ms - self.restore_began_ms.unwrap_or(ms),
+                if before { "" } else { " after the shutdown began" }
+            ),
+            None if self.restore_threw => {
+                ", tabs NOT created: restoreWindow threw (SessionStore went on with no createTabsForSessionRestore returned line)".to_string()
+            }
+            None if self.restore_began_ms.is_some() => {
+                ", tabs NOT created yet (no createTabsForSessionRestore returned line, nothing logged after restoreWindow)".to_string()
+            }
+            None => String::new(),
+        };
+        let wr = self.windows_restored_ms.map_or(", no sessionstore-windows-restored".to_string(), |ms| format!(", sessionstore-windows-restored at {ms} ms"));
+        let quit = self.quit_ms.map_or(String::new(), |ms| format!(", first shutdown line at {ms} ms"));
+        let state = match self.restore_unfinished() {
+            Some(r) if !all_hit => format!("; UNFINISHED: {r}"),
+            _ => String::new(),
+        };
+        format!("restore (SR-O13): {will}{began}{created}{wr}{quit}{state}")
+    }
+
     /// One report line.
     pub fn render(&self) -> String {
         let cp = match self.checkpoint_restored {
@@ -696,7 +960,15 @@ the first window's delayed startup never finished (no first paint), so nothing w
 /// levels down); a console with SessionStore lines and no `initSession`
 /// before its first shutdown line is `STALLED`. The window gate and the
 /// verdict precedence (lockout, no start, crash, early exit) need the launch
-/// record, so they are not applied here. Exit 0.
+/// record, so they are not applied here. SR-O13: a `restore` column, the
+/// `restore_unfinished` rule with the first shutdown line standing for the
+/// harness's action (a starved host handles a `WM_CLOSE` late, so this
+/// over-states the margin): `-` (no restore attempted), `ok`, `threw`, or
+/// the unfinished kinds `creating` (tabs not created), `no-wr` (no
+/// `sessionstore-windows-restored` before the shutdown), `short:<ms>`
+/// (it, then the shutdown within `SLOW_MARGIN_MS`). `SLOW` also needs no
+/// marker hit, which only the launch record has: a RESTORED launch closed
+/// 2 s after its first recovery write shows `short:` too. Exit 0.
 pub fn stall_check_cmd(paths: &[PathBuf]) -> Result<std::process::ExitCode, String> {
     fn collect(p: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if p.is_file() {
@@ -722,10 +994,24 @@ pub fn stall_check_cmd(paths: &[PathBuf]) -> Result<std::process::ExitCode, Stri
     if files.is_empty() {
         return Err("--stall-check: no console-*.txt found".to_string());
     }
-    let (mut stalled, mut ok, mut nolog) = (0, 0, 0);
+    let (mut stalled, mut ok, mut nolog, mut unfinished) = (0, 0, 0, 0);
     for f in &files {
         let text = fs::read(f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let p = StartupProgress::from_console(&text, None);
+        let mut p = StartupProgress::from_console(&text, None);
+        p.acted_ms = p.quit_ms.map(|q| q.max(0) as u64);
+        p.acted_how = "first shutdown line";
+        let restore = if p.will_restore != Some(true) || p.restore_tabs == 0 || !p.initialized() {
+            "-".to_string()
+        } else if p.restore_unfinished().is_none() {
+            if p.restore_threw && p.tabs_created.is_none() { "threw" } else { "ok" }.to_string()
+        } else {
+            unfinished += 1;
+            match (p.tabs_created, p.windows_restored_ms.filter(|w| p.quit_ms.is_none_or(|q| *w <= q)), p.quit_ms) {
+                (Some((_, true)), Some(w), Some(q)) => format!("short:{}ms", q - w),
+                (Some((_, true)), _, _) => "no-wr".to_string(),
+                _ => "creating".to_string(),
+            }
+        };
         let state = if !p.session_log {
             nolog += 1;
             "NO-LOG"
@@ -738,13 +1024,17 @@ pub fn stall_check_cmd(paths: &[PathBuf]) -> Result<std::process::ExitCode, Stri
         };
         let ms = |v: Option<i64>| v.map_or("-".to_string(), |m| format!("+{m}"));
         println!(
-            "{state:<8} initSession {:<8} quit {:<8} {}",
+            "{state:<8} initSession {:<8} windows-restored {:<8} quit {:<8} restore {restore:<10} {}",
             ms(p.init_session.map(|i| i.0)),
+            ms(p.windows_restored_ms),
             ms(p.quit_ms),
             f.display()
         );
     }
-    println!("{} console(s): {stalled} STALLED, {ok} ok, {nolog} without SessionStore lines (times from the first SessionStore line)", files.len());
+    println!(
+        "{} console(s): {stalled} STALLED, {ok} ok, {nolog} without SessionStore lines; restore unfinished at the first shutdown line (SR-O13 creating / no-wr / short, no marker hits read): {unfinished} (times from the first SessionStore line)",
+        files.len()
+    );
     Ok(std::process::ExitCode::SUCCESS)
 }
 
@@ -1267,7 +1557,9 @@ fn drive(
     // The downgrade window may be closed by the harness from then on (no
     // click requested: at once; click failed: at once; else 10 s after it).
     let mut downgrade_close_from: Option<Instant> = if click.is_none() { Some(start) } else { None };
+    let mut host = HostSampler::start(start);
     let code = loop {
+        host.tick();
         let mut pids = tree.poll(ms(Instant::now()));
         if launcher_exit.is_none() {
             if let Some(c) = root.try_exit() {
@@ -1470,6 +1762,7 @@ fn drive(
         thread::sleep(Duration::from_millis(100));
     };
     let end_ms = ms(Instant::now());
+    let host = host.finish();
     // A clean exit: let the content processes go by themselves first.
     let mut drained = Vec::new();
     if !killed {
@@ -1557,6 +1850,7 @@ fn drive(
         geometry,
         cache,
         startup,
+        host,
         crash_tracking,
         restarted,
         restart_render,

@@ -1366,7 +1366,7 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           LastPlatformDir recorded), from with
                           --allow-downgrade when the copy is AHEAD of FROM.
                           Verdicts as --session-seq (RESTORED / DEGRADED /
-                          NOT-RESTORED / STALLED / LOCKOUT / NO-START / CRASHED /
+                          NOT-RESTORED / STALLED / SLOW / LOCKOUT / NO-START / CRASHED /
                           EXITED / NO-EXE), in the report and session-status.txt.
     --session-relaunch-purge  (SR-O9, with --session-relaunch) Each session
                           relaunch runs with MOZ_PURGE_CACHES=1 (the startup
@@ -1423,13 +1423,19 @@ DIAGNOSTIC OPTIONS (advanced; not needed for the normal sweep):
                           command line: per
                           step the marker hits of the seed, the verdict
                           (RESTORED / DEGRADED / NOT-RESTORED, or STALLED /
-                          LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE;
+                          SLOW / LOCKOUT / NO-START / CRASHED / EXITED / NO-EXE;
                           NO-START as --relaunch-check; STALLED (SR-O8) = a
                           browser window closed or killed by the harness
                           before SessionStore's initSession: its delayed
                           startup never finished, nothing was restored or
-                          refused, never counted as NOT-RESTORED; every launch
-                          report has a `delayed startup:` line), the stamp, the session
+                          refused, never counted as NOT-RESTORED; SLOW
+                          (SR-O13) = not every seeded hit while
+                          SessionStore's restore of its tabs had not
+                          finished 5 s before the harness ended the launch,
+                          or had finished on a starved host (CPU >= 90 %),
+                          never counted as NOT-RESTORED / DEGRADED; every launch
+                          report has a `delayed startup:`, a `restore
+                          (SR-O13):` and a `host CPU` line), the stamp, the session
                           report, and a copy of the session files, prefs.js,
                           sessionCheckpoints.json and compatibility.ini in
                           <dir>/step<N>/. All in session-status.txt (with a
@@ -1472,6 +1478,11 @@ DEBUGGING OPTIONS (no download/prepare; each runs, prints and stops):
                           before the first shutdown line (onClose /
                           onQuitApplicationGranted). The launch's window
                           gate and verdict precedence are not applied.
+                          SR-O13: a restore column (- = no restore
+                          attempted, ok, threw; creating / no-wr /
+                          short:<ms> = SLOW's unfinished-restore rule with
+                          the first shutdown line for the harness's action;
+                          SLOW also needs no marker hit, not read here).
 ";
 
 fn main() -> ExitCode {

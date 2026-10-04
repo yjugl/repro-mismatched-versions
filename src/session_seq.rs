@@ -997,6 +997,13 @@ pub enum StepVerdict {
     /// first window's delayed startup never finished, so the launch neither
     /// restored nor refused the session. Never counted as `NotRestored`.
     Stalled,
+    /// SR-O13: not every seeded hit, but SessionStore's restore (`willRestore:
+    /// true`, tabs to restore, not thrown) had not had the time to load its
+    /// tabs when the harness ended the launch, or finished on a starved host
+    /// (`SessionLaunch::slow`: SR-O8's `hook-load`, `sr-o13-load`): neither
+    /// restored nor refused, never counted as `NotRestored` / `Degraded`.
+    /// The reason and the host's CPU load.
+    Slow(String),
     Lockout,
     /// `crashreporter.exe` seen, or a non-zero exit (and not `NoStart`).
     Crashed,
@@ -1026,6 +1033,7 @@ impl StepVerdict {
             StepVerdict::Degraded => "DEGRADED".to_string(),
             StepVerdict::NotRestored => "NOT-RESTORED".to_string(),
             StepVerdict::Stalled => "STALLED".to_string(),
+            StepVerdict::Slow(_) => "SLOW".to_string(),
             StepVerdict::Lockout => "LOCKOUT".to_string(),
             StepVerdict::Crashed => "CRASHED".to_string(),
             StepVerdict::NoStart(_) => "NO-START".to_string(),
@@ -1043,12 +1051,14 @@ impl StepVerdict {
             StepVerdict::NoStart(t) => format!("NO-START (message box: {t})"),
             StepVerdict::Troubleshoot(t) => format!("TROUBLESHOOT ({t})"),
             StepVerdict::Stalled => "STALLED (no initSession before the harness ended it: delayed startup never finished, SR-O5)".to_string(),
+            StepVerdict::Slow(t) => format!("SLOW (the restore had not loaded every tab when the harness ended the launch, not a failed restore, SR-O13: {t})"),
             v => v.label(),
         }
     }
 
     /// The launch's own outcome first (lockout, no start, crash, early exit),
-    /// then every hit (RESTORED), then a stall (SR-O8), then the hits.
+    /// then every hit (RESTORED), then a stall (SR-O8), then a slow restore
+    /// (SLOW, SR-O13), then the hits.
     pub fn of(r: &SessionLaunch) -> StepVerdict {
         if r.lockout() {
             return StepVerdict::Lockout;
@@ -1065,11 +1075,20 @@ impl StepVerdict {
         if !r.killed && r.close_ms.is_none() {
             return StepVerdict::Exited;
         }
-        match r.hit_count() {
-            (got, of) if got == of && of > 0 => StepVerdict::Restored,
-            _ if r.stalled() => StepVerdict::Stalled,
-            (0, _) => StepVerdict::NotRestored,
-            _ => StepVerdict::Degraded,
+        let (got, of) = r.hit_count();
+        if got == of && of > 0 {
+            return StepVerdict::Restored;
+        }
+        if r.stalled() {
+            return StepVerdict::Stalled;
+        }
+        if let Some(t) = r.slow() {
+            return StepVerdict::Slow(t);
+        }
+        if got == 0 {
+            StepVerdict::NotRestored
+        } else {
+            StepVerdict::Degraded
         }
     }
 }

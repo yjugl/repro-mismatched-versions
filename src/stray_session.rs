@@ -282,8 +282,13 @@ impl StraySession {
         let stalled = if self.startup.stalled() { "; STALLED (no initSession before the harness ended it, SR-O5)" } else { "" };
         let troubleshoot = self.follow.troubleshoot().map_or(String::new(), |t| format!("; TROUBLESHOOT ({t})"));
         let (g, o) = self.hit_count();
+        // SR-O13: no hit because the restore had not finished (a flag, as STALLED).
+        let slow = match self.startup.restore_unfinished() {
+            Some(r) if g < o => format!("; SLOW (restore unfinished, SR-O13: {r})"),
+            _ => String::new(),
+        };
         format!(
-            "stray session ({}, {}): {write}{held}; {end}{early}{stalled}{troubleshoot}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
+            "stray session ({}, {}): {write}{held}; {end}{early}{stalled}{slow}{troubleshoot}; seed hits {g}/{o}; latestBuildID {}; upgrade backups written: {}",
             self.end.label(),
             if self.visible { "visible" } else { "headless" },
             self.latest_build_id,
