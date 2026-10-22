@@ -10,6 +10,9 @@ Firefox's own `updater.exe` does, and drives the launch-during-update file-lock
 race that can leave the install tree with binaries and `omni.ja` from **two
 different versions**. By default it goes from **152.0.6 → 153.0**.
 
+The short IDs used throughout (D1, G7, O26, SR-O5, ...) are explained in
+[TEST_IDS.md](TEST_IDS.md).
+
 ## Prerequisites
 
 - Windows. The harness launches `firefox.exe`/`updater.exe` and uses Win32 APIs
